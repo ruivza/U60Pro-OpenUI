@@ -533,9 +533,48 @@ fn supplicant_config(s: &Settings) -> String {
 }
 
 /// udhcpc hook: puts the address on the interface without a prefix route (the subnet is
-/// routed only in the uplink table) and leaves the lease for the agent.
+/// routed only in the uplink table) and leaves the lease for the agent. Refuses to bind
+/// an address overlapping br-lan so a hostile or misconfigured upstream DHCP server
+/// cannot hijack LAN routing before the agent inspects the lease.
 const DHCP_SCRIPT: &str = r#"#!/bin/sh
 L=/tmp/openui-uplink/lease
+overlaps_lan() {
+ awk -v ip="$1" -v mask="$2" '
+ function to_u32(s, a) {
+  if (split(s, a, ".") != 4) return -1
+  if (a[1]<0||a[1]>255||a[2]<0||a[2]>255||a[3]<0||a[3]>255||a[4]<0||a[4]>255) return -1
+  return ((a[1]*256+a[2])*256+a[3])*256+a[4]
+ }
+ function mask_to_pfx(m, u, p, bit) {
+  if (m ~ /^[0-9]+$/) return m + 0
+  u = to_u32(m)
+  if (u < 0) return -1
+  p = 0; bit = 2147483648
+  while (bit >= 1 && int(u / bit) % 2 == 1) { p++; bit = int(bit / 2) }
+  return p
+ }
+ function net_of(u, p, d, i) {
+  if (p <= 0) return 0
+  if (p >= 32) return u
+  d = 1
+  for (i = 0; i < 32 - p; i++) d *= 2
+  return int(u / d) * d
+ }
+ BEGIN {
+  u1 = to_u32(ip); p1 = mask_to_pfx(mask)
+  found = 0
+  if (u1 < 0 || p1 < 0 || p1 > 32) exit 1
+ }
+ {
+  split($4, c, "/")
+  u2 = to_u32(c[1]); p2 = c[2] + 0
+  if (u2 < 0 || p2 < 0 || p2 > 32) next
+  p = (p1 < p2) ? p1 : p2
+  if (net_of(u1, p) == net_of(u2, p)) { found = 1; exit 0 }
+ }
+ END { exit (found ? 0 : 1) }
+ '
+}
 case "$1" in
 deconfig)
  ip -4 addr flush dev "$interface"
@@ -543,10 +582,14 @@ deconfig)
  ;;
 bound|renew)
  m=${mask:-$subnet}
- cur=$(ip -4 -o addr show dev "$interface" | awk '{print $4}' | cut -d/ -f1)
- if [ "$cur" != "$ip" ]; then
+ if ip -4 -o addr show dev br-lan 2>/dev/null | overlaps_lan "$ip" "$m"; then
   ip -4 addr flush dev "$interface"
-  ip -4 addr add "$ip/$m" dev "$interface" noprefixroute
+ else
+  cur=$(ip -4 -o addr show dev "$interface" | awk '{print $4}' | cut -d/ -f1)
+  if [ "$cur" != "$ip" ]; then
+   ip -4 addr flush dev "$interface"
+   ip -4 addr add "$ip/$m" dev "$interface" noprefixroute
+  fi
  fi
  printf 'ip=%s\nmask=%s\nrouter=%s\ndns=%s\n' "$ip" "$m" "${router%% *}" "$dns" > "$L.tmp" && mv "$L.tmp" "$L"
  ;;
@@ -1663,11 +1706,22 @@ fn http_get(
             Err(_) => break,
         }
     }
-    parse_http(&String::from_utf8_lossy(&raw))
+    parse_http_bytes(&raw)
 }
 
-fn parse_http(text: &str) -> Option<(u16, Option<String>, String)> {
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_http_bytes(raw: &[u8]) -> Option<(u16, Option<String>, String)> {
+    let (head_bytes, body_bytes) = match find_bytes(raw, b"\r\n\r\n") {
+        Some(pos) => (&raw[..pos], &raw[pos + 4..]),
+        None => (raw, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
     let mut lines = head.lines();
     let status = lines
         .next()?
@@ -1686,25 +1740,36 @@ fn parse_http(text: &str) -> Option<(u16, Option<String>, String)> {
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
     let body = if chunked {
-        dechunk(body)
+        String::from_utf8_lossy(&dechunk_bytes(body_bytes)).into_owned()
     } else {
-        body.to_string()
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
     Some((status, location, body))
 }
 
-fn dechunk(mut body: &str) -> String {
-    let mut out = String::new();
-    while let Some((size, rest)) = body.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16) else {
+#[cfg(test)]
+fn parse_http(text: &str) -> Option<(u16, Option<String>, String)> {
+    parse_http_bytes(text.as_bytes())
+}
+
+fn dechunk_bytes(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = find_bytes(body, b"\r\n") {
+        let size_line = String::from_utf8_lossy(&body[..pos]);
+        let rest = &body[pos + 2..];
+        let Ok(n) = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+        else {
             break;
         };
         if n == 0 || rest.len() < n {
-            out.push_str(&rest[..rest.len().min(n)]);
+            out.extend_from_slice(&rest[..rest.len().min(n)]);
             break;
         }
-        out.push_str(&rest[..n]);
-        body = rest[n..].trim_start_matches("\r\n");
+        out.extend_from_slice(&rest[..n]);
+        let Some(tail) = rest[n..].strip_prefix(b"\r\n") else {
+            break;
+        };
+        body = tail;
     }
     out
 }
@@ -1862,15 +1927,18 @@ fn login_left() -> Option<u64> {
         .map(|until| until.saturating_duration_since(Instant::now()).as_secs())
 }
 
+fn flush_uplink_addrs() {
+    let _ = sh(&format!(
+        "while ip -4 rule del priority {PRIO_SOURCE} 2>/dev/null; do :; done\nip -4 route flush table {TABLE} 2>/dev/null || true\nip -4 addr flush dev {IFACE} 2>/dev/null || true\n"
+    ));
+}
+
 fn drop_lease(rt: &mut Runtime) {
     go_offline(rt);
     stop(&mut rt.dhcp);
     let _ = fs::remove_file(format!("{RUN}/lease"));
-    if rt.view.lease.take().is_some() {
-        let _ = sh(&format!(
-            "while ip -4 rule del priority {PRIO_SOURCE} 2>/dev/null; do :; done\nip -4 route flush table {TABLE} 2>/dev/null || true\nip -4 addr flush dev {IFACE} 2>/dev/null || true\n"
-        ));
-    }
+    rt.view.lease = None;
+    flush_uplink_addrs();
     rt.passes = 0;
     rt.fails = 0;
     rt.last_check = None;
@@ -2152,6 +2220,8 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         .any(|lan| overlaps(*lan, lease.network()))
     {
         go_offline(rt);
+        rt.view.lease = None;
+        flush_uplink_addrs();
         rt.view.state = State::NoInternet;
         rt.view.reason = Some(format!(
             "The upstream network {} overlaps the LAN; change the LAN address",
@@ -2296,25 +2366,35 @@ pub fn start() {
         let mut first = true;
         let mut reconnect_seen = 0;
         loop {
-            match load() {
-                Ok(s) => {
-                    let reconnect = RECONNECT.load(Ordering::Acquire);
-                    if reconnect != reconnect_seen {
-                        teardown(&mut rt);
-                        *LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        rt.paused = None;
-                        rt.losses.clear();
-                        reconnect_seen = reconnect;
+            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match load() {
+                    Ok(s) => {
+                        let reconnect = RECONNECT.load(Ordering::Acquire);
+                        if reconnect != reconnect_seen {
+                            teardown(&mut rt);
+                            *LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            rt.paused = None;
+                            rt.losses.clear();
+                            reconnect_seen = reconnect;
+                        }
+                        if first && !s.enabled {
+                            // A previous agent may have left the interface and rules.
+                            teardown(&mut rt);
+                        }
+                        if let Err(e) = step(&mut rt, &s) {
+                            fail_closed(&mut rt, e, teardown);
+                        }
                     }
-                    if first && !s.enabled {
-                        // A previous agent may have left the interface and rules.
-                        teardown(&mut rt);
-                    }
-                    if let Err(e) = step(&mut rt, &s) {
-                        fail_closed(&mut rt, e, teardown);
-                    }
+                    Err(e) => fail_closed(&mut rt, e, teardown),
                 }
-                Err(e) => fail_closed(&mut rt, e, teardown),
+            }));
+            if pass.is_err() {
+                eprintln!("[relay] supervisor pass panicked; failing closed and recovering");
+                fail_closed(
+                    &mut rt,
+                    "relay supervisor recovered from panic".into(),
+                    teardown,
+                );
             }
             first = false;
             publish(&rt.view);
@@ -3310,5 +3390,32 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
             u32::from_str_radix(&crate::clash::EGRESS.mark[2..], 16).unwrap()
                 | u32::from_str_radix(&crate::wireguard::EGRESS.mark[2..], 16).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_h01_dechunk_handles_multibyte_utf8_and_gbk_without_panic() {
+        // UTF-8 multi-byte boundary: 2-byte chunk slices raw bytes without char-boundary panic.
+        let utf8_raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xe4\xb8\xad\r\n0\r\n\r\n";
+        let (status, _, body) = parse_http_bytes(utf8_raw).expect("must not panic");
+        assert_eq!(status, 200);
+        assert!(!body.is_empty());
+
+        // Real 2-byte GBK chunked captive portal payload: dechunks raw bytes BEFORE UTF-8 lossy conversion.
+        let gbk_raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xc4\xe3\r\n0\r\n\r\n";
+        let (status, _, body) =
+            parse_http_bytes(gbk_raw).expect("GBK chunked response must not panic");
+        assert_eq!(status, 200);
+        assert!(!body.is_empty());
+
+        // Malformed chunk missing CRLF delimiter after chunk payload stops cleanly without over-consuming.
+        let malformed = dechunk_bytes(b"2\r\nABXX1\r\nZ\r\n0\r\n\r\n");
+        assert_eq!(malformed, b"AB");
     }
 }

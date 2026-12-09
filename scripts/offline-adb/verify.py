@@ -110,7 +110,7 @@ def _compare_members(old: Archive, new: Archive, changed: set[str]) -> None:
         else:
             if hashlib.sha256(before.data).digest() != hashlib.sha256(after.data).digest():
                 raise Rejected("verify_other_payload")
-        if before.info.islnk() and before.info.linkname in changed:
+        if before.info.islnk() and before.info.linkname.rstrip("/") in changed:
             raise Rejected("verify_mutable_alias")
 
 

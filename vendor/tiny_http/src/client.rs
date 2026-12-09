@@ -10,6 +10,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::common::{HTTPVersion, Method};
 use crate::connection::{Connection, ConnectionControl};
@@ -21,6 +22,10 @@ use crate::Request;
 const MAX_LINE: usize = 8 * 1024;
 /// Most header lines accepted in one request.
 const MAX_HEADERS: usize = 100;
+/// Cumulative deadline to finish reading the request line and all headers once the
+/// first byte of a request arrives (idle keep-alive connections still get `IDLE_READ_TIMEOUT`).
+const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
@@ -118,11 +123,24 @@ impl ClientConnection {
     /// Reads until `CRLF` is reached. The next read will start
     ///  at the first byte of the new line. A line longer than `MAX_LINE` is an error
     ///  (the original grew without bound).
-    fn read_next_line(&mut self) -> IoResult<AsciiString> {
+    fn read_next_line(&mut self, deadline: &mut Option<Instant>) -> IoResult<AsciiString> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
 
         loop {
+            if let Some(dl) = *deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(IoError::new(
+                        ErrorKind::TimedOut,
+                        "Header read deadline exceeded",
+                    ));
+                }
+                let _ = self
+                    .control
+                    .set_read_timeout(Some(dl.saturating_duration_since(now)));
+            }
+
             let byte = self.next_header_source.by_ref().bytes().next();
 
             let byte = match byte {
@@ -130,10 +148,22 @@ impl ClientConnection {
                 None => return Err(IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF")),
             };
 
-            if byte == b'\n' && prev_byte_was_cr {
-                buf.pop(); // removing the '\r'
-                return AsciiString::from_ascii(buf)
-                    .map_err(|_| IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII"));
+            if deadline.is_none() {
+                *deadline = Some(Instant::now() + HEADER_READ_DEADLINE);
+            }
+
+            if byte == b'\n' {
+                if prev_byte_was_cr {
+                    buf.pop(); // removing the '\r'
+                    return AsciiString::from_ascii(buf).map_err(|_| {
+                        IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII")
+                    });
+                }
+                return Err(IoError::new(ErrorKind::InvalidData, "Bare LF in header"));
+            }
+
+            if prev_byte_was_cr {
+                return Err(IoError::new(ErrorKind::InvalidData, "Bare CR in header"));
             }
 
             prev_byte_was_cr = byte == b'\r';
@@ -148,10 +178,21 @@ impl ClientConnection {
     /// Reads a request from the stream.
     /// Blocks until the header has been read.
     fn read(&mut self) -> Result<Request, ReadError> {
+        struct ResetTimeout(Arc<ConnectionControl>);
+        impl Drop for ResetTimeout {
+            fn drop(&mut self) {
+                let _ = self.0.set_read_timeout(Some(IDLE_READ_TIMEOUT));
+            }
+        }
+        let _reset = ResetTimeout(self.control.clone());
+        let mut header_deadline: Option<Instant> = None;
+
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
-                let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
+                let line = self
+                    .read_next_line(&mut header_deadline)
+                    .map_err(ReadError::ReadIoError)?;
 
                 parse_request_line(
                     line.as_str().trim(), // TODO: remove this conversion
@@ -162,7 +203,9 @@ impl ClientConnection {
             let headers = {
                 let mut headers = Vec::new();
                 loop {
-                    let line = self.read_next_line().map_err(ReadError::ReadIoError)?;
+                    let line = self
+                        .read_next_line(&mut header_deadline)
+                        .map_err(ReadError::ReadIoError)?;
 
                     if line.is_empty() {
                         break;
@@ -209,6 +252,7 @@ impl ClientConnection {
                 request::RequestCreationError::ExpectationFailed => {
                     ReadError::ExpectationFailed(version)
                 }
+                request::RequestCreationError::BadRequest => ReadError::WrongHeader(version),
             }
         })?;
 

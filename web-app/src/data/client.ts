@@ -91,6 +91,7 @@ export function upload(
   file: Blob,
   onProgress?: (sent: number, total: number) => void,
   timeoutMs = 600_000,
+  extraHeaders?: Record<string, string>,
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -98,6 +99,9 @@ export function upload(
     xhr.timeout = timeoutMs
     if (_token) xhr.setRequestHeader('Authorization', `Bearer ${_token}`) // i18n-ignore
     xhr.setRequestHeader('Content-Type', 'application/octet-stream') // i18n-ignore
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) xhr.setRequestHeader(k, v)
+    }
     if (onProgress) xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : file.size)
     xhr.ontimeout = () => reject(new ApiError('Timed out reaching the agent')) // i18n-ignore
     xhr.onerror = () => reject(new ApiError(`Failed to reach the agent at ${API_BASE}`)) // i18n-ignore

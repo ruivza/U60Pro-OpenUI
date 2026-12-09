@@ -23,7 +23,12 @@ where
     last_read_signal: Sender<IoResult<()>>,
     // The client connection the body arrives on; `None` for a body in memory.
     connection: Option<Arc<ConnectionControl>>,
+    started: Option<Instant>,
 }
+
+/// Cumulative deadline for reading a single request body (10 minutes, matching
+/// the largest allowed core upload) so a trickled stream cannot pin a thread forever.
+const READ_DEADLINE: Duration = Duration::from_secs(600);
 
 impl<R> EqualReader<R>
 where
@@ -41,6 +46,7 @@ where
             size,
             last_read_signal: tx,
             connection,
+            started: None,
         };
 
         (r, rx)
@@ -54,6 +60,14 @@ where
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
         if self.size == 0 {
             return Ok(0);
+        }
+
+        let started = *self.started.get_or_insert_with(Instant::now);
+        if started.elapsed() >= READ_DEADLINE {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "Request body read deadline exceeded",
+            ));
         }
 
         let buf = if buf.len() < self.size {

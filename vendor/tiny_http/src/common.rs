@@ -154,6 +154,12 @@ pub struct Header {
     pub value: AsciiString,
 }
 
+fn has_ctl_bytes(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 impl Header {
     /// Builds a `Header` from two `Vec<u8>`s or two `&[u8]`s.
     ///
@@ -168,6 +174,9 @@ impl Header {
         B1: Into<Vec<u8>> + AsRef<[u8]>,
         B2: Into<Vec<u8>> + AsRef<[u8]>,
     {
+        if has_ctl_bytes(header.as_ref()) || has_ctl_bytes(value.as_ref()) {
+            return Err(());
+        }
         let header = HeaderField::from_bytes(header).or(Err(()))?;
         let value = AsciiString::from_ascii(value).or(Err(()))?;
 
@@ -182,6 +191,9 @@ impl FromStr for Header {
     type Err = ();
 
     fn from_str(input: &str) -> Result<Header, ()> {
+        if has_ctl_bytes(input.as_bytes()) {
+            return Err(());
+        }
         let mut elems = input.splitn(2, ':');
 
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;

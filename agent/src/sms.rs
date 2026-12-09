@@ -142,8 +142,8 @@ fn validate_recipient(number: &str) -> Result<(), String> {
 
 fn encode_message(message: &str) -> String {
     message
-        .chars()
-        .map(|character| format!("{:04X}", character as u32))
+        .encode_utf16()
+        .map(|unit| format!("{unit:04X}"))
         .collect()
 }
 
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn stock_ucs_encoding_handles_ascii_and_astral_unicode() {
         assert_eq!(encode_message("Hi"), "00480069");
-        assert_eq!(encode_message("😀"), "1F600");
+        assert_eq!(encode_message("😀"), "D83DDE00");
         assert_eq!(encode_type("Hello"), "GSM7_default");
         assert_eq!(encode_type("你好"), "UNICODE");
     }
@@ -330,5 +330,16 @@ mod tests {
     fn recipient_validation_blocks_arbitrary_wms_input() {
         assert!(validate_recipient("+61400000000").is_ok());
         assert!(validate_recipient("123; reboot").is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_m14a_non_bmp_emoji_encodes_as_utf16be_surrogate_pair() {
+        assert_eq!(encode_message("😀"), "D83DDE00");
+        assert_eq!(encode_message("Hi😀"), "00480069D83DDE00");
     }
 }

@@ -651,7 +651,32 @@ impl Controller {
         match action {
             Action::Check { .. } => {
                 s.preview = None;
-                let current = self.inspect_bound(s)?;
+                let completed_id = s
+                    .journal
+                    .as_ref()
+                    .filter(|j| j.stage == Stage::Complete)
+                    .map(|j| j.id.clone());
+                let current = match self.inspect_bound(s) {
+                    Ok(c) => c,
+                    Err("identity_changed") if completed_id.is_some() => {
+                        // A completed operation already restored EFS config_flag to 0.
+                        // If firmware/manifest/library updated afterwards, retire the
+                        // completed journal pointer (preserving baseline & backups)
+                        // instead of deadlocking future checks in recovery_required.
+                        let fresh = self.adapter.inspect()?;
+                        fresh.validate()?;
+                        if config_flag(&fresh.config)? != 0 {
+                            return Err("identity_changed");
+                        }
+                        self.store
+                            .clear_completed(completed_id.as_deref().unwrap())?;
+                        s.journal = None;
+                        s.plan = None;
+                        s.recovered = false;
+                        fresh
+                    }
+                    Err(e) => return Err(e),
+                };
                 if s.journal.is_some() {
                     // A changed boot is observed, not caused. CHECK never mutates;
                     // operation_phase() derives the phase from the new snapshot.

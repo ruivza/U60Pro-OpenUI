@@ -67,7 +67,7 @@ def patch_package(original: bytes) -> bytes:
     rc = inner.require_regular(TARGET)
     # A link alias to a changed payload would change a second logical file.
     for archive, changed in ((outer, {INNER, SIDECAR}), (inner, {TARGET})):
-        if any(e.info.islnk() and e.info.linkname in changed for e in archive.entries):
+        if any(e.info.islnk() and e.info.linkname.rstrip("/") in changed for e in archive.entries):
             raise Rejected("mutable_hardlink_alias")
     new_inner = pack(inner, {TARGET: patch_rc(rc.data)})
     digest = md5(new_inner)

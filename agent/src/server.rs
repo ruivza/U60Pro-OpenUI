@@ -1,7 +1,7 @@
 use crate::process::BoundedCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -106,7 +106,134 @@ const DESTRUCTIVE_PATHS: &[&str] = &[
     "/api/esim/delete",
     "/api/device/shutdown",
     "/api/system/kill-bloat",
+    "/api/clash/core/upload",
 ];
+
+/// Default socket read timeout restored after a tight per-request body deadline.
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Tight cumulative deadline for unauthenticated JSON endpoints (`/api/auth/login`, `/api/router/lan/confirm`).
+const UNAUTH_BODY_DEADLINE: Duration = Duration::from_secs(2);
+/// Cumulative deadline for authenticated JSON API request bodies (up to 1 MiB).
+const AUTH_BODY_DEADLINE: Duration = Duration::from_secs(15);
+
+fn parse_host_port(authority: &str) -> Option<&str> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+        } else if !tail.is_empty() {
+            return None;
+        }
+        return Some(host);
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+            Some(host)
+        }
+        None => Some(authority),
+    }
+}
+
+fn is_allowed_lan_host_str(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    if crate::tailscale::own_ipv4().as_deref() == Some(host)
+        || crate::tailscale::is_own_dns_name(host)
+    {
+        return true;
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        return v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00;
+    }
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn is_allowed_host(host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return false;
+    };
+    parse_host_port(raw.trim()).is_some_and(is_allowed_lan_host_str)
+}
+
+fn is_lan_origin(origin: &str) -> bool {
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    parse_host_port(authority).is_some_and(is_allowed_lan_host_str)
+}
+
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    ct.and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+}
+
+fn read_body_bounded(
+    request: &mut Request,
+    cap: u64,
+    deadline_dur: Duration,
+) -> Result<Vec<u8>, (u16, String)> {
+    let deadline = Instant::now() + deadline_dur;
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let limit = (cap + 1) as usize;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            request.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+            return Err((408, "request body timed out".into()));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        request.set_read_timeout(Some(remaining));
+        let max_read = chunk.len().min(limit.saturating_sub(body.len()));
+        if max_read == 0 {
+            break;
+        }
+        match std::io::Read::read(request.as_reader(), &mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() as u64 > cap {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                request.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+                return Err((408, "request body timed out".into()));
+            }
+            Err(e) => {
+                request.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+                return Err((400, format!("failed to read body: {e}")));
+            }
+        }
+    }
+    request.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+    Ok(body)
+}
 
 fn cors_headers(origin: Option<&str>) -> Vec<Header> {
     let allowed = origin
@@ -126,33 +253,6 @@ fn cors_headers(origin: Option<&str>) -> Vec<Header> {
         .unwrap(),
         Header::from_bytes("Access-Control-Max-Age", "86400").unwrap(),
     ]
-}
-
-fn is_lan_origin(origin: &str) -> bool {
-    if !origin.starts_with("http://") {
-        return false;
-    }
-    let host = &origin[7..];
-    let host = host.split(':').next().unwrap_or(host);
-    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-        return true;
-    }
-    // The dashboard opened at the router's own tailnet address (the agent forwards that
-    // address's port 9090 to itself); no other tailnet or carrier-NAT address.
-    if crate::tailscale::own_ipv4().as_deref() == Some(host) {
-        return true;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let octets: Vec<u8> = parts.iter().filter_map(|p| p.parse().ok()).collect();
-    if octets.len() != 4 {
-        return false;
-    }
-    octets[0] == 10
-        || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
-        || (octets[0] == 192 && octets[1] == 168)
 }
 
 fn handle_request(mut request: Request, state: &AppState) {
@@ -175,6 +275,27 @@ fn handle_request(mut request: Request, state: &AppState) {
         .find(|h| h.field.equiv("User-Agent"))
         .map(|h| h.value.as_str().to_string());
     let user_agent_ref = user_agent.as_deref();
+    let host_header = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str().to_string());
+    let content_type = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Content-Type"))
+        .map(|h| h.value.as_str().to_string());
+
+    // Guard against DNS rebinding: require a local/LAN/tailnet Host header.
+    if !is_allowed_host(host_header.as_deref()) {
+        respond(
+            request,
+            403,
+            json!({"ok": false, "error": "invalid Host header"}),
+            origin_ref,
+        );
+        return;
+    }
 
     if method == Method::Options {
         let mut response = Response::empty(200);
@@ -190,6 +311,30 @@ fn handle_request(mut request: Request, state: &AppState) {
     // to a new IP that might already be occupied by another host.
     let needs_auth =
         path != "/api/auth/login" && !(method == Method::Post && path == "/api/router/lan/confirm");
+    if !needs_auth {
+        // Reject cross-origin requests and non-JSON CORS-simple requests (e.g. text/plain)
+        // so external web pages cannot trigger login lockouts or probe unauthenticated POSTs.
+        if let Some(o) = origin_ref {
+            if !is_lan_origin(o) {
+                respond(
+                    request,
+                    403,
+                    json!({"ok": false, "error": "cross-origin request rejected"}),
+                    origin_ref,
+                );
+                return;
+            }
+        }
+        if method == Method::Post && !is_json_content_type(content_type.as_deref()) {
+            respond(
+                request,
+                415,
+                json!({"ok": false, "error": "Content-Type must be application/json"}),
+                origin_ref,
+            );
+            return;
+        }
+    }
     if needs_auth {
         let authorized = request
             .headers()
@@ -295,32 +440,40 @@ fn handle_request(mut request: Request, state: &AppState) {
         }
     }
 
-    // IMEI is a small, sensitive control protocol, never an upload or arbitrary DIAG API.
-    let body_cap = if path == "/api/imei" {
+    // Unauthenticated endpoints and IMEI are small control requests; cap them tightly
+    // and enforce a short cumulative read deadline so slow-body senders cannot pin workers.
+    let body_cap = if !needs_auth || path == "/api/imei" {
         4096
     } else {
         1024 * 1024
     };
-    let mut body = Vec::new();
-    let mut reader = request.as_reader();
-    let mut limited = std::io::Read::take(&mut reader, body_cap + 1);
-    if let Err(e) = std::io::Read::read_to_end(&mut limited, &mut body) {
-        respond(
-            request,
-            400,
-            json!({"ok": false, "error": format!("failed to read body: {e}")}),
-            origin_ref,
-        );
-        return;
-    }
+    let body_deadline = if !needs_auth {
+        UNAUTH_BODY_DEADLINE
+    } else {
+        AUTH_BODY_DEADLINE
+    };
+    let body = match read_body_bounded(&mut request, body_cap, body_deadline) {
+        Ok(b) => b,
+        Err((status, msg)) => {
+            respond(
+                request,
+                status,
+                json!({"ok": false, "error": msg}),
+                origin_ref,
+            );
+            return;
+        }
+    };
 
     if body.len() as u64 > body_cap {
-        respond(
-            request,
-            413,
-            json!({"ok": false, "error": if path == "/api/imei" { "imei_body_too_large" } else { "request body exceeds 1 MiB" }}),
-            origin_ref,
-        );
+        let err = if path == "/api/imei" {
+            "imei_body_too_large"
+        } else if !needs_auth {
+            "request body exceeds 4 KiB"
+        } else {
+            "request body exceeds 1 MiB"
+        };
+        respond(request, 413, json!({"ok": false, "error": err}), origin_ref);
         return;
     }
 
@@ -1038,5 +1191,330 @@ mod tests {
         assert!(!is_at_command_allowed("AT+FOO"));
         assert!(!is_at_command_allowed("AT+CFUN=1"));
         assert!(!is_at_command_allowed("AT^RESET"));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn test_state() -> Arc<AppState> {
+        let state = Arc::new(AppState::new());
+        state.auth.set_password("secret-test-pw");
+        state.auth.set_pin("123456").unwrap();
+        state
+    }
+
+    fn raw_exchange(raw: &[u8], respond: fn(tiny_http::Request)) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) {
+                respond(req);
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(raw).unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out);
+        handle.join().unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn audit_fix_h03_trickled_unauth_login_times_out_within_deadline() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = test_state();
+
+        let worker = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let started = Instant::now();
+            handle_request(req, &state);
+            started.elapsed()
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .write_all(
+                b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2048\r\n\r\n",
+            )
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let trickle = {
+            let mut c = client.try_clone().unwrap();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) && c.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+        };
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp);
+        stop.store(true, Ordering::Relaxed);
+        let _ = trickle.join();
+        let elapsed = worker.join().unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 408"), "got {resp_str}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected handler released within 3s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn audit_fix_h03_unauth_login_capped_at_4kib() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = test_state();
+
+        let worker = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            handle_request(req, &state);
+        });
+
+        let body = vec![b' '; 5 * 1024];
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            c,
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        let _ = c.write_all(&body);
+        let mut r = String::new();
+        let _ = c.read_to_string(&mut r);
+        worker.join().unwrap();
+        assert!(r.starts_with("HTTP/1.1 413"), "got {r}");
+    }
+
+    #[test]
+    fn audit_fix_h05_rejects_external_host_cross_origin_and_text_plain_login() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = test_state();
+
+        let worker = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                handle_request(req, &state);
+            }
+        });
+
+        let send = |raw: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(raw.as_bytes()).unwrap();
+            let mut r = String::new();
+            let _ = c.read_to_string(&mut r);
+            r
+        };
+
+        let body = r#"{"password":"wrong"}"#;
+        // 1) DNS rebinding Host rejected with 403
+        let r1 = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: evil.rebind.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r1.starts_with("HTTP/1.1 403"), "external Host: {r1}");
+
+        // 2) Cross-origin login rejected with 403
+        let r2 = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r2.starts_with("HTTP/1.1 403"), "cross-origin: {r2}");
+
+        // 3) CORS-simple text/plain login rejected with 415
+        let r3 = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r3.starts_with("HTTP/1.1 415"), "text/plain: {r3}");
+
+        // 4) Legitimate LAN JSON login still works (401 on wrong password, NOT locked out by rejected requests above)
+        let r4 = send(&format!(
+            "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nOrigin: http://192.168.0.1\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r4.starts_with("HTTP/1.1 401"), "valid JSON login: {r4}");
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn audit_fix_h06_core_upload_in_destructive_paths() {
+        assert!(DESTRUCTIVE_PATHS.contains(&"/api/clash/core/upload"));
+    }
+
+    #[test]
+    fn audit_fix_m01_is_lan_origin_handles_ipv6_and_rejects_control_chars() {
+        assert!(is_lan_origin("http://[::1]:9090"));
+        assert!(is_lan_origin("http://[::1]"));
+        assert!(is_lan_origin("http://192.168.0.1:8080"));
+        assert!(!is_lan_origin("http://localhost:80\nX-Injected: yes"));
+        assert!(!is_lan_origin("http://localhost:80\rX-Injected: yes"));
+        assert!(!is_lan_origin("http://localhost:80/extra"));
+        assert!(!is_lan_origin("http://localhost:99999"));
+        assert!(Header::from_bytes("X-Test", "a\nb").is_err());
+        assert!(Header::from_bytes("X-Test", "a\rb").is_err());
+
+        // Bare CR on wire must be rejected by tiny_http (never reflected).
+        let wire = raw_exchange(
+            b"OPTIONS /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:80\rX-Injected: yes\r\nConnection: close\r\n\r\n",
+            |_| panic!("bare-CR request must not reach handler"),
+        );
+        assert!(
+            !wire.contains("X-Injected"),
+            "wire leaked CR injection: {wire:?}"
+        );
+    }
+
+    #[test]
+    fn audit_fix_m03_tiny_http_rejects_cl_te_dup_cl_and_bogus_te() {
+        let r1 = raw_exchange(
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            |_| panic!("CL+TE must be rejected"),
+        );
+        assert!(r1.starts_with("HTTP/1.1 400"), "CL+TE: {r1}");
+
+        let r2 = raw_exchange(
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+            |_| panic!("duplicate CL must be rejected"),
+        );
+        assert!(r2.starts_with("HTTP/1.1 400"), "dup CL: {r2}");
+
+        let r3 = raw_exchange(
+            b"POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+            |_| panic!("unsupported TE must be rejected"),
+        );
+        assert!(r3.starts_with("HTTP/1.1 400"), "bogus TE: {r3}");
+    }
+
+    #[test]
+    fn audit_fix_v2_h03_small_cl_500_slow_trickle_times_out_within_3s() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = test_state();
+
+        let worker = std::thread::spawn(move || {
+            let start = Instant::now();
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            handle_request(req, &state);
+            start.elapsed()
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Content-Length: 500 (<= 1024) previously blocked inside tiny_http::request::new_request
+        // before handle_request's 2s UNAUTH_BODY_DEADLINE could run.
+        client
+            .write_all(
+                b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n",
+            )
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let trickle = {
+            let mut c = client.try_clone().unwrap();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) && c.write_all(b" ").is_ok() {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+        };
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp);
+        stop.store(true, Ordering::Relaxed);
+        let _ = trickle.join();
+        let elapsed = worker.join().unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 408"), "got {resp_str}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected small-CL handler released within 3s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn audit_fix_v2_m03_unread_chunked_body_abandons_keepalive_preventing_smuggling() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let state = test_state();
+
+        let worker = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            // Rejects with 401 BEFORE reading the chunked body.
+            handle_request(req, &state);
+            // If keep-alive were NOT abandoned on drop of unread ChunkedBodyReader,
+            // the remaining chunk payload would be parsed as a second HTTP request!
+            server
+                .recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .is_some()
+        });
+
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Send an unauthenticated chunked POST whose chunk body starts with a valid HTTP/1.1 request line.
+        let smuggled = "GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let payload = format!(
+            "POST /api/device/reboot HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            smuggled.len(),
+            smuggled
+        );
+        c.write_all(payload.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp);
+        let saw_second_req = worker.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "got {resp}");
+        assert!(
+            !saw_second_req,
+            "unread chunked body MUST abandon keep-alive so chunk bytes cannot become a second request"
+        );
+    }
+
+    #[test]
+    fn audit_fix_v2_h05_tailscale_magicdns_and_ipv6_ula_allowed_while_foreign_ts_rejected() {
+        crate::tailscale::set_own_dns_names(&["u60pro.tail1234.ts.net", "u60pro"]);
+        assert!(is_allowed_host(Some("u60pro.tail1234.ts.net:9090")));
+        assert!(is_allowed_host(Some("U60PRO.TAIL1234.TS.NET:9090")));
+        assert!(is_allowed_host(Some("u60pro:9090")));
+        assert!(is_lan_origin("http://u60pro.tail1234.ts.net:8080"));
+        assert!(is_lan_origin("http://u60pro:8080"));
+        assert!(is_lan_origin("http://[fd12:3456:789a::1]:8080"));
+        assert!(is_allowed_host(Some("[fd12:3456:789a::1]:9090")));
+        assert!(!is_allowed_host(Some("other-node.tail1234.ts.net:9090")));
+        assert!(!is_lan_origin("http://other-node.tail1234.ts.net:8080"));
+        assert!(!is_lan_origin("http://[2001:4860:4860::8888]:8080"));
+        crate::tailscale::set_own_dns_names(&[]);
     }
 }

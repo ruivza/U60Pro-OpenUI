@@ -214,6 +214,8 @@ def unpack(blob: bytes) -> Archive:
                 if member.type == tarfile.SYMTYPE:
                     safe_symlink(member.name, member.linkname)
                 elif member.type == tarfile.LNKTYPE:
+                    if member.linkname.endswith("/"):
+                        raise Rejected("unsafe_path")
                     safe_name(member.linkname)
                 elif member.linkname:
                     raise Rejected("unexpected_linkname")

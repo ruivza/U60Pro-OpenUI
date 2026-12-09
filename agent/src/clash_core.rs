@@ -247,7 +247,10 @@ fn check_version(stdout: &str, tag: Option<&str>) -> Result<String, String> {
 }
 fn run_version(binary: &Path) -> Result<String, String> {
     let mut cmd = Command::new(binary);
-    cmd.arg("-v");
+    cmd.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("HOME", "/tmp")
+        .arg("-v");
     match process_runner::output(&mut cmd, None, Duration::from_secs(15), 64 * 1024) {
         Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         _ => Err("Core does not run on this device".into()),
@@ -1140,11 +1143,130 @@ fn stage(part: &Path, format: Format) -> Result<(), String> {
     }
     Ok(())
 }
-/// Checks a core before it may go live: its CPU, that it runs and is mihomo (of the
-/// expected release), and that it accepts the current profile. Returns its version.
+/// Static pre-execution check on an ELF64 binary before `chmod 0700` or executing `<binary> -v`:
+/// 1) Validates ELF64 program header table bounds, requires at least one `PT_LOAD` segment,
+///    and restricts any `PT_INTERP` dynamic loader to standard system paths (`/lib/ld-musl-aarch64.so.1`
+///    or `/lib/ld-linux-aarch64.so.1`).
+/// 2) Confirms the payload is either a Go Mihomo build (`\xff Go buildinf:` + `mihomo`/`Mihomo`)
+///    or a UPX-compressed executable (`UPX!`), so legitimate UPX-packed Mihomo cores continue
+///    to work while arbitrary unverified binaries/scripts are rejected prior to execution.
+fn check_mihomo_static(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|_| "Core is not a mihomo build".to_string())?;
+    let file_size = meta.len();
+    if !(64..=MAX_CORE).contains(&file_size) {
+        return Err("Core is not a mihomo build".into());
+    }
+    let mut file = File::open(path).map_err(|_| "Core is not a mihomo build".to_string())?;
+    let mut hdr = [0u8; 64];
+    file.read_exact(&mut hdr)
+        .map_err(|_| "Core is not a mihomo build".to_string())?;
+    let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+    let e_phentsize = u16::from_le_bytes([hdr[54], hdr[55]]) as u64;
+    let e_phnum = u16::from_le_bytes([hdr[56], hdr[57]]) as u64;
+    if e_phentsize != 56
+        || !(1..=64).contains(&e_phnum)
+        || e_phoff
+            .checked_add(e_phnum * 56)
+            .is_none_or(|end| end > file_size)
+    {
+        return Err("Core is not a mihomo build".into());
+    }
+    let mut phdrs = vec![0u8; (e_phnum * 56) as usize];
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(e_phoff))
+        .and_then(|_| file.read_exact(&mut phdrs))
+        .map_err(|_| "Core is not a mihomo build".to_string())?;
+    let mut has_load = false;
+    let entsize = e_phentsize as usize;
+    for ph in phdrs.chunks_exact(entsize) {
+        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+        let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+        if p_offset
+            .checked_add(p_filesz)
+            .is_none_or(|end| end > file_size)
+        {
+            return Err("Core is not a mihomo build".into());
+        }
+        if p_type == 1 {
+            has_load = true;
+        } else if p_type == 3 {
+            // PT_INTERP: only standard system loaders are permitted.
+            if p_filesz == 0 || p_filesz > 128 {
+                return Err("Core is not a mihomo build".into());
+            }
+            let mut interp = vec![0u8; p_filesz as usize];
+            file.seek(SeekFrom::Start(p_offset))
+                .and_then(|_| file.read_exact(&mut interp))
+                .map_err(|_| "Core is not a mihomo build".to_string())?;
+            let interp_trim = interp.strip_suffix(b"\0").unwrap_or(&interp);
+            if !matches!(
+                interp_trim,
+                b"/lib/ld-musl-aarch64.so.1" | b"/lib/ld-linux-aarch64.so.1"
+            ) {
+                return Err("Core is not a mihomo build".into());
+            }
+        }
+    }
+    if !has_load {
+        return Err("Core is not a mihomo build".into());
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| "Core is not a mihomo build".to_string())?;
+    let mut has_go_buildinfo = false;
+    let mut has_mihomo = false;
+    let mut has_upx = false;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut carry = Vec::<u8>::new();
+    const GO_MAGIC: &[u8] = b"\xff Go buildinf:";
+    const UPX_MAGIC: &[u8] = b"UPX!";
+    const MIHOMO_LOWER: &[u8] = b"mihomo";
+    const MIHOMO_TITLE: &[u8] = b"Mihomo";
+    const OVERLAP: usize = 32;
+    let mut scanned = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "Core is not a mihomo build".to_string())?;
+        if n == 0 {
+            break;
+        }
+        scanned = scanned.saturating_add(n as u64);
+        if scanned > MAX_CORE {
+            return Err("Core is too large".into());
+        }
+        carry.extend_from_slice(&buf[..n]);
+        if !has_upx && carry.windows(UPX_MAGIC.len()).any(|w| w == UPX_MAGIC) {
+            has_upx = true;
+        }
+        if !has_go_buildinfo && carry.windows(GO_MAGIC.len()).any(|w| w == GO_MAGIC) {
+            has_go_buildinfo = true;
+        }
+        if !has_mihomo
+            && (carry.windows(MIHOMO_TITLE.len()).any(|w| w == MIHOMO_TITLE)
+                || carry.windows(MIHOMO_LOWER.len()).any(|w| w == MIHOMO_LOWER))
+        {
+            has_mihomo = true;
+        }
+        if has_upx || (has_go_buildinfo && has_mihomo) {
+            return Ok(());
+        }
+        if carry.len() > OVERLAP {
+            let keep_from = carry.len() - OVERLAP;
+            carry.drain(..keep_from);
+        }
+    }
+    Err("Core is not a mihomo build".into())
+}
+
+/// Checks a core before it may go live: its CPU, static Mihomo/Go binary markers
+/// (before execution), that it runs and is mihomo (of the expected release), and that
+/// it accepts the current profile. Returns its version.
 fn check_staged(path: &Path, tag: Option<&str>, machine: u16) -> Result<String, String> {
     step("testing", 0);
     check_elf(&head(path), machine)?;
+    check_mihomo_static(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| CANNOT_INSTALL)?;
     let version = check_version(&run_version(path)?, tag)?;
     if Path::new(clash::PROFILE).is_file() {
@@ -2420,5 +2542,141 @@ mod tests {
         check_elf(&head(&core), EM_AARCH64).unwrap();
         eprintln!("{url}: {} bytes, unpacked {size}", file_len(&gz));
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_h06_check_staged_rejects_non_mihomo_elf_before_execution() {
+        let dir = std::env::temp_dir().join(format!("audit-fix-h06-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("probe_bin");
+        let marker = dir.join("executed.marker");
+
+        // If clang is available (e.g. Docker test env), compile a real native executable
+        // to prove it is NEVER executed; otherwise use a synthetic ELF64 aarch64 header.
+        let src = dir.join("probe.c");
+        fs::write(
+            &src,
+            format!(
+                "#include <stdio.h>\nint main(void) {{ FILE *f = fopen(\"{}\", \"w\"); if (f) {{ fputs(\"ran\\n\", f); fclose(f); }} puts(\"not-mihomo\"); return 0; }}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let compiled = Command::new("clang")
+            .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !compiled {
+            let mut elf = vec![0u8; 64];
+            elf[..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2;
+            elf[5] = 1;
+            elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+            elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+            fs::write(&bin, elf).unwrap();
+        }
+
+        let err = check_staged(&bin, None, EM_AARCH64).unwrap_err();
+        assert_eq!(err, "Core is not a mihomo build");
+        assert!(
+            !marker.exists(),
+            "non-mihomo ELF must be rejected statically BEFORE execution!"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_fix_v2_h06_elf_phdr_upx_and_env_scrubbing() {
+        let dir = std::env::temp_dir().join(format!("audit-fix-v2-h06-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_elf64 = |interp: Option<&[u8]>, payload: &[u8]| -> Vec<u8> {
+            let phnum: u16 = if interp.is_some() { 2 } else { 1 };
+            let phoff: u64 = 64;
+            let body_off = 64 + (phnum as usize) * 56;
+            let interp_bytes = interp.unwrap_or(&[]);
+            let mut out = vec![0u8; body_off + interp_bytes.len() + payload.len()];
+            out[..4].copy_from_slice(b"\x7fELF");
+            out[4] = 2; // ELFCLASS64
+            out[5] = 1; // ELFDATA2LSB
+            out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+            out[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+            out[32..40].copy_from_slice(&phoff.to_le_bytes());
+            out[54..56].copy_from_slice(&56u16.to_le_bytes());
+            out[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+            // Phdr 0: PT_LOAD (p_type = 1) covering entire file
+            let total_len = out.len() as u64;
+            out[64..68].copy_from_slice(&1u32.to_le_bytes());
+            out[72..80].copy_from_slice(&0u64.to_le_bytes());
+            out[96..104].copy_from_slice(&total_len.to_le_bytes());
+
+            if let Some(ib) = interp {
+                // Phdr 1: PT_INTERP (p_type = 3)
+                let p1 = 64 + 56;
+                out[p1..p1 + 4].copy_from_slice(&3u32.to_le_bytes());
+                out[p1 + 8..p1 + 16].copy_from_slice(&(body_off as u64).to_le_bytes());
+                out[p1 + 32..p1 + 40].copy_from_slice(&(ib.len() as u64).to_le_bytes());
+                out[body_off..body_off + ib.len()].copy_from_slice(ib);
+            }
+            let p_start = body_off + interp_bytes.len();
+            out[p_start..].copy_from_slice(payload);
+            out
+        };
+
+        // 1) UPX-packed ELF64 with valid PT_LOAD is permitted by static precheck
+        let upx_path = dir.join("mihomo_upx");
+        fs::write(&upx_path, make_elf64(None, b"\x00UPX!\x00")).unwrap();
+        assert!(check_mihomo_static(&upx_path).is_ok());
+
+        // 2) Go buildinfo + mihomo with standard musl PT_INTERP is permitted
+        let musl_path = dir.join("mihomo_musl");
+        fs::write(
+            &musl_path,
+            make_elf64(
+                Some(b"/lib/ld-musl-aarch64.so.1\0"),
+                b"\xff Go buildinf:xxxxgithub.com/metacubex/mihomo",
+            ),
+        )
+        .unwrap();
+        assert!(check_mihomo_static(&musl_path).is_ok());
+
+        // 3) Evil PT_INTERP ("/tmp/evil-ld.so") is rejected even if Go/Mihomo markers are present!
+        let evil_interp = dir.join("evil_interp");
+        fs::write(
+            &evil_interp,
+            make_elf64(
+                Some(b"/tmp/evil-ld.so\0"),
+                b"\xff Go buildinf:xxxxMihomoUPX!",
+            ),
+        )
+        .unwrap();
+        assert!(check_mihomo_static(&evil_interp).is_err());
+
+        // 4) run_version() scrubs inherited secret environment variables via env_clear()
+        let script = dir.join("print_env.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'Mihomo Meta v1.19.0 secret=%s\\n' \"$AUDIT_SECRET_CANARY\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("AUDIT_SECRET_CANARY", "TOP_SECRET_VALUE");
+        let out = run_version(&script).unwrap();
+        std::env::remove_var("AUDIT_SECRET_CANARY");
+        assert!(
+            !out.contains("TOP_SECRET_VALUE"),
+            "run_version leaked env: {out}"
+        );
+        assert!(out.contains("secret="), "unexpected output: {out}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

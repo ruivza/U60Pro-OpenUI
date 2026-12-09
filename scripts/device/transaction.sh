@@ -436,10 +436,15 @@ quiesce|restore|complete)
         # committed/restored snapshot. No successful state on partial recovery.
         write_state pending
         reload_stock_http=false
-        if [ -f "$transaction/present/etc_config_uhttpd" ]; then
+        if [ -f "$transaction/need-http-restart" ]; then
+            reload_stock_http=true
+        elif [ -f "$transaction/present/etc_config_uhttpd" ]; then
             previous=$(sha256sum "$transaction/before/etc_config_uhttpd" | awk '{print $1}')
             current=$(sha256sum "$root/etc/config/uhttpd" 2>/dev/null | awk '{print $1}')
-            [ "$previous" = "$current" ] || reload_stock_http=true
+            if [ "$previous" != "$current" ]; then
+                reload_stock_http=true
+                printf '1\n' > "$transaction/need-http-restart"; sync
+            fi
         fi
         # Old snapshots have neither inventory nor a runtime journal. Their
         # coverage remains explicitly limited; do not touch untracked sidecars.
@@ -478,6 +483,9 @@ quiesce|restore|complete)
                 if [ -d "$destination" ] && [ ! -L "$destination" ]; then
                     failed="$transaction/failed-$name"
                     if [ ! -e "$failed" ]; then mv "$destination" "$failed"; else rm -rf "$destination"; fi
+                elif [ -d "$staged" ] && [ ! -L "$staged" ] && { [ -e "$destination" ] || [ -L "$destination" ]; }; then
+                    # Restoring a directory over a regular file or symlink fails with ENOTDIR on mv -Tf.
+                    rm -f "$destination"
                 fi
                 mv -Tf "$staged" "$destination"
             else
@@ -485,7 +493,13 @@ quiesce|restore|complete)
             fi
         done
         recovery_failed=0
-        if [ "$reload_stock_http" = true ]; then runtime http-restart || recovery_failed=1; fi
+        if [ "$reload_stock_http" = true ]; then
+            if runtime http-restart; then
+                rm -f "$transaction/need-http-restart"
+            else
+                recovery_failed=1
+            fi
+        fi
         if [ "$inventory" = true ] && [ -d "$transaction/runtime" ]; then
             restore_fota || recovery_failed=1
             restore_runtime || recovery_failed=1

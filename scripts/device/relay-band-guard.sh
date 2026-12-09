@@ -89,15 +89,16 @@ ap_disable() {
 ap_restore() {
 	[ -s "$STATE" ] || return 0
 	ap=$(cat "$STATE")
-	rm -f "$STATE"
-	uci_resume "$ap"
+	uci_resume "$ap" || { log "$1, uci_resume failed for $ap; keeping state for retry"; return 1; }
 	if [ ! -d "/sys/class/net/$ap" ]; then
 		# A Wi-Fi reload while paused removed the interface; bring it back from UCI.
-		ubus call zwrt_wlan reload >/dev/null 2>&1
+		ubus call zwrt_wlan reload >/dev/null 2>&1 || { log "$1, wlan reload failed for $ap; keeping state for retry"; return 1; }
 		log "$1, re-enabled $ap with a Wi-Fi reload"
 	elif [ "$(ap_state "$ap")" != ENABLED ]; then
-		hapd "$ap" enable >/dev/null && log "$1, re-enabled $ap"
+		hapd "$ap" enable >/dev/null || { log "$1, hostapd enable failed for $ap; keeping state for retry"; return 1; }
+		log "$1, re-enabled $ap"
 	fi
+	rm -f "$STATE"
 }
 
 sta_freq() {
@@ -106,7 +107,7 @@ sta_freq() {
 
 if [ "$1" = restore ]; then
 	ap_restore "guard stopped"
-	exit 0
+	exit $?
 fi
 
 # One watcher only. A PID or a command substring is not ownership: check the

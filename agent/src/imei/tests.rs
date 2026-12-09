@@ -1213,3 +1213,29 @@ fn restore_default_screen_command_is_exact() {
     )
     .is_err());
 }
+
+#[test]
+fn audit_fix_m15a_complete_stage_recovers_cleanly_after_identity_change() {
+    let f = Fixture::started(2);
+    f.fake.boot(2);
+    f.continued();
+    f.fake.boot(3);
+    f.verify();
+    assert_eq!(f.controller.status()["code"], "verified");
+    assert_eq!(f.controller.status()["phase"], "complete");
+
+    // Simulate firmware / manifest update after the completed IMEI operation.
+    f.fake.state.lock().unwrap().identity.firmware = "f".repeat(64);
+
+    // 1) Action::Check retires the stale completed journal and returns clean checked/ready.
+    f.act(Action::Check { revision: f.rev() });
+    let st = f.controller.status();
+    assert_eq!(st["phase"], "checked", "got {st}");
+    assert_eq!(st["code"], "ready", "got {st}");
+
+    // 2) Action::RestoreDefault succeeds and produces a fresh preview from preserved baseline.
+    f.act(Action::RestoreDefault { revision: f.rev() });
+    let st2 = f.controller.status();
+    assert_eq!(st2["phase"], "preview", "got {st2}");
+    assert_eq!(st2["code"], "preview_ready", "got {st2}");
+}

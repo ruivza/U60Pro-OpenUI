@@ -275,7 +275,30 @@ fn proxy(route: Route) -> Result<Option<&'static str>, String> {
 }
 
 fn quoted(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {}
+            c if (c as u32) < 0x20 || c == '\x7f' => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn valid_header(h: &str) -> bool {
+    !h.is_empty()
+        && !h.starts_with('@')
+        && !h
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn curl_reason(code: i32) -> &'static str {
@@ -307,9 +330,12 @@ fn curl_config(
 ) -> String {
     let mut c = format!("url = {}\n", quoted(url));
     for h in headers {
-        c.push_str(&format!("header = {}\n", quoted(h)));
+        if valid_header(h) {
+            c.push_str(&format!("header = {}\n", quoted(h)));
+        }
     }
-    c.push_str(&format!("data-binary = {}\n", quoted(body)));
+    // Use data-raw so curl never interprets a leading '@' in the payload as a local file read.
+    c.push_str(&format!("data-raw = {}\n", quoted(body)));
     if let Some(p) = proxy {
         c.push_str(&format!("proxy = {}\n", quoted(p)));
     }
@@ -340,7 +366,7 @@ impl lpac::Http for Curl {
             return Err("curl is unavailable on this device".into());
         }
         let body = std::str::from_utf8(body).map_err(|_| "lpac sent an invalid SM-DP+ request")?;
-        if !valid_url(url) || body.starts_with('@') || body.len() > 256 * 1024 {
+        if !valid_url(url) || body.len() > 256 * 1024 || headers.iter().any(|h| !valid_header(h)) {
             return Err("lpac sent an invalid SM-DP+ request".into());
         }
         let _ = fs::remove_file(HTTP_BODY);
@@ -1441,10 +1467,7 @@ mod tests {
             Some("http://127.0.0.1:7890"),
             false,
         );
-        assert!(
-            c.contains(r#"data-binary = "{\"a\":\"b\\\"c\\\\d\"}""#),
-            "{c}"
-        );
+        assert!(c.contains(r#"data-raw = "{\"a\":\"b\\\"c\\\\d\"}""#), "{c}");
         assert!(c.contains("header = \"Content-Type: application/json\"\n"));
         assert!(c.contains("proxy = \"http://127.0.0.1:7890\"\n"));
         assert!(c.contains(&format!("cacert = \"{CA_BUNDLE}\"\n")));
@@ -1686,5 +1709,31 @@ mod tests {
         m.fail_online = true;
         let (r, _) = steps(&mut m, "8901", "8900");
         assert_eq!(r.unwrap_err(), "The radio did not come back online");
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_m13_curl_config_blocks_newline_and_at_file_injection() {
+        let cfg = curl_config(
+            "https://smdp.example/gsma/rsp2/es9plus/initiateAuthentication",
+            &[
+                "X-Test: a\"\noutput = \"/tmp/injected.out".to_string(),
+                "@/etc/hostname".to_string(),
+                "X-Clean: ok".to_string(),
+            ],
+            "@/etc/hostname",
+            None,
+            false,
+        );
+        assert!(!cfg.lines().any(|l| l.starts_with("output = ")), "{cfg}");
+        assert!(!cfg.contains("header = \"@/etc/hostname\""), "{cfg}");
+        assert!(cfg.contains("header = \"X-Clean: ok\"\n"), "{cfg}");
+        assert!(cfg.contains("data-raw = \"@/etc/hostname\"\n"), "{cfg}");
+        assert!(!cfg.contains("data-binary"), "{cfg}");
+        assert_eq!(quoted("a\nb\rc"), "\"a\\nb\\rc\"");
     }
 }

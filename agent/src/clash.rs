@@ -697,7 +697,14 @@ fn options(s: &Settings) -> Options<'_> {
 /// message. The core updater checks a new binary or a new geo data set the same way.
 pub(crate) fn test_profile(binary: &Path, home: &Path, path: &Path) -> Result<(), String> {
     let mut cmd = Command::new(binary);
-    cmd.arg("-d").arg(home).arg("-t").arg("-f").arg(path);
+    cmd.env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("HOME", home)
+        .arg("-d")
+        .arg(home)
+        .arg("-t")
+        .arg("-f")
+        .arg(path);
     let out = process_runner::output(&mut cmd, None, Duration::from_secs(90), 256 * 1024)
         .map_err(|_| "Clash profile check timed out")?;
     if out.status.success() {

@@ -173,6 +173,11 @@ impl ConnectionControl {
         self.socket.set_nonblocking(nonblocking)
     }
 
+    /// Changes only the read timeout on the shared socket handle.
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.socket.set_read_timeout(timeout)
+    }
+
     /// Gives up on the connection after a request body on it was left part-way. What
     /// follows is the rest of that body, so the connection must never parse it: the
     /// flag makes its reads fail (a read shutdown would not do, Linux still returns

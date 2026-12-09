@@ -593,10 +593,11 @@ function mapSmsList(d: unknown): SmsMessage[] {
   return raw.map((m) => {
     const number = String(m.number ?? '')
     const content = String(m.content ?? '')
+    const encodeType = typeof m.encode_type === 'string' ? m.encode_type : undefined
     return {
       id: Number(m.id ?? 0),
-      number: isUcs2Hex(number) ? decodeUcs2Hex(number) : number,
-      content: isUcs2Hex(content) ? decodeUcs2Hex(content) : content,
+      number: isUcs2PhoneHex(number) ? decodeUcs2Hex(number) : number,
+      content: shouldDecodeUcs2Content(content, encodeType) ? decodeUcs2Hex(content) : content,
       date: m.date != null ? String(m.date) : undefined,
       tag: Number(m.tag ?? 0),
       mem_store: m.mem_store != null ? Number(m.mem_store) : undefined,
@@ -604,8 +605,81 @@ function mapSmsList(d: unknown): SmsMessage[] {
   })
 }
 
-function isUcs2Hex(s: string): boolean {
-  return s.length > 0 && s.length % 4 === 0 && /^[0-9A-Fa-f]+$/.test(s)
+function isUcs2PhoneHex(s: string): boolean {
+  // Plain phone numbers / shortcodes ("10086", "9558", "+61412345678") are never UCS-2 hex;
+  // UCS-2 encoded numbers or sender IDs contain at least one 00XX ASCII code unit or non-digit hex.
+  if (/^\+?[0-9]+$/.test(s)) return false
+  return isUcs2Hex(s, true)
+}
+
+function shouldDecodeUcs2Content(s: string, encodeType?: string): boolean {
+  if (encodeType) {
+    const upper = encodeType.toUpperCase()
+    if (upper.includes('GSM7') || upper === 'ASCII' || upper === '8BIT') {
+      return false
+    }
+    if (upper.includes('UNICODE') || upper.includes('UCS2')) {
+      return isValidUtf16BeHex(s)
+    }
+  }
+  return isUcs2Hex(s, false)
+}
+
+function isValidUtf16BeHex(s: string): boolean {
+  if (s.length === 0 || s.length % 4 !== 0 || !/^[0-9A-Fa-f]+$/.test(s)) {
+    return false
+  }
+  for (let i = 0; i < s.length; i += 4) {
+    const unit = parseInt(s.substring(i, i + 4), 16)
+    if ((unit < 0x20 && unit !== 0x09 && unit !== 0x0a && unit !== 0x0d) || (unit >= 0x7f && unit <= 0x9f) || unit >= 0xfffe) {
+      return false
+    }
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (i + 4 >= s.length) return false
+      const low = parseInt(s.substring(i + 4, i + 8), 16)
+      if (low < 0xdc00 || low > 0xdfff) return false
+      i += 4
+      continue
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false
+    }
+  }
+  return true
+}
+
+function isUcs2Hex(s: string, requireZeroByteForShort: boolean): boolean {
+  if (!isValidUtf16BeHex(s)) {
+    return false
+  }
+  // Inspect code units without rejecting legitimate Unicode symbols (e.g. ℃, €, →, ①, ★, ✓).
+  let hasAsciiBe = false
+  for (let i = 0; i < s.length; i += 4) {
+    const unit = parseInt(s.substring(i, i + 4), 16)
+    // Reject Private Use Area (U+E000..U+F8FF) which often arises from random hex noise
+    if (unit >= 0xe000 && unit <= 0xf8ff) {
+      return false
+    }
+    if (unit >= 0x20 && unit <= 0x7e) {
+      hasAsciiBe = true
+    } else if (unit >= 0xd800 && unit <= 0xdbff) {
+      i += 4
+    }
+  }
+  // Pure decimal strings without 00XX ASCII units ("1234", "9558", "20261209") are OTPs/dates/numbers.
+  if (/^[0-9]+$/.test(s) && !hasAsciiBe) {
+    return false
+  }
+  // Short 4- or 8-char pure hex-letter words without 00XX ASCII units ("CAFE", "FACE", "BEEF", "CAFEBABE"):
+  // - 1–2 char pure [A-Fa-f] words are English hex words, not rare Hangul syllables.
+  // - For sender numbers, require at least one 00XX ASCII unit on <=8-char strings.
+  if (s.length <= 8 && /^[A-Fa-f]+$/.test(s)) {
+    return false
+  }
+  if (requireZeroByteForShort && s.length <= 8 && !hasAsciiBe) {
+    return false
+  }
+  return true
 }
 
 function decodeUcs2Hex(hex: string): string {
@@ -614,7 +688,7 @@ function decodeUcs2Hex(hex: string): string {
     for (let i = 0; i < hex.length; i += 4) {
       units.push(parseInt(hex.substring(i, i + 4), 16))
     }
-    return String.fromCodePoint(...units)
+    return String.fromCharCode(...units)
   } catch {
     return hex
   }
@@ -704,7 +778,7 @@ export const api = {
   clashCore: () => get('/api/clash/core').then(d => d as unknown as ClashCore),
   clashCoreAction: (body: ClashCoreAction) => req('POST', '/api/clash/core', body).then(d => d as unknown as ClashCore),
   clashCoreUpload: (file: Blob, onProgress?: (sent: number, total: number) => void) =>
-    upload('/api/clash/core/upload', file, onProgress, 600_000).then(d => d as unknown as ClashCore),
+    upload('/api/clash/core/upload', file, onProgress, 600_000, { 'X-Confirm': 'true' }).then(d => d as unknown as ClashCore),
   // Home — single batched request
   home: () => get('/api/dashboard').then(mapHome),
 

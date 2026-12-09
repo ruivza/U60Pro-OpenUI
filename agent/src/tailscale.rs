@@ -395,14 +395,28 @@ fn set_ssh_forward(on: bool) -> Result<(), String> {
 /// tailnet port 9090 is forwarded to the agent, as port 22 is to SSH.
 const API_PORT: &str = "9090";
 static OWN_IPV4: Mutex<Option<String>> = Mutex::new(None);
+static OWN_DNS_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static API_FORWARD_FAILED: AtomicBool = AtomicBool::new(false);
 /// The router's own tailnet IPv4, for the agent's origin check.
 pub(crate) fn own_ipv4() -> Option<String> {
     OWN_IPV4.lock().unwrap().clone()
 }
+/// The router's own tailnet MagicDNS names (FQDN without trailing dot + short node label).
+pub(crate) fn is_own_dns_name(host: &str) -> bool {
+    let candidate = host.trim_end_matches('.');
+    OWN_DNS_NAMES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(candidate))
+}
 #[cfg(test)]
 pub(crate) fn set_own_ipv4(ip: Option<&str>) {
     *OWN_IPV4.lock().unwrap() = ip.map(str::to_string);
+}
+#[cfg(test)]
+pub(crate) fn set_own_dns_names(names: &[&str]) {
+    *OWN_DNS_NAMES.lock().unwrap() = names.iter().map(|s| (*s).to_string()).collect();
 }
 /// Whether tailnet port 9090 needs (re)pointing at `target`: when free, or when it is our
 /// forward to an older LAN address. Any other rule there is left alone.
@@ -416,6 +430,27 @@ fn api_forward_stale(cfg: &Value, target: &str) -> bool {
                     .is_some_and(|t| t != target && t.ends_with(":9090"))
         })
 }
+fn extract_own_dns_names(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(raw) = v["Self"]["DNSName"].as_str() {
+        let fqdn = raw.trim().trim_end_matches('.');
+        if !fqdn.is_empty()
+            && fqdn.len() <= 253
+            && fqdn
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            out.push(fqdn.to_ascii_lowercase());
+            if let Some(short) = fqdn.split('.').next() {
+                if valid_hostname(short) && !short.eq_ignore_ascii_case(fqdn) {
+                    out.push(short.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn sync_api_access(v: &Value) {
     *OWN_IPV4.lock().unwrap() = v["Self"]["TailscaleIPs"]
         .as_array()
@@ -424,6 +459,7 @@ fn sync_api_access(v: &Value) {
         .filter_map(Value::as_str)
         .find(|ip| tailnet_ip(ip))
         .map(str::to_string);
+    *OWN_DNS_NAMES.lock().unwrap() = extract_own_dns_names(v);
     if v["BackendState"] != "Running" {
         return;
     }

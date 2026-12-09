@@ -1,6 +1,6 @@
 // Modified for OpenUI (see OPENUI-PATCH.md): a body reader gets its connection.
 use std::io::Error as IoError;
-use std::io::{self, Cursor, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -77,6 +77,38 @@ pub struct Request {
 
     // If Some, a message must be sent after responding
     notify_when_responded: Option<Sender<()>>,
+
+    // Client connection handle for adjusting per-request socket read timeouts
+    connection: Option<Arc<ConnectionControl>>,
+}
+
+/// Wraps a chunked transfer-encoding decoder and abandons the underlying keep-alive
+/// connection if the request is dropped before reaching chunked EOF (`0\r\n\r\n`),
+/// preventing unread chunk bytes from being parsed as the next pipelined HTTP request.
+struct ChunkedBodyReader<R: Read> {
+    decoder: Decoder<R>,
+    connection: Option<Arc<ConnectionControl>>,
+    eof: bool,
+}
+
+impl<R: Read> Read for ChunkedBodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.decoder.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            self.eof = true;
+        }
+        Ok(n)
+    }
+}
+
+impl<R: Read> Drop for ChunkedBodyReader<R> {
+    fn drop(&mut self) {
+        if !self.eof {
+            if let Some(conn) = self.connection.take() {
+                conn.abandon();
+            }
+        }
+    }
 }
 
 struct NotifyOnDrop<R> {
@@ -108,6 +140,9 @@ impl<R> Drop for NotifyOnDrop<R> {
 pub enum RequestCreationError {
     /// The client sent an `Expect` header that was not recognized by tiny-http.
     ExpectationFailed,
+
+    /// Malformed or conflicting framing headers (e.g. CL+TE, duplicate CL, unsupported TE).
+    BadRequest,
 
     /// Error while reading data from the socket during the creation of the `Request`.
     CreationIoError(IoError),
@@ -147,22 +182,44 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
-    // finding the transfer-encoding header
-    let transfer_encoding = headers
+    // RFC 9112 framing validation: reject simultaneous Transfer-Encoding + Content-Length,
+    // duplicate/invalid Content-Length, and any Transfer-Encoding other than "chunked".
+    let te_headers: Vec<&str> = headers
         .iter()
-        .find(|h: &&Header| h.field.equiv("Transfer-Encoding"))
-        .map(|h| h.value.clone());
+        .filter(|h: &&Header| h.field.equiv("Transfer-Encoding"))
+        .map(|h| h.value.as_str().trim())
+        .collect();
+    let cl_headers: Vec<&str> = headers
+        .iter()
+        .filter(|h: &&Header| h.field.equiv("Content-Length"))
+        .map(|h| h.value.as_str().trim())
+        .collect();
 
-    // finding the content-length header
-    let content_length = if transfer_encoding.is_some() {
-        // if transfer-encoding is specified, the Content-Length
-        // header must be ignored (RFC2616 #4.4)
+    if !te_headers.is_empty() && !cl_headers.is_empty() {
+        return Err(RequestCreationError::BadRequest);
+    }
+
+    let transfer_encoding = if te_headers.is_empty() {
         None
+    } else if te_headers.len() == 1 && te_headers[0].eq_ignore_ascii_case("chunked") {
+        Some(te_headers[0].to_string())
     } else {
-        headers
-            .iter()
-            .find(|h: &&Header| h.field.equiv("Content-Length"))
-            .and_then(|h| FromStr::from_str(h.value.as_str()).ok())
+        return Err(RequestCreationError::BadRequest);
+    };
+
+    let content_length = if cl_headers.is_empty() {
+        None
+    } else if cl_headers.len() == 1 {
+        let raw = cl_headers[0];
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RequestCreationError::BadRequest);
+        }
+        match usize::from_str(raw) {
+            Ok(n) => Some(n),
+            Err(_) => return Err(RequestCreationError::BadRequest),
+        }
+    } else {
+        return Err(RequestCreationError::BadRequest);
     };
 
     // true if the client sent a `Expect: 100-continue` header
@@ -198,34 +255,22 @@ where
     } else if let Some(content_length) = content_length {
         if content_length == 0 {
             Box::new(io::empty()) as Box<dyn Read + Send + 'static>
-        } else if content_length <= 1024 && !expects_continue {
-            // if the content-length is small enough, we just read everything into a buffer
-
-            let mut buffer = vec![0; content_length];
-            let mut offset = 0;
-
-            while offset != content_length {
-                let read = source_data.read(&mut buffer[offset..])?;
-                if read == 0 {
-                    // the socket returned EOF, but we were before the expected content-length
-                    // aborting
-                    let info = "Connection has been closed before we received enough data";
-                    let err = IoError::new(ErrorKind::ConnectionAborted, info);
-                    return Err(RequestCreationError::CreationIoError(err));
-                }
-
-                offset += read;
-            }
-
-            Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
         } else {
-            let (data_reader, _) = EqualReader::new(source_data, content_length, connection); // TODO:
+            // Route all non-zero Content-Length bodies (including <= 1 KiB) through EqualReader
+            // so slow-body senders cannot block the connection thread before handler deadlines run.
+            let (data_reader, _) =
+                EqualReader::new(source_data, content_length, connection.clone());
             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
         }
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
-        Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
+        let guarded = ChunkedBodyReader {
+            decoder: Decoder::new(source_data),
+            connection: connection.clone(),
+            eof: false,
+        };
+        Box::new(FusedReader::new(guarded)) as Box<dyn Read + Send + 'static>
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data
@@ -245,10 +290,17 @@ where
         body_length: content_length,
         must_send_continue: expects_continue,
         notify_when_responded: None,
+        connection,
     })
 }
 
 impl Request {
+    /// Adjusts the underlying socket read timeout for this request, if backed by a live connection.
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) {
+        if let Some(conn) = &self.connection {
+            let _ = conn.set_read_timeout(timeout);
+        }
+    }
     /// Returns true if the request was made through HTTPS.
     #[inline]
     pub fn secure(&self) -> bool {

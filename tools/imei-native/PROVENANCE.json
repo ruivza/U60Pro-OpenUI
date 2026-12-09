@@ -18,7 +18,7 @@
     },
     {
       "path": "src/zte_config.c",
-      "sha256": "a27876e6915a5edaefe610fd7fb4e5acb288b5e61ab95fa96815ad91a5c553c0",
+      "sha256": "ad9dfff6eef4907b651cd794a2abe4e6f87e5f9b2f452d9038d2717b21222d18",
       "upstream_path": "MacIMEI/DeviceHelpers/src/zte_config.c"
     },
     {

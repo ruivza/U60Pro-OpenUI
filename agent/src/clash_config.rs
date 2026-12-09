@@ -267,6 +267,162 @@ fn len_value(v: &Value) -> usize {
     }
 }
 
+fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    !(v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..=127).contains(&b)) // CGNAT / Tailscale
+        || (a == 198 && (18..=19).contains(&b))) // Benchmarking / Mihomo TUN & Fake-IP
+}
+
+fn is_safe_remote_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let Some(authority) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let raw_host = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((h, _)) = v6.split_once(']') else {
+            return false;
+        };
+        h
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    return is_public_ipv4(mapped_v4);
+                }
+                let s = v6.segments();
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (s[0] & 0xfe00) == 0xfc00
+                    || (s[0] & 0xffc0) == 0xfe80
+                    || (s[0] == 0x2001 && s[1] == 0x0db8))
+            }
+        };
+    }
+    // Reject non-dotted single-label or pure-numeric integer/octal IP hostnames.
+    lower.contains('.') && !lower.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_safe_provider_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return false;
+    }
+    let p = std::path::Path::new(path);
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(os) => {
+                let Some(seg) = os.to_str() else {
+                    return false;
+                };
+                if seg.is_empty() || seg.starts_with('.') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Never allow a subscription provider path (even inside a subdir or any case) to clobber
+    // mihomo state, configuration, database, or geodata files.
+    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = fname.to_ascii_lowercase();
+    let forbidden = [
+        "geosite.dat",
+        "geoip.dat",
+        "geoip.metadb",
+        "country.mmdb",
+        "asn.mmdb",
+        "config.yaml",
+        "config.yml",
+        "cache.db",
+    ];
+    !forbidden.contains(&lower.as_str())
+}
+
+fn sanitize_providers(val: &Value) -> Option<Value> {
+    let Value::Mapping(map) = val else {
+        return None;
+    };
+    let mut clean = Mapping::new();
+    for (k, v) in map {
+        let Value::Mapping(entry) = v else {
+            continue;
+        };
+        if let Some(u) = entry.get("url") {
+            if !u.as_str().is_some_and(is_safe_remote_url) {
+                continue;
+            }
+        }
+        let has_remote_url = entry
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(is_safe_remote_url);
+        let is_http = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| t.eq_ignore_ascii_case("http"));
+        let mut clean_entry = entry.clone();
+        if let Some(p_val) = entry.get("path") {
+            if !p_val.as_str().is_some_and(is_safe_provider_path) {
+                if has_remote_url && is_http {
+                    clean_entry.remove("path");
+                } else {
+                    continue;
+                }
+            }
+        }
+        clean.insert(k.clone(), Value::Mapping(clean_entry));
+    }
+    (!clean.is_empty()).then_some(Value::Mapping(clean))
+}
+
+fn sanitize_geox_url(val: &Value) -> Option<Value> {
+    let Value::Mapping(map) = val else {
+        return None;
+    };
+    let mut clean = Mapping::new();
+    for (k, v) in map {
+        if v.as_str().is_some_and(is_safe_remote_url) {
+            clean.insert(k.clone(), v.clone());
+        }
+    }
+    (!clean.is_empty()).then_some(Value::Mapping(clean))
+}
+
 /// Builds the complete mihomo configuration. Only local, non-routable listeners are
 /// opened: a loopback mixed port, a loopback DNS listener and the Unix controller.
 pub fn compose(source: &Mapping, o: &Options) -> String {
@@ -310,7 +466,19 @@ pub fn compose(source: &Mapping, o: &Options) -> String {
     set("dns", dns(source.get("dns"), o));
     for k in KEEP {
         if let Some(v) = source.get(*k) {
-            set(k, v.clone());
+            match *k {
+                "proxy-providers" | "rule-providers" => {
+                    if let Some(clean) = sanitize_providers(v) {
+                        set(k, clean);
+                    }
+                }
+                "geox-url" => {
+                    if let Some(clean) = sanitize_geox_url(v) {
+                        set(k, clean);
+                    }
+                }
+                _ => set(k, v.clone()),
+            }
         }
     }
     if source.get("rules").is_none() {
@@ -526,5 +694,114 @@ rules:
         if let Ok(path) = std::env::var("OPENUI_CLASH_TEST_CONFIG") {
             std::fs::write(path, compose(&parse(SUB).unwrap(), &options())).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_m08_compose_strips_loopback_providers_unsafe_paths_and_local_geox() {
+        let yaml = r#"
+proxies:
+  - name: p1
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: pass
+proxy-providers:
+  bad_local:
+    type: http
+    url: http://127.0.0.1:9090/api/device/status
+    path: GeoSite.dat
+  good_remote:
+    type: http
+    url: https://example.com/sub.yaml
+    path: GeoSite.dat
+rule-providers:
+  bad_lan:
+    type: http
+    behavior: domain
+    url: http://192.168.0.1:9090/api/auth/login
+    path: ../escape.yaml
+  good_rules:
+    type: http
+    behavior: domain
+    url: https://example.com/rules.yaml
+    path: rules/good.yaml
+geox-url:
+  geoip: http://127.0.0.1:9090/api/system/info
+  geosite: https://example.com/geosite.dat
+rules:
+  - MATCH,DIRECT
+"#;
+        let source: Mapping = serde_norway::from_str(yaml).unwrap();
+        let opts = Options {
+            proxy_mode: "rule",
+            log_level: "warning",
+            stack: "system",
+            dns_mode: "fake-ip",
+            iface: "mihomo0",
+            controller: "/tmp/mihomo.sock",
+        };
+        let rendered = compose(&source, &opts);
+        assert!(!rendered.contains("127.0.0.1:9090"), "{rendered}");
+        assert!(!rendered.contains("192.168.0.1:9090"), "{rendered}");
+        assert!(!rendered.contains("GeoSite.dat"), "{rendered}");
+        assert!(!rendered.contains("../escape.yaml"), "{rendered}");
+        assert!(
+            rendered.contains("https://example.com/sub.yaml"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("rules/good.yaml"), "{rendered}");
+        assert!(
+            rendered.contains("https://example.com/geosite.dat"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn audit_fix_v2_m08_blocks_ipv4_mapped_v6_cgnat_benchmark_mdns_and_subdir_reserved_files() {
+        for blocked_url in [
+            "http://[::ffff:127.0.0.1]:9090/api/device/status",
+            "http://[::ffff:192.168.0.1]:9090/api/auth/login",
+            "http://100.64.0.1:9090/api/tailscale",
+            "http://198.18.0.1:9090/api/clash",
+            "http://localhost.:9090/api/system/info",
+            "http://sub.localhost/x",
+            "http://router.local:9090/x",
+            "http://u60.lan/x",
+            "http://router.home.arpa/x",
+            "http://2130706433/x",
+        ] {
+            assert!(
+                !is_safe_remote_url(blocked_url),
+                "URL should be blocked: {blocked_url}"
+            );
+        }
+        assert!(is_safe_remote_url("https://sub.example.com/profile.yaml"));
+        assert!(is_safe_remote_url("https://[2606:4700:4700::1111]/sub"));
+
+        for blocked_path in [
+            "GeoSite.dat",
+            "sub/GeoSite.dat",
+            "nested/dir/cache.db",
+            "nested/config.yaml",
+            ".hidden/rules.yaml",
+            "rules/.secret.yaml",
+            "../escape.yaml",
+            "/etc/passwd",
+            ".",
+            "./",
+        ] {
+            assert!(
+                !is_safe_provider_path(blocked_path),
+                "provider path should be blocked: {blocked_path}"
+            );
+        }
+        assert!(is_safe_provider_path("providers/my_sub.yaml"));
+        assert!(is_safe_provider_path("./ruleset/apple.yaml"));
     }
 }

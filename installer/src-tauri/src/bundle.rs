@@ -1,6 +1,6 @@
 //! Validated offline artifacts and archive resource limits.
 use crate::model::InstallerError;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -143,9 +143,10 @@ pub fn validate_agent(bytes: &[u8]) -> Result<(), InstallerError> {
 }
 
 /// Dashboard payloads need regular files and directories only. Validate the
-/// entire compressed stream, paths, duplicates and expansion before extraction.
+/// entire compressed stream (across all RFC 1952 gzip members), paths, duplicates
+/// and expansion before extraction.
 pub fn validate_dashboard(bytes: &[u8]) -> Result<u64, InstallerError> {
-    let decoder = GzDecoder::new(Cursor::new(bytes));
+    let decoder = MultiGzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(decoder.take(MAX_EXPANDED + 1024 * 1024));
     let mut total = 0_u64;
     let mut paths = HashSet::new();
@@ -185,6 +186,27 @@ pub fn validate_dashboard(bytes: &[u8]) -> Result<u64, InstallerError> {
         }
         std::io::copy(&mut entry, &mut std::io::sink()).map_err(error)?;
     }
+    // Drain the remaining multi-member gzip stream (EOF padding blocks) to verify
+    // no corrupted trailing member, hidden non-zero tar records, expansion bomb,
+    // or non-gzip trailing garbage bytes exist.
+    let mut rest = archive.into_inner();
+    let mut tail = [0u8; 4096];
+    loop {
+        if rest.limit() == 0 {
+            return Err(error("dashboard archive exceeds expansion limits"));
+        }
+        let n = rest.read(&mut tail).map_err(error)?;
+        if n == 0 {
+            break;
+        }
+        if tail[..n].iter().any(|&b| b != 0) {
+            return Err(error("dashboard archive has unexpected trailing data"));
+        }
+    }
+    let cursor = rest.into_inner().into_inner();
+    if cursor.position() != bytes.len() as u64 {
+        return Err(error("dashboard archive has unexpected trailing data"));
+    }
     if !has_index {
         return Err(error("dashboard archive has no nonempty index.html"));
     }
@@ -194,7 +216,7 @@ pub fn validate_dashboard(bytes: &[u8]) -> Result<u64, InstallerError> {
 /// Extract only explicitly named regular program files from pinned packages;
 /// package paths and symlinks are never materialised on the host or modem.
 pub fn package_file(bytes: &[u8], wanted: &str) -> Result<Vec<u8>, InstallerError> {
-    let decoder = GzDecoder::new(Cursor::new(bytes));
+    let decoder = MultiGzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(decoder.take(MAX_EXPANDED));
     let mut found = None;
     for item in archive.entries().map_err(error)? {

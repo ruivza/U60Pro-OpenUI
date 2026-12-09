@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -13,9 +13,13 @@ const MAX_TOKENS: usize = 10;
 const HASH_ITERATIONS: u32 = 10_000;
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
 const LOGIN_LOCKOUT_SECS: u64 = 30;
+const PIN_GLOBAL_KEY: &str = "__pin_global__";
+const MAX_PIN_LOCKOUT_SECS: u64 = 900;
 /// Forget a client's failure history after this long without a failed attempt,
 /// so the map can't accumulate one row per IP that ever mistyped a password.
 const LOGIN_ATTEMPT_TTL_SECS: u64 = 3600;
+/// Arbitrary non-zero monotonic origin so test subtractions (`now - 1`) never underflow.
+const MONO_BASE_SECS: u64 = 1_000_000;
 
 pub struct AuthState {
     password_hash: Mutex<Option<String>>,
@@ -49,6 +53,10 @@ impl AuthState {
     }
 
     pub fn set_password(&self, password: &str) {
+        if password.is_empty() {
+            eprintln!("[WARN] refusing empty password; authentication remains unconfigured");
+            return;
+        }
         let salt = self.salt.safe_lock();
         let hash = iterated_hash(&salt, password);
         *self.password_hash.safe_lock() = Some(hash);
@@ -75,11 +83,68 @@ impl AuthState {
     }
 
     pub fn login_pin(&self, pin: &str, client_ip: &str) -> LoginResult {
+        let now = epoch_secs();
+        if let Some(retry_after_secs) = self.check_locked(PIN_GLOBAL_KEY, now) {
+            return LoginResult::Locked { retry_after_secs };
+        }
         if validate_pin(pin).is_err() {
-            self.record_failed_login(client_ip, epoch_secs());
+            self.record_failed_login(client_ip, now);
+            self.record_failed_pin(now);
             return LoginResult::Invalid;
         }
-        self.login_against(pin, &self.pin_hash, client_ip)
+        let res = self.login_against(pin, &self.pin_hash, client_ip);
+        match res {
+            LoginResult::Ok { .. } => {
+                self.failed_logins.safe_lock().remove(PIN_GLOBAL_KEY);
+            }
+            LoginResult::Invalid => {
+                self.record_failed_pin(now);
+            }
+            LoginResult::Locked { .. } => {}
+        }
+        res
+    }
+
+    fn check_locked(&self, key: &str, now: u64) -> Option<u64> {
+        let mut attempts = self.failed_logins.safe_lock();
+        if let Some(attempt) = attempts.get_mut(key) {
+            if now < attempt.locked_until {
+                return Some(attempt.locked_until - now);
+            }
+            // Expired quiet history past TTL is forgotten completely; otherwise keep
+            // accumulated count across back-to-back lockouts so exponential backoff
+            // escalates (`30s -> 60s -> 120s -> ... -> 900s`) until a valid PIN or TTL expiry.
+            if now.saturating_sub(attempt.last_attempt) >= LOGIN_ATTEMPT_TTL_SECS {
+                attempts.remove(key);
+            }
+        }
+        None
+    }
+
+    fn record_failed_pin(&self, now: u64) {
+        let mut attempts = self.failed_logins.safe_lock();
+        if attempts.get(PIN_GLOBAL_KEY).is_some_and(|a| {
+            now >= a.locked_until && now.saturating_sub(a.last_attempt) >= LOGIN_ATTEMPT_TTL_SECS
+        }) {
+            attempts.remove(PIN_GLOBAL_KEY);
+        }
+        let entry = attempts
+            .entry(PIN_GLOBAL_KEY.to_string())
+            .or_insert(LoginAttempt {
+                count: 0,
+                locked_until: 0,
+                last_attempt: now,
+            });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_attempt = now;
+        // Arm a lockout on every multiple of MAX_LOGIN_ATTEMPTS (5, 10, 15, ...),
+        // doubling the lockout duration on each consecutive lockout tier up to MAX_PIN_LOCKOUT_SECS.
+        if entry.count >= MAX_LOGIN_ATTEMPTS && entry.count.is_multiple_of(MAX_LOGIN_ATTEMPTS) {
+            let tier = ((entry.count / MAX_LOGIN_ATTEMPTS) - 1).min(5);
+            let backoff =
+                (LOGIN_LOCKOUT_SECS.saturating_mul(1u64 << tier)).min(MAX_PIN_LOCKOUT_SECS);
+            entry.locked_until = now + backoff;
+        }
     }
 
     fn login_against(
@@ -268,11 +333,11 @@ fn hex_nibble(b: u8) -> Result<u8, ()> {
     }
 }
 
+/// Monotonic clock seconds so wall-clock jumps (`clock_sync` / NITZ) cannot
+/// extend login lockouts or expire/prolong bearer tokens.
 fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    static START: OnceLock<Instant> = OnceLock::new();
+    MONO_BASE_SECS + START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 #[cfg(test)]
@@ -369,5 +434,101 @@ mod tests {
 
         auth.tokens.safe_lock()[0].expires = epoch_secs() - 1;
         assert!(!auth.validate(&token));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_m02_empty_password_stays_unconfigured() {
+        let auth = AuthState::new();
+        auth.set_password("");
+        assert!(!auth.has_password());
+        assert!(matches!(
+            auth.login_password("", "127.0.0.1"),
+            LoginResult::Invalid
+        ));
+    }
+
+    #[test]
+    fn audit_fix_m04_pin_global_lockout_across_rotating_ips() {
+        let auth = AuthState::new();
+        auth.set_password("strong-pass");
+        auth.set_pin("123456").unwrap();
+        for i in 0..MAX_LOGIN_ATTEMPTS {
+            let ip = format!("192.168.0.{}", 10 + i);
+            assert!(matches!(
+                auth.login_pin("000000", &ip),
+                LoginResult::Invalid
+            ));
+        }
+        // Even a fresh client IP (or spoofed UA) is globally locked out on PIN.
+        assert!(matches!(
+            auth.login_pin("123456", "192.168.0.200"),
+            LoginResult::Locked { .. }
+        ));
+    }
+
+    #[test]
+    fn audit_fix_v2_m04_pin_backoff_escalates_and_expires_after_ttl() {
+        let auth = AuthState::new();
+        auth.set_password("strong-pass");
+        auth.set_pin("123456").unwrap();
+
+        // Tier 1: 5 failures -> 30s lockout
+        for i in 0..MAX_LOGIN_ATTEMPTS {
+            let ip = format!("10.0.1.{i}");
+            assert!(matches!(
+                auth.login_pin("000000", &ip),
+                LoginResult::Invalid
+            ));
+        }
+        match auth.login_pin("123456", "10.0.9.1") {
+            LoginResult::Locked { retry_after_secs } => {
+                assert!((28..=LOGIN_LOCKOUT_SECS).contains(&retry_after_secs));
+            }
+            _ => panic!("expected tier-1 30s lockout"),
+        }
+
+        // Simulate first 30s lockout expiring (while still within 1h TTL)
+        let now = epoch_secs();
+        auth.failed_logins
+            .safe_lock()
+            .get_mut(PIN_GLOBAL_KEY)
+            .unwrap()
+            .locked_until = now - 1;
+
+        // Tier 2: next 5 failures -> escalated 60s lockout!
+        for i in 0..MAX_LOGIN_ATTEMPTS {
+            let ip = format!("10.0.2.{i}");
+            assert!(matches!(
+                auth.login_pin("000000", &ip),
+                LoginResult::Invalid
+            ));
+        }
+        match auth.login_pin("123456", "10.0.9.2") {
+            LoginResult::Locked { retry_after_secs } => {
+                assert!(
+                    retry_after_secs > LOGIN_LOCKOUT_SECS
+                        && retry_after_secs <= LOGIN_LOCKOUT_SECS * 2,
+                    "expected escalated ~60s backoff, got {retry_after_secs}s"
+                );
+            }
+            _ => panic!("expected tier-2 60s lockout"),
+        }
+
+        // Simulate quiet period exceeding LOGIN_ATTEMPT_TTL_SECS -> history cleared, valid PIN succeeds
+        {
+            let mut map = auth.failed_logins.safe_lock();
+            let entry = map.get_mut(PIN_GLOBAL_KEY).unwrap();
+            entry.locked_until = now - 1;
+            entry.last_attempt = now - LOGIN_ATTEMPT_TTL_SECS - 5;
+        }
+        assert!(matches!(
+            auth.login_pin("123456", "10.0.9.3"),
+            LoginResult::Ok { .. }
+        ));
     }
 }

@@ -238,6 +238,18 @@ impl Store {
         fs::rename(&temp, &dest).map_err(|_| "persistence_failed")?;
         self.sync_dir(&self.root)
     }
+    /// Retire an already-completed journal pointer while preserving backup archives and baseline.
+    pub fn clear_completed(&self, expected_id: &str) -> Result<()> {
+        self.directory(&self.root, true)?;
+        let dest = self.root.join("current.json");
+        let bytes = self.read(&dest, MAX_FILE)?;
+        let j: Journal = serde_json::from_slice(&bytes).map_err(|_| "journal_invalid")?;
+        if j.id != expected_id || j.stage != Stage::Complete {
+            return Err("journal_changed");
+        }
+        fs::remove_file(&dest).map_err(|_| "persistence_failed")?;
+        self.sync_dir(&self.root)
+    }
     fn verify_plan(&self, j: &Journal) -> Result<Plan> {
         let (nv_path, cfg_path) = self.paths(&j.id)?;
         let nv = self.read(&nv_path, 512)?;

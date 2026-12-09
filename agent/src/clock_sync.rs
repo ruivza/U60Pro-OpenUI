@@ -31,6 +31,14 @@ const SOURCES: [&str; 5] = [
 /// Any epoch below this is implausible: a system clock under it is wrong and a fetched
 /// time under it is rejected. 2026-06-01 UTC, comfortably before this build.
 const FLOOR: i64 = 1_780_000_000;
+/// Upper plausibility bound (~10 years past FLOOR, 2036-06) so a spoofed HTTP Date
+/// cannot push the system clock decades into the future.
+const CEILING: i64 = FLOOR + 10 * 365 * 86_400;
+/// Maximum allowed discrepancy between agreeing time sources for quorum.
+const QUORUM_SPREAD: i64 = 120;
+/// Once the system clock is already plausible (>= FLOOR), refuse backward jumps larger
+/// than this window so a spoofed Date cannot rewind wall time to break TLS/lockouts.
+const MAX_BACKWARD_WHEN_PLAUSIBLE: i64 = 3600;
 /// Correct the clock only past this gap, so sub-second fetch latency is not a reason to set.
 const SKEW_LIMIT: i64 = 30;
 /// Retry quickly until the first good sync (the uplink may not be up yet at boot), then
@@ -62,17 +70,49 @@ fn fetch(url: &str) -> Option<i64> {
         .and_then(|(_, v)| http_date(v.trim()))
 }
 
-/// First plausible server time across the sources, or `None` when none answered.
-fn server_time() -> Option<i64> {
-    SOURCES
+/// Returns the median of the first agreeing pair (or cluster) of plausible timestamps
+/// from at least two independent sources within `QUORUM_SPREAD` seconds.
+fn quorum_time(samples: &[i64]) -> Option<i64> {
+    let mut plausible: Vec<i64> = samples
         .iter()
-        .find_map(|u| fetch(u).filter(|&t| t >= FLOOR))
+        .copied()
+        .filter(|&t| (FLOOR..=CEILING).contains(&t))
+        .collect();
+    plausible.sort_unstable();
+    for pair in plausible.windows(2) {
+        if pair[1] - pair[0] <= QUORUM_SPREAD {
+            return Some(pair[0] + (pair[1] - pair[0]) / 2);
+        }
+    }
+    None
 }
 
-/// Whether a fetched server time should replace the system time: plausible, and off by
-/// more than the tolerated skew.
+/// Quorum server time across the sources (requires at least 2 independent sources
+/// agreeing within `QUORUM_SPREAD`), or `None` when quorum is not reached.
+fn server_time() -> Option<i64> {
+    let mut samples = Vec::new();
+    for u in SOURCES {
+        if let Some(t) = fetch(u).filter(|&t| (FLOOR..=CEILING).contains(&t)) {
+            samples.push(t);
+            if let Some(agreed) = quorum_time(&samples) {
+                return Some(agreed);
+            }
+        }
+    }
+    None
+}
+
+/// Whether a fetched server time should replace the system time: plausible (within
+/// `[FLOOR, CEILING]`), not a large backward rewind from an already-plausible clock,
+/// and off by more than the tolerated skew.
 fn should_set(server: i64, system: i64) -> bool {
-    server >= FLOOR && (server - system).abs() > SKEW_LIMIT
+    if !(FLOOR..=CEILING).contains(&server) {
+        return false;
+    }
+    if system >= FLOOR && server < system - MAX_BACKWARD_WHEN_PLAUSIBLE {
+        return false;
+    }
+    (server - system).abs() > SKEW_LIMIT
 }
 
 /// Set the system clock, leaving the timezone alone. Returns the OS error text on failure.
@@ -134,5 +174,28 @@ mod tests {
         assert!(!should_set(base, base - 5)); // within tolerance ⇒ leave
         assert!(!should_set(base, base + 5)); // slightly ahead ⇒ leave
         assert!(!should_set(1_000, base)); // implausible source ⇒ never set
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_h04_bounds_ceiling_quorum_and_backward_rewind() {
+        let now_2026 = 1_795_000_000_i64;
+        let year_2099 = http_date("Thu, 01 Jan 2099 00:00:00 GMT").unwrap();
+        assert!(!should_set(year_2099, now_2026), "must reject year 2099");
+        assert!(
+            !should_set(FLOOR, now_2026),
+            "must reject large backward jump once clock is plausible"
+        );
+        assert!(
+            should_set(now_2026, 1_735_949_422),
+            "must still correct implausible boot clock"
+        );
+        assert_eq!(quorum_time(&[now_2026]), None);
+        assert_eq!(quorum_time(&[now_2026, now_2026 + 5000]), None);
+        assert_eq!(quorum_time(&[now_2026, now_2026 + 10]), Some(now_2026 + 5));
     }
 }

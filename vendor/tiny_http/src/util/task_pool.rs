@@ -28,6 +28,10 @@ struct Sharing {
 
 /// Minimum number of active threads.
 static MIN_THREADS: usize = 4;
+/// Maximum number of worker threads to bound OS thread exhaustion.
+static MAX_THREADS: usize = 64;
+/// Maximum queued tasks when all worker threads are busy.
+static MAX_QUEUED: usize = 128;
 
 struct Registration<'a> {
     nb: &'a AtomicUsize,
@@ -46,6 +50,16 @@ impl<'a> Drop for Registration<'a> {
     }
 }
 
+struct ActiveGuard<'a> {
+    nb: &'a AtomicUsize,
+}
+
+impl<'a> Drop for ActiveGuard<'a> {
+    fn drop(&mut self) {
+        self.nb.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl TaskPool {
     pub fn new() -> TaskPool {
         let pool = TaskPool {
@@ -58,20 +72,41 @@ impl TaskPool {
         };
 
         for _ in 0..MIN_THREADS {
-            pool.add_thread(None)
+            pool.sharing.active_tasks.fetch_add(1, Ordering::AcqRel);
+            pool.add_thread(None);
         }
 
         pool
     }
 
     /// Executes a function in a thread.
-    /// If no thread is available, spawns a new one.
+    /// Atomically reserves a slot up to `MAX_THREADS` before spawning so concurrent
+    /// bursts cannot overshoot the thread cap; beyond that, queues up to `MAX_QUEUED`.
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
+        let reserved = self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 && {
+            let mut cur = self.sharing.active_tasks.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_THREADS {
+                    break false;
+                }
+                match self.sharing.active_tasks.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+
+        if reserved {
+            drop(queue);
             self.add_thread(Some(code));
-        } else {
+        } else if queue.len() < MAX_QUEUED {
             queue.push_back(code);
             self.sharing.condvar.notify_one();
         }
@@ -80,9 +115,10 @@ impl TaskPool {
     fn add_thread(&self, initial_fn: Option<Box<dyn FnMut() + Send>>) {
         let sharing = self.sharing.clone();
 
-        thread::spawn(move || {
-            let sharing = sharing;
-            let _active_guard = Registration::new(&sharing.active_tasks);
+        let spawned = thread::Builder::new().spawn(move || {
+            let _active_guard = ActiveGuard {
+                nb: &sharing.active_tasks,
+            };
 
             if let Some(mut f) = initial_fn {
                 f();
@@ -124,6 +160,9 @@ impl TaskPool {
                 task();
             }
         });
+        if spawned.is_err() {
+            self.sharing.active_tasks.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 

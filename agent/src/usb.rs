@@ -172,6 +172,9 @@ fn load_boot_snapshot() -> Option<GadgetSnapshot> {
 }
 
 pub fn enforce_usb_mode_on_boot() {
+    if firmware_switch_only() {
+        return;
+    }
     if parse_usb_default_mode(&read_persisted_config()) != Some("ncm") {
         return;
     }
@@ -480,7 +483,7 @@ pub fn usb_status(_state: &AppState) -> (u16, Value) {
         Ok(_) => Map::new(),
         Err(e) => return (503, json!({"ok": false, "error": e})),
     };
-    let ncm_available = Path::new(NCM_FUNC).exists();
+    let ncm_available = Path::new(NCM_FUNC).exists() && !firmware_switch_only();
     let bridge_members = bridge_members("br-lan");
     let persisted = read_persisted_config();
     let default_mode = parse_usb_default_mode(&persisted).unwrap_or("ecm");
@@ -988,6 +991,9 @@ mod tests {
 }
 
 fn preflight_ncm_switch() -> Result<(), String> {
+    if firmware_switch_only() {
+        return Err("This firmware supports RNDIS and ECM only".into());
+    }
     if !Path::new(GADGET_DIR).exists() {
         return Err("USB gadget configfs is not mounted".into());
     }
@@ -1048,6 +1054,40 @@ struct GadgetSnapshot {
     links: Vec<(PathBuf, PathBuf)>,
     bridge: Vec<String>,
 }
+fn is_confined_under(path: &Path, base: &str) -> bool {
+    path.is_absolute()
+        && path.starts_with(base)
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+}
+
+fn is_gadget_link_target(target: &Path) -> bool {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        Path::new(CONFIG_DIR).join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::RootDir => normalized.push("/"),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return false;
+                }
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::Prefix(_) => return false,
+        }
+    }
+    normalized.starts_with(GADGET_DIR)
+}
+
 impl GadgetSnapshot {
     fn to_json(&self) -> Value {
         json!({
@@ -1069,15 +1109,19 @@ impl GadgetSnapshot {
             .into_iter()
             .map(|(p, t)| (PathBuf::from(p), PathBuf::from(t)))
             .collect();
-        // Only links inside this gadget's configuration are ever restored.
-        if links.is_empty() || !links.iter().all(|(p, _)| p.starts_with(CONFIG_DIR)) {
+        // Only canonical links inside this gadget's configuration (and targets under GADGET_DIR) are ever restored.
+        if links.is_empty()
+            || !links
+                .iter()
+                .all(|(p, t)| is_confined_under(p, CONFIG_DIR) && is_gadget_link_target(t))
+        {
             return None;
         }
         Some(Self {
             udc: v["udc"].as_str().filter(|s| !s.is_empty())?.to_string(),
             attributes: pairs("attributes")?
                 .into_iter()
-                .filter(|(p, _)| p.starts_with(GADGET_DIR))
+                .filter(|(p, _)| is_confined_under(Path::new(p), GADGET_DIR))
                 .collect(),
             links,
             bridge: v["bridge"]
@@ -1688,5 +1732,67 @@ mod safety_tests {
         )
         .unwrap_err()
         .contains("restoration failed"));
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn audit_fix_tmp_gadget_snapshot_rejects_dotdot_traversal() {
+        let bad_link = json!({
+            "udc": "a600000.dwc3",
+            "attributes": [],
+            "links": [
+                ["/sys/kernel/config/usb_gadget/g1/configs/c.1/../../../../../../tmp/link-probe", "/sys/kernel/config/usb_gadget/g1/functions/gsi.ecm"]
+            ],
+            "bridge": ["usb0"]
+        });
+        assert!(GadgetSnapshot::from_json(&bad_link).is_none());
+
+        let bad_target = json!({
+            "udc": "a600000.dwc3",
+            "attributes": [],
+            "links": [
+                ["/sys/kernel/config/usb_gadget/g1/configs/c.1/f1", "../../../../../../etc/passwd"]
+            ],
+            "bridge": ["usb0"]
+        });
+        assert!(GadgetSnapshot::from_json(&bad_target).is_none());
+
+        let bad_attr = json!({
+            "udc": "a600000.dwc3",
+            "attributes": [
+                ["/sys/kernel/config/usb_gadget/g1/../../../../../../tmp/attr-probe", "1"]
+            ],
+            "links": [
+                ["/sys/kernel/config/usb_gadget/g1/configs/c.1/f1", "../../functions/gsi.ecm"]
+            ],
+            "bridge": ["usb0"]
+        });
+        let snap =
+            GadgetSnapshot::from_json(&bad_attr).expect("valid relative configfs link allowed");
+        assert!(
+            snap.attributes.is_empty(),
+            "traversal attribute must be dropped"
+        );
+    }
+
+    #[test]
+    fn audit_fix_h07_b31_blocks_ncm_everywhere_when_b31_simulated() {
+        if std::env::var("AUDIT_SIMULATE_B31").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(firmware_switch_only());
+        assert_eq!(supported_modes(), vec!["rndis", "ecm"]);
+
+        let state = AppState::new();
+        let (st_set, _) = usb_mode_set(&state, br#"{"mode":"ncm","confirm_experimental":true}"#);
+        assert_eq!(st_set, 400);
+
+        assert!(preflight_ncm_switch().is_err());
+        let (st_def, _) = usb_default_set(&state, br#"{"mode":"ncm","confirm_experimental":true}"#);
+        assert_eq!(st_def, 400);
     }
 }

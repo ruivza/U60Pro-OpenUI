@@ -132,7 +132,11 @@ static int allowed_request(const uint8_t *p,size_t n) {
 }
 static int exchange(uint8_t *request,size_t n,uint8_t *response,size_t *response_len,const char *label) {
     *response_len=0;
-    if(!allowed_request(request,n)||(interrupted&&!rolling_back&&request[2]!=3&&request[2]!=8&&request[2]!=15)) return 0;
+    /* During an interrupted pre-commit cleanup, allow close/unlink/stat AND EFS sync (48/49)
+     * so unlinked staging siblings are durably flushed and cannot resurrect after reboot. */
+    int allow_cleanup_op=(request[2]==3||request[2]==8||request[2]==15||
+                          (!commit_attempted&&(request[2]==48||request[2]==49)));
+    if(!allowed_request(request,n)||(interrupted&&!rolling_back&&!allow_cleanup_op)) return 0;
     pthread_mutex_lock(&mutex);
     memcpy(wanted,request,4);pending=1;answer_len=0;
     frame_len=0;frame_escape=0;frame_bad=0;

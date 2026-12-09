@@ -102,6 +102,10 @@ fn main() {
             eprintln!("[WARN] ignoring invalid ZTE_AGENT_PIN: {e}");
         }
     }
+    // Scrub credentials from the process environment on the single startup thread
+    // before spawning any worker thread or child process (mihomo, curl, lpac, sh, ...).
+    std::env::remove_var("ZTE_AGENT_PASSWORD");
+    std::env::remove_var("ZTE_AGENT_PIN");
 
     // Event bus: single `ubus listen` process dispatches to subscribers
     let event_bus = EventBus::new();
