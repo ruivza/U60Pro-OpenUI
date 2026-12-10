@@ -277,6 +277,23 @@ fn hook_first(rules: &str, prefix: &str, own: &str) -> Option<bool> {
             .all(|l| l.contains(&ours) || l.contains("-j OUDNS_") || l.contains("-j OUUP_")),
     )
 }
+/// Where `-S PREROUTING` jumps to `{prefix}_MARK` in `mangle`: must be present and after
+/// any stock mark writers (such as B31's `mark_not_accel`, which overwrites the full 32-bit
+/// mark with `0x100/0xffffffff`). Only OpenUI sibling chains and non-marking `TTL` rules may
+/// appear after it.
+fn hook_last(rules: &str, prefix: &str, own: &str) -> Option<bool> {
+    let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
+    let target = format!("-j {prefix}_{own}");
+    let at = jumps.iter().position(|l| l.ends_with(&target))?;
+    let ours = format!("-j {prefix}_");
+    Some(jumps[at + 1..].iter().all(|l| {
+        l.contains(&ours)
+            || l.contains("-j OUDNS_")
+            || l.contains("-j OUUP_")
+            || l.contains("-j TTL ")
+            || l.ends_with("-j TTL")
+    }))
+}
 /// Packets the kill-switch rejected: marked traffic that was not routed into the TUN.
 fn rejected(counters: &str) -> u64 {
     counters
@@ -290,7 +307,12 @@ fn firewall() -> Value {
     let (mut missing, mut displaced) = (vec![], vec![]);
     for (table, chain, own) in HOOKS {
         let rules = output("iptables", &["-w", "2", "-t", table, "-S", chain], 5);
-        match hook_first(&rules, p, own) {
+        let placed = if table == "mangle" && chain == "PREROUTING" && own == "MARK" {
+            hook_last(&rules, p, own)
+        } else {
+            hook_first(&rules, p, own)
+        };
+        match placed {
             None => missing.push(format!("{p}_{own}")),
             Some(false) => displaced.push(format!("{p}_{own}")),
             Some(true) => {}
@@ -464,6 +486,22 @@ mod tests {
         let pushed = "-P FORWARD DROP\n-A FORWARD -j QCMAP_FWD\n-A FORWARD -j OUCL_FWD\n";
         assert_eq!(hook_first(pushed, "OUCL", "FWD"), Some(false));
         assert_eq!(hook_first("-A INPUT -j OUCL_DNS4\n", "OUCL", "DNS"), None);
+        // `mangle PREROUTING` MARK must come AFTER stock mark writers like B31's `mark_not_accel`.
+        let b31_mangle = "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n-A PREROUTING -j remote_mark\n-A PREROUTING -j OUCL_MARK\n";
+        assert_eq!(hook_last(b31_mangle, "OUCL", "MARK"), Some(true));
+        let with_ttl = "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n-A PREROUTING -j OUCL_MARK\n-A PREROUTING -i br-lan -j TTL --ttl-set 65\n";
+        assert_eq!(hook_last(with_ttl, "OUCL", "MARK"), Some(true));
+        let overwritten =
+            "-P PREROUTING ACCEPT\n-A PREROUTING -j OUCL_MARK\n-A PREROUTING -j mark_not_accel\n";
+        assert_eq!(hook_last(overwritten, "OUCL", "MARK"), Some(false));
+        assert_eq!(
+            hook_last(
+                "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n",
+                "OUCL",
+                "MARK"
+            ),
+            None
+        );
         let counters = "Chain OUCL_FWD (1 references)\n    pkts      bytes target     prot opt in     out     source               destination\n       5      300 ACCEPT     all  --  ou-clash0 br-lan  0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED\n      42     2520 REJECT     all  --  br-lan !br-lan  0.0.0.0/0            0.0.0.0/0            mark match 0x20000000/0x20000000 reject-with icmp-port-unreachable\n";
         assert_eq!(rejected(counters), 42);
     }

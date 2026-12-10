@@ -357,6 +357,17 @@ ans=$(ip netns exec "$C" dig +short +time=3 +tries=1 @8.8.8.8 router-only-direct
 echo "PASS: Router-only interception mode verified"
 
 # ── 10. WireGuard Remote DoH (:6054 + 0x40000000 + table 10420 + kill-switch) ──
+# Simulate B31's stock `mark_not_accel` chain (`--set-xmark 0x100/0xffffffff` on port 53/80/443/icmp)
+# in `mangle PREROUTING` BEFORE applying `wg-doh.sh` so this test fails if `OUWG_MARK` is ever
+# inserted ahead of `mark_not_accel` and gets its `0x40000000` mark wiped.
+ip netns exec "$R" sh -eu -c '
+  iptables -t mangle -N mark_not_accel
+  iptables -t mangle -A mark_not_accel -p udp --dport 53 -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A mark_not_accel -p tcp --dport 53 -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A mark_not_accel -p tcp --dport 443 -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A mark_not_accel -p icmp -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A PREROUTING -j mark_not_accel
+'
 ip netns exec "$R" sh "$BASE/apply-full.sh"
 ip netns exec "$R" sh "$BASE/wg-doh.sh"
 : > "$BASE/remote_doh.log"
@@ -367,7 +378,7 @@ if grep -qx '198.18.0.1' "$BASE/remote_doh.log"; then
   echo "FAIL: WG Remote DoH leaked over WAN (198.18.0.1)!"; exit 1
 fi
 [ "$(wc -l < "$BASE/plain53_trap.log")" -eq 0 ] || { echo "FAIL: WG Remote DoH leaked plaintext port-53"; exit 1; }
-echo "PASS: WireGuard Remote DoH traversed ou-wg0 (10.200.0.1) with 0 WAN leaks"
+echo "PASS: WireGuard Remote DoH survived B31 mark_not_accel and traversed ou-wg0 (10.200.0.1) with 0 WAN leaks"
 
 # Kill-switch: delete ou-wg0 and verify fresh query fails closed with 0 WAN leaks
 : > "$BASE/remote_doh.log"

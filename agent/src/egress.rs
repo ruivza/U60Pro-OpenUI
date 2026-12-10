@@ -237,9 +237,15 @@ ip -4 route flush table {table} 2>/dev/null || true
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REJECT\n"));
         }
         // Attach marking last, after all forwarding and DNS protection is ready.
+        // Append `{p}_MARK` to the end of `mangle PREROUTING` so stock B31 rules like
+        // `mark_not_accel` (`--set-xmark 0x100/0xffffffff`) execute first and cannot wipe
+        // our tunnel bit (`--set-xmark {mark}/{mark}` preserves lower stock bits).
         out.push_str(&format!(
             "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -I \"$3\" 1 -j \"$4\"; done\n",
-            self.specs(true, &[5, 6, 7, 3, 4, 2, 1, 0])
+            self.specs(true, &[5, 6, 7, 3, 4, 2, 1])
+        ));
+        out.push_str(&format!(
+            "iptables -w 2 -t mangle -A PREROUTING -j {p}_MARK\n"
         ));
         out
     }
@@ -335,7 +341,8 @@ done
         )
         .map_err(|_| format!("Cannot record {label} resource ownership"))
     }
-    /// Exits non-zero unless every hook, the rule and both table routes are present.
+    /// Exits non-zero unless every hook, the rule and both table routes are present,
+    /// and `{prefix}_MARK` remains after any stock `mangle PREROUTING` mark writers.
     pub fn health_check(&self) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         format!(
@@ -345,6 +352,7 @@ for spec in {}; do
  set -- $spec
  "$1" -w 2 -t "$2" -C "$3" -j "$4" 2>/dev/null
 done
+iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ /-j OU(WG|CL|DNS|UP)_/) {{ bad = 1; exit }} if ($NF == c) seen = 1 }} END {{ exit (bad || !seen) }}'
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
 ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}'
 ip -4 route show table {table} | grep -q 'default dev {iface}'
@@ -355,5 +363,86 @@ ip -4 route show table {table} | grep -q 'unreachable default'
     }
     pub fn healthy(&self) -> bool {
         run("sh", &["-c", &self.health_check()]).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: Egress = Egress {
+        label: "Test",
+        prefix: "OUWG",
+        mark: "0x40000000",
+        table: "10420",
+        iface: "ou-wg0",
+        dir: "/tmp/test-egress",
+        owner: "test",
+        masquerade: true,
+        accept_input: false,
+    };
+
+    #[test]
+    fn policy_appends_mangle_mark_at_end_of_prerouting() {
+        let script = SAMPLE.policy_with_dns("all", &[], DnsTarget::RedirectPort(6054));
+        assert!(
+            script.contains("iptables -w 2 -t mangle -A PREROUTING -j OUWG_MARK\n"),
+            "mangle PREROUTING hook must be appended after stock mark writers"
+        );
+        assert!(
+            !script.contains("'iptables mangle PREROUTING OUWG_MARK'"),
+            "OUWG_MARK must not be inserted at position 1 ahead of mark_not_accel"
+        );
+        assert!(script.contains("'iptables nat PREROUTING OUWG_DNS'"));
+        assert!(script.contains("'iptables filter FORWARD OUWG_FWD'"));
+    }
+
+    #[test]
+    fn health_check_verifies_mark_chain_is_after_stock_mark_writers() {
+        let hc = SAMPLE.health_check();
+        let awk_line = hc
+            .lines()
+            .find(|l| l.contains("iptables -w 2 -t mangle -S PREROUTING"))
+            .expect("missing mangle PREROUTING ordering check");
+        let awk_cmd = awk_line.split_once('|').unwrap().1.trim();
+
+        let check = |rules: &str| {
+            process_runner::output(
+                Command::new("sh").args(["-c", awk_cmd]),
+                Some(rules.as_bytes()),
+                Duration::from_secs(5),
+                4096,
+            )
+            .unwrap()
+            .status
+            .success()
+        };
+
+        // B31 stock chains before OUWG_MARK -> healthy.
+        assert!(check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n\
+             -A PREROUTING -j mark_ptmap_3wan\n\
+             -A PREROUTING -j remote_mark\n\
+             -A PREROUTING -j OUWG_MARK\n"
+        ));
+        // Non-marking TTL spoofing rule after OUWG_MARK -> still healthy.
+        assert!(check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -i br-lan -j TTL --ttl-set 65\n"
+        ));
+        // Stock mark writer appended after OUWG_MARK -> unhealthy (triggers re-apply).
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -j mark_not_accel\n"
+        ));
+        // Missing OUWG_MARK -> unhealthy.
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n"
+        ));
     }
 }

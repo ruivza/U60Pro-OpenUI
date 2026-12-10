@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -68,6 +68,13 @@ const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(90);
 const HOOKS_EVERY: Duration = Duration::from_secs(15);
 const PROBE_DOMAINS: [&str; 2] = ["www.baidu.com", "example.com"];
 const REMOTE_PROBE_DOMAIN: &str = "example.com";
+/// Single-query Local DoH probe timeout (5 s accommodates high-RTT cellular roaming + RRC wake-up).
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// SmartDNS Release48.5 resolves domain-only DoH upstreams via `-bootstrap-dns` quickly,
+/// but waits ~4 s before promoting `pending_server` into the `local` group (returning
+/// immediate `RCODE 2` meanwhile). Retry `RCODE 2` during this cold-start grace window.
+const DOMAIN_COLD_START_GRACE: Duration = Duration::from_secs(8);
+const DOMAIN_COLD_START_POLL: Duration = Duration::from_millis(500);
 
 pub(crate) const DEFAULT_LOCAL_SERVERS: &[&str] = &[
     "https://223.5.5.5/dns-query",
@@ -932,6 +939,218 @@ fn probe_local_port(timeout: Duration) -> Result<(u64, Vec<Ipv4Addr>), String> {
     Err(last_err)
 }
 
+fn url_host_is_ip(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(v6_rest) = authority.strip_prefix('[') {
+        return v6_rest
+            .split_once(']')
+            .is_some_and(|(h, _)| h.parse::<Ipv6Addr>().is_ok());
+    }
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(h, _)| h)
+        .trim_end_matches('.');
+    host.parse::<Ipv4Addr>().is_ok()
+}
+
+fn has_ip_upstream(servers: &[String]) -> bool {
+    servers.iter().any(|u| url_host_is_ip(u))
+}
+
+fn probe_local_with_warmup(
+    timeout: Duration,
+    domain_only_cold_start: bool,
+) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    if !domain_only_cold_start {
+        return probe_local_port(timeout);
+    }
+    let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
+    loop {
+        match probe_local_port(timeout) {
+            Ok(res) => return Ok(res),
+            Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
+                std::thread::sleep(DOMAIN_COLD_START_POLL);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Installs a minimal seccomp-BPF filter on the SmartDNS child process that rejects
+/// `setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, ...)` with `ENOPROTOOPT`.
+///
+/// SmartDNS Release48.5 unconditionally enables client-side TCP Fast Open on every
+/// TCP/TLS/HTTPS upstream socket, and ZTE B31 ships with `tcp_fastopen=1` and
+/// `tcp_fastopen_blackhole_timeout_sec=0`. Roaming cellular middleboxes silently drop
+/// TFO SYN packets for ~6 s, colliding with SmartDNS's 6 s connect timeout and causing
+/// intermittent `RCODE 2` failures. Rejecting `TCP_FASTOPEN_CONNECT` per-process makes
+/// SmartDNS fall back cleanly to standard TCP handshakes without mutating global sysctl.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn install_disable_tfo_seccomp() -> bool {
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+    // Linux `<linux/tcp.h>` constant (identical across architectures).
+    const TCP_FASTOPEN_CONNECT: u32 = 30;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7; // EM_AARCH64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E; // EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+
+    const OFF_NR: u32 = 0;
+    const OFF_ARCH: u32 = 4;
+    // `struct seccomp_data`: args[1] (level) at +24, args[2] (optname) at +32 (little-endian).
+    const OFF_ARG1_LO: u32 = 24;
+    const OFF_ARG1_HI: u32 = 28;
+    const OFF_ARG2_LO: u32 = 32;
+    const OFF_ARG2_HI: u32 = 36;
+
+    let nr_setsockopt = libc::SYS_setsockopt as u32;
+    let sol_tcp = libc::IPPROTO_TCP as u32;
+    let ret_enoprotoopt = SECCOMP_RET_ERRNO | ((libc::ENOPROTOOPT as u32) & 0xffff);
+
+    let filter = [
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARCH,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 11,
+            k: AUDIT_ARCH,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_NR,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 9,
+            k: nr_setsockopt,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_LO,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 7,
+            k: sol_tcp,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_HI,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 5,
+            k: 0,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG2_LO,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 3,
+            k: TCP_FASTOPEN_CONNECT,
+        },
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG2_HI,
+        },
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: 0,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: ret_enoprotoopt,
+        },
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ];
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+    // Best-effort: kernels without CONFIG_SECCOMP_FILTER return EINVAL and continue normally.
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) == 0
+        {
+            return libc::prctl(
+                libc::PR_SET_SECCOMP,
+                SECCOMP_MODE_FILTER,
+                (&prog as *const SockFprog) as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) == 0;
+        }
+    }
+    false
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+fn install_disable_tfo_seccomp() -> bool {
+    false
+}
+
 // ---------- Process management ----------
 
 fn ensure_run_dir() -> Result<(), String> {
@@ -1016,13 +1235,20 @@ fn start_smartdns(
     stop_proc(slot, pidfile);
     storage::atomic_write(Path::new(conf_path), conf_text.as_bytes())
         .map_err(|_| "Cannot write SmartDNS configuration")?;
-    let child = Command::new(SMARTDNS)
-        .args(["-f", "-c", conf_path, "-p", "-"])
+    let mut cmd = Command::new(SMARTDNS);
+    cmd.args(["-f", "-c", conf_path, "-p", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "Cannot start SmartDNS")?;
+        .stderr(Stdio::null());
+    // SAFETY: `install_disable_tfo_seccomp` only invokes async-signal-safe `prctl` syscalls
+    // with stack-allocated structs before `execve`.
+    unsafe {
+        cmd.pre_exec(|| {
+            install_disable_tfo_seccomp();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|_| "Cannot start SmartDNS")?;
     let _ = storage::atomic_write(Path::new(pidfile), child.id().to_string().as_bytes());
     *slot = Some(Proc {
         child,
@@ -1076,7 +1302,7 @@ fn smartdns_version() -> Option<String> {
     })
 }
 
-fn lan_ip() -> Option<String> {
+pub(crate) fn lan_ip() -> Option<String> {
     egress::run(
         "ip",
         &[
@@ -1341,7 +1567,8 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             HEALTHY_PROBE_EVERY,
         ) {
             sup.last_probe = Some(now);
-            if probe_local_port(Duration::from_secs(3)).is_ok() {
+            let domain_only_cold_start = local_restarted && !has_ip_upstream(&s.local_servers);
+            if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, domain_only_cold_start).is_ok() {
                 sup.consecutive_fails = 0;
                 true
             } else {
@@ -1644,7 +1871,7 @@ pub fn test() -> (u16, Value) {
             proc_alive(&mut slot).is_some()
         };
         if running {
-            match probe_local_port(Duration::from_secs(4)) {
+            match probe_local_port(LOCAL_PROBE_TIMEOUT) {
                 Ok((ms, ips)) => json!({
                     "ok": true,
                     "via": "smartdns-local",
@@ -2108,6 +2335,98 @@ mod tests {
         )
         .unwrap_err()
         .starts_with("Configuration changed;"));
+    }
+
+    #[test]
+    fn detects_ip_vs_domain_upstreams_for_cold_start_warmup() {
+        assert!(url_host_is_ip("https://1.1.1.1/dns-query"));
+        assert!(url_host_is_ip("https://223.5.5.5:443/dns-query"));
+        assert!(url_host_is_ip("tls://1.12.12.12:853"));
+        assert!(url_host_is_ip("https://[2606:4700:4700::1111]/dns-query"));
+        assert!(!url_host_is_ip("https://cloudflare-dns.com/dns-query"));
+        assert!(!url_host_is_ip("tls://dns.quad9.net:853"));
+        assert!(!has_ip_upstream(&[
+            "https://cloudflare-dns.com/dns-query".into(),
+            "https://dns.alidns.com/dns-query".into(),
+        ]));
+        assert!(has_ip_upstream(&[
+            "https://cloudflare-dns.com/dns-query".into(),
+            "https://1.1.1.1/dns-query".into(),
+        ]));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn seccomp_filter_blocks_only_tcp_fastopen_connect() {
+        const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
+        // SAFETY: child only calls async-signal-safe POSIX syscalls and `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            if !install_disable_tfo_seccomp() {
+                // Skip assertion gracefully only if kernel/container disallows seccomp.
+                unsafe { libc::_exit(77) };
+            }
+            unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                if fd < 0 {
+                    libc::_exit(10);
+                }
+                let one: libc::c_int = 1;
+                let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let r_tfo = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    TCP_FASTOPEN_CONNECT,
+                    (&one as *const libc::c_int).cast(),
+                    sz,
+                );
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if r_tfo != -1 {
+                    libc::_exit(11);
+                }
+                if err != libc::ENOPROTOOPT {
+                    libc::_exit(12);
+                }
+                if libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&one as *const libc::c_int).cast(),
+                    sz,
+                ) != 0
+                {
+                    libc::_exit(13);
+                }
+                if libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const libc::c_int).cast(),
+                    sz,
+                ) != 0
+                {
+                    libc::_exit(14);
+                }
+                libc::close(fd);
+                libc::_exit(0);
+            }
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status),
+            "child terminated abnormally: {status}"
+        );
+        let code = libc::WEXITSTATUS(status);
+        assert!(
+            code == 0 || code == 77,
+            "seccomp TFO filter child failed with exit code {code}"
+        );
     }
 
     #[test]

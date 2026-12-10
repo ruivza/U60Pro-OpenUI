@@ -688,6 +688,8 @@ fn options<'a>(
     s: &'a Settings,
     managed: Option<&'a dns_doh::ManagedClashDns>,
     has_geosite: bool,
+    lan_dns: Option<&'a str>,
+    tailscale_dns: Option<&'a str>,
 ) -> Options<'a> {
     Options {
         proxy_mode: &s.proxy_mode,
@@ -702,6 +704,8 @@ fn options<'a>(
             bootstrap_servers: &m.bootstrap_servers,
             extra_fake_ip_filter: &m.extra_fake_ip_filter,
             has_geosite,
+            lan_dns,
+            tailscale_dns,
         }),
     }
 }
@@ -751,9 +755,25 @@ fn test_composed(
     let managed = dns_doh::managed_clash_dns();
     let has_geosite =
         Path::new(GEODATA).join("GeoSite.dat").is_file() || home.join("GeoSite.dat").is_file();
+    let lan_dns = managed.as_ref().and_then(|_| dns_doh::lan_ip());
+    let tailscale_dns = managed.as_ref().and_then(|_| {
+        Path::new("/sys/class/net/tailscale0")
+            .exists()
+            .then_some("100.100.100.100")
+    });
     storage::atomic_write(
         candidate,
-        clash_config::compose(map, &options(s, managed.as_ref(), has_geosite)).as_bytes(),
+        clash_config::compose(
+            map,
+            &options(
+                s,
+                managed.as_ref(),
+                has_geosite,
+                lan_dns.as_deref(),
+                tailscale_dns,
+            ),
+        )
+        .as_bytes(),
     )
     .map_err(|_| "Cannot write Clash profile")?;
     test_profile(core, home, candidate).inspect_err(|_| {
@@ -1933,7 +1953,10 @@ echo "configuration file $5 test is successful"
         let tested = fs::read_to_string(root.join("tested.yaml")).unwrap();
         assert_eq!(
             tested,
-            clash_config::compose(&profile("aes-128-gcm"), &options(&s, None, false))
+            clash_config::compose(
+                &profile("aes-128-gcm"),
+                &options(&s, None, false, None, None),
+            )
         );
         assert!(tested.contains("stack: gvisor") && tested.contains("mode: global"));
         assert_eq!(left_in_home(), 0);
@@ -1973,7 +1996,7 @@ echo "configuration file $5 test is successful"
             let o = Options {
                 log_level: "info",
                 controller: socket.to_str().unwrap(),
-                ..options(&s, None, false)
+                ..options(&s, None, false, None, None)
             };
             let text = clash_config::compose(&clash_config::parse(profile).unwrap(), &o);
             fs::write(p.join("config.yaml"), text).unwrap();
