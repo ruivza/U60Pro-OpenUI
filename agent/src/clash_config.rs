@@ -80,16 +80,17 @@ const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "time.*.com",
     "ntp.*.com",
 ];
-/// Local/LAN/Tailscale domains kept on Local DoH in both Rule and Global managed modes.
-const MANAGED_LOCAL_POLICY_DOMAINS: &[&str] = &[
+/// Private/LAN domains resolved strictly via the router's local `system` resolver
+/// (`/etc/hosts` + DHCP leases) so internal hostnames never leak to public DoH servers.
+const MANAGED_PRIVATE_POLICY_DOMAINS: &[&str] = &[
     "+.lan",
     "+.local",
     "+.home.arpa",
     "+.ztedevice.com",
     "+.zte.home",
-    "+.ts.net",
-    "+.tailscale.com",
 ];
+/// Public Tailscale control-plane domains kept on direct Local DoH in both Rule and Global modes.
+const MANAGED_DIRECT_PUBLIC_DOMAINS: &[&str] = &["+.ts.net", "+.tailscale.com"];
 
 pub struct ManagedDns<'a> {
     pub local_servers: &'a [String],
@@ -285,28 +286,48 @@ fn managed_dns(source: Option<&Value>, o: &Options, m: &ManagedDns) -> Value {
         "direct" => {
             out.insert(key("respect-rules"), Value::Bool(false));
             out.insert(key("nameserver"), string_vec(&local_direct));
+            let mut policy = Mapping::new();
+            if m.has_geosite {
+                policy.insert(key("geosite:private"), strings(&["system"]));
+            }
+            for dom in MANAGED_PRIVATE_POLICY_DOMAINS {
+                policy.insert(key(dom), strings(&["system"]));
+            }
+            out.insert(key("nameserver-policy"), Value::Mapping(policy));
         }
         "global" => {
+            // Global mode: all public lookups use Remote DoH; private LAN names stay local
+            // (`system`), and Tailscale control domains stay on direct Local DoH.
             out.insert(key("respect-rules"), Value::Bool(true));
             out.insert(key("nameserver"), string_vec(m.remote_servers));
             let mut policy = Mapping::new();
-            for dom in MANAGED_LOCAL_POLICY_DOMAINS {
+            if m.has_geosite {
+                policy.insert(key("geosite:private"), strings(&["system"]));
+            }
+            for dom in MANAGED_PRIVATE_POLICY_DOMAINS {
+                policy.insert(key(dom), strings(&["system"]));
+            }
+            for dom in MANAGED_DIRECT_PUBLIC_DOMAINS {
                 policy.insert(key(dom), string_vec(&local_direct));
             }
             out.insert(key("nameserver-policy"), Value::Mapping(policy));
         }
         _ => {
-            // Rule mode (default): split Local DoH (#DIRECT) vs Remote DoH (via rules).
+            // Rule mode (default): private LAN names -> router `system`, CN/Tailscale -> Local DoH (#DIRECT),
+            // everything else -> Remote DoH (routed via rules).
             out.insert(key("respect-rules"), Value::Bool(true));
             out.insert(key("nameserver"), string_vec(m.remote_servers));
             let mut policy = Mapping::new();
             if m.has_geosite {
-                policy.insert(key("geosite:private"), string_vec(&local_direct));
+                policy.insert(key("geosite:private"), strings(&["system"]));
                 policy.insert(key("geosite:cn"), string_vec(&local_direct));
             } else {
                 policy.insert(key("+.cn"), string_vec(&local_direct));
             }
-            for dom in MANAGED_LOCAL_POLICY_DOMAINS {
+            for dom in MANAGED_PRIVATE_POLICY_DOMAINS {
+                policy.insert(key(dom), strings(&["system"]));
+            }
+            for dom in MANAGED_DIRECT_PUBLIC_DOMAINS {
                 policy.insert(key(dom), string_vec(&local_direct));
             }
             out.insert(key("nameserver-policy"), Value::Mapping(policy));
@@ -939,6 +960,8 @@ rules:
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
         let rp = rule["nameserver-policy"].as_mapping().unwrap();
+        assert_eq!(rp["geosite:private"], strings(&["system"]));
+        assert_eq!(rp["+.lan"], strings(&["system"]));
         assert_eq!(
             rp["geosite:cn"],
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
@@ -962,7 +985,8 @@ rules:
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
 
-        // Global mode: Remote DoH uniformly (no geosite:cn local leak), node bootstrap stays #DIRECT.
+        // Global mode: Remote DoH uniformly (no geosite:cn local leak), private LAN stays on
+        // router `system`, and node bootstrap stays #DIRECT.
         let global = render("global", true);
         assert_eq!(global["respect-rules"], Value::Bool(true));
         assert_eq!(
@@ -975,16 +999,24 @@ rules:
         );
         let gp = global["nameserver-policy"].as_mapping().unwrap();
         assert!(gp.get("geosite:cn").is_none());
-        assert!(gp.get("+.lan").is_some());
+        assert_eq!(gp["geosite:private"], strings(&["system"]));
+        assert_eq!(gp["+.lan"], strings(&["system"]));
+        assert_eq!(
+            gp["+.ts.net"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
 
-        // Direct mode: Local DoH (#DIRECT) uniformly, never touches Remote DoH.
+        // Direct mode: Local DoH (#DIRECT) uniformly for public names, private LAN stays `system`.
         let direct = render("direct", true);
         assert_eq!(direct["respect-rules"], Value::Bool(false));
         assert_eq!(
             direct["nameserver"],
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
-        assert!(direct.get("nameserver-policy").is_none());
+        let dp = direct["nameserver-policy"].as_mapping().unwrap();
+        assert_eq!(dp["geosite:private"], strings(&["system"]));
+        assert_eq!(dp["+.lan"], strings(&["system"]));
+        assert!(dp.get("geosite:cn").is_none());
     }
 
     #[test]

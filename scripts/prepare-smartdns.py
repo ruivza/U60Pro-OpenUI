@@ -28,6 +28,16 @@ def main() -> None:
     parser.add_argument('--output', default='build/smartdns/smartdns')
     parser.add_argument('--no-verify', action='store_true', help='accept a checksum other than SHA256')
     args = parser.parse_args()
+    path = Path(args.output).resolve()
+    if path.is_file() and not args.no_verify:
+        existing = path.read_bytes()
+        if len(existing) <= LIMIT and hashlib.sha256(existing).hexdigest() == SHA256:
+            check_elf(existing)
+            path.chmod(0o700)
+            path.with_name(path.name + '.sha256').write_text(f'{SHA256}  {path.name}\n')
+            size = len(existing) / (1024 * 1024)
+            print(f'Cached SmartDNS {VERSION} ({BUILD}) -> {path} [{size:.2f} MiB, sha256 {SHA256}]')
+            return
     request = urllib.request.Request(URL, headers={'User-Agent': 'openui-prepare-smartdns'})
     with urllib.request.urlopen(request, timeout=60) as response:
         data = response.read(LIMIT + 1)
@@ -37,7 +47,6 @@ def main() -> None:
     digest = hashlib.sha256(data).hexdigest()
     if digest != SHA256 and not args.no_verify:
         raise SystemExit(f'SmartDNS checksum {digest} does not match the pinned {SHA256}')
-    path = Path(args.output).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     path.chmod(0o700)

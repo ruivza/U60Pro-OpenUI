@@ -21,18 +21,19 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Condvar, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const SMARTDNS: &str = "/data/bin/smartdns";
-pub(crate) const LOCAL_PORT: u16 = 5353;
+/// Non-mDNS high ports (6053/6054/6055) avoid collisions with standard mDNS (5353/udp).
+pub(crate) const LOCAL_PORT: u16 = 6053;
 /// Loopback-only uncached listener used for live upstream health probes (`-no-cache`), so
 /// `serve-expired yes` on `LOCAL_PORT` never masks an upstream DoH outage from fail-open detection.
-const LOCAL_PROBE_PORT: u16 = 5355;
-pub(crate) const WG_REMOTE_PORT: u16 = 5354;
+const LOCAL_PROBE_PORT: u16 = 6055;
+pub(crate) const WG_REMOTE_PORT: u16 = 6054;
 /// Distinct fwmark bit (bit 28) outside WireGuard (0x40000000), Clash (0x20000000), and
 /// Tailscale (0x00ff0000). Marks Local SmartDNS outbound/bootstrap packets to prevent loops.
 pub(crate) const BYPASS_MARK: &str = "0x10000000";
@@ -60,6 +61,10 @@ const MAX_SERVERS: usize = 6;
 const MAX_BOOTSTRAP: usize = 4;
 const MAX_EXTRA_FILTER: usize = 64;
 const LOOP_TICK: Duration = Duration::from_secs(5);
+/// Steady-state external DoH probe interval while Local DoH is healthy (avoids waking the
+/// cellular modem every 5 s). On startup, config change, restart, or probe failure the
+/// supervisor probes on `LOOP_TICK` (5 s) for rapid fail-open (~10 s) and recovery.
+const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(90);
 const HOOKS_EVERY: Duration = Duration::from_secs(15);
 const PROBE_DOMAINS: [&str; 2] = ["www.baidu.com", "example.com"];
 const REMOTE_PROBE_DOMAIN: &str = "example.com";
@@ -75,16 +80,37 @@ pub(crate) const DEFAULT_BOOTSTRAP_SERVERS: &[&str] = &["223.5.5.5", "119.29.29.
 /// Serializes settings mutations (`PUT /api/dns/doh`). Never held while calling into
 /// Clash, WireGuard, or Wi-Fi uplink to avoid lock-order inversions.
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
-/// Dedicated lock for the WireGuard Remote SmartDNS child process (port 5354).
+/// Dedicated lock for the WireGuard Remote SmartDNS child process (port 6054).
 /// Safe to acquire from `wireguard.rs` while holding `transition::lock()` + `wireguard::lock()`.
 static WG_PROC_LOCK: Mutex<Option<Proc>> = Mutex::new(None);
-/// Local SmartDNS child process (port 5353), owned by the supervisor thread.
+/// Local SmartDNS child process (port 6053), owned by the supervisor thread.
 static LOCAL_PROC: Mutex<Option<Proc>> = Mutex::new(None);
-/// Lock-free flag read by `wifi_uplink.rs` to yield plaintext `OUUP_DNS`/`OUUP_OUT`
-/// while Local DoH is actively intercepting LAN/host DNS.
+/// Lock-free active flag (used internally for 2-strike fail-open decisions).
 static LOCAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Exact runtime DNS interception scope shared with `wifi_uplink.rs`, so `OUUP_DNS` /
+/// `OUUP_OUT` yield ONLY for traffic that `OUDNS_*` actually intercepts.
+static UPLINK_COVERAGE: Mutex<UplinkCoverage> = Mutex::new(UplinkCoverage::none());
 static RUNTIME_STATUS: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus::new());
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UplinkCoverage {
+    /// `OUDNS_LAN` intercepts all non-tunnel LAN port-53 queries (`intercept_all_lan_dns`).
+    pub lan_all: bool,
+    /// `OUDNS_LAN` intercepts only queries destined for this router LAN IPv4 address.
+    pub lan_router_ip: Option<String>,
+    /// `OUDNS_OUT` intercepts unmarked router host port-53 queries (`intercept_host_dns`).
+    pub host: bool,
+}
+impl UplinkCoverage {
+    pub(crate) const fn none() -> Self {
+        Self {
+            lan_all: false,
+            lan_router_ip: None,
+            host: false,
+        }
+    }
+}
 
 struct Proc {
     child: Child,
@@ -505,10 +531,13 @@ pub(crate) fn clash_managed() -> bool {
     load().is_ok_and(|s| s.clash_dns_policy == "managed")
 }
 
-/// True while `OUDNS_LAN` / `OUDNS_OUT` are actively intercepting non-tunnel DNS.
-/// Read by `wifi_uplink.rs` so `OUUP_DNS` yields to encrypted Local DoH.
-pub(crate) fn local_active() -> bool {
-    LOCAL_ACTIVE.load(Ordering::SeqCst)
+/// Exact traffic scope currently intercepted by `OUDNS_LAN` / `OUDNS_OUT`.
+/// Read by `wifi_uplink.rs` so `OUUP_DNS`/`OUUP_OUT` yield only where Local DoH covers them.
+pub(crate) fn uplink_coverage() -> UplinkCoverage {
+    UPLINK_COVERAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub(crate) fn wake() {
@@ -686,13 +715,12 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
             ));
         }
     }
-    if plan.lan_active {
+    let lan_rule_active = plan.lan_active && (plan.intercept_all_lan || plan.lan_ip.is_some());
+    if lan_rule_active {
         let dst = if plan.intercept_all_lan {
             String::new()
-        } else if let Some(ip) = plan.lan_ip {
-            format!(" -d {ip}/32")
         } else {
-            String::new()
+            format!(" -d {}/32", plan.lan_ip.unwrap())
         };
         for proto in ["udp", "tcp"] {
             out.push_str(&format!(
@@ -724,7 +752,7 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
     // Attach jumps only for chains that are needed; detach idle hooks cleanly.
     let active_flags = [
         plan.local_port_open || plan.wg_port_open,
-        plan.lan_active,
+        lan_rule_active,
         plan.host_active,
         plan.ipv6_block,
         plan.ipv6_block,
@@ -746,9 +774,10 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
 
 fn firewall_hooks_check(plan: FirewallPlan<'_>) -> String {
     let p = PREFIX;
+    let lan_rule_active = plan.lan_active && (plan.intercept_all_lan || plan.lan_ip.is_some());
     let active_flags = [
         plan.local_port_open || plan.wg_port_open,
-        plan.lan_active,
+        lan_rule_active,
         plan.host_active,
         plan.ipv6_block,
         plan.ipv6_block,
@@ -863,14 +892,20 @@ fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, Str
     Ok(ips)
 }
 
+static PROBE_SEQ: AtomicU16 = AtomicU16::new(1);
+
 fn udp_probe(port: u16, domain: &str, timeout: Duration) -> Result<(u64, Vec<Ipv4Addr>), String> {
     let sock = UdpSocket::bind("127.0.0.1:0").map_err(|_| "Cannot open local UDP probe socket")?;
     sock.set_read_timeout(Some(timeout))
         .and_then(|_| sock.set_write_timeout(Some(timeout)))
         .map_err(|_| "Cannot configure DNS probe timeout")?;
     let target = SocketAddr::from(([127, 0, 0, 1], port));
-    let id = ((Instant::now().elapsed().subsec_nanos() ^ u32::from(port) ^ std::process::id())
-        & 0xffff) as u16;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = seq ^ ((nanos ^ u32::from(port) ^ std::process::id()) & 0xffff) as u16;
     let query = build_dns_query(id, domain)?;
     let started = Instant::now();
     sock.send_to(&query, target)
@@ -970,13 +1005,13 @@ fn start_smartdns(
     pidfile: &str,
     conf_text: String,
     port: u16,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !Path::new(SMARTDNS).is_file() {
         return Err("SmartDNS binary missing: install /data/bin/smartdns".into());
     }
     ensure_run_dir()?;
     if proc_alive(slot).is_some() && slot.as_ref().is_some_and(|p| p.conf_text == conf_text) {
-        return Ok(());
+        return Ok(false);
     }
     stop_proc(slot, pidfile);
     storage::atomic_write(Path::new(conf_path), conf_text.as_bytes())
@@ -1006,14 +1041,14 @@ fn start_smartdns(
         )
         .is_ok()
         {
-            return Ok(());
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     if proc_alive(slot).is_none() {
         return Err("SmartDNS exited immediately after startup".into());
     }
-    Ok(())
+    Ok(true)
 }
 
 fn rss_kib(pid: u32) -> u64 {
@@ -1059,9 +1094,9 @@ fn lan_ip() -> Option<String> {
     })
 }
 
-/// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 5354).
+/// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 6054).
 /// Called by `wireguard.rs` BEFORE attaching `OUWG_DNS` and on WireGuard disable.
-/// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 5354`.
+/// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 6054`.
 pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
     let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(tunnel_dns) = wg_tunnel_dns else {
@@ -1088,7 +1123,7 @@ pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String
     let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
     let res = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT);
     match res {
-        Ok(()) => {
+        Ok(_) => {
             RUNTIME_STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1126,16 +1161,93 @@ struct PlanKey {
     lan_ip: Option<String>,
 }
 
-fn reconcile_once(
-    last_plan: &mut Option<PlanKey>,
-    last_hooks: &mut Option<Instant>,
-    consecutive_fails: &mut u32,
-) {
-    let Ok(s) = load() else {
-        return;
+struct SupervisorState {
+    last_plan: Option<PlanKey>,
+    last_hooks: Option<Instant>,
+    last_probe: Option<Instant>,
+    last_healthy: bool,
+    consecutive_fails: u32,
+}
+
+impl SupervisorState {
+    fn new() -> Self {
+        Self {
+            last_plan: None,
+            last_hooks: None,
+            last_probe: None,
+            last_healthy: false,
+            consecutive_fails: 0,
+        }
+    }
+}
+
+fn should_run_probe(
+    force: bool,
+    last_healthy: bool,
+    consecutive_fails: u32,
+    last_probe: Option<Instant>,
+    now: Instant,
+    healthy_interval: Duration,
+) -> bool {
+    force
+        || !last_healthy
+        || consecutive_fails > 0
+        || last_probe.is_none_or(|t| now.saturating_duration_since(t) >= healthy_interval)
+}
+
+fn should_reload_clash(old: &Settings, next: &Settings) -> bool {
+    old.clash_dns_policy != next.clash_dns_policy
+        || (next.clash_dns_policy == "managed"
+            && (old.local_servers != next.local_servers
+                || old.remote_servers != next.remote_servers
+                || old.bootstrap_servers != next.bootstrap_servers
+                || old.extra_fake_ip_filter != next.extra_fake_ip_filter))
+}
+
+fn set_uplink_coverage(cov: UplinkCoverage) {
+    let changed = {
+        let mut guard = UPLINK_COVERAGE.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != cov {
+            *guard = cov;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        wifi_uplink::wake_from_dns();
+    }
+}
+
+fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
+    let s = match load() {
+        Ok(s) => s,
+        Err(e) => {
+            // Fail-open on corrupt persisted config: withdraw rules, stop Local SmartDNS, surface error.
+            {
+                let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+                stop_proc(&mut slot, LOCAL_PID);
+            }
+            let _ = egress::script("DNS DoH", &firewall_cleanup_script());
+            sup.last_plan = None;
+            sup.last_probe = None;
+            sup.last_healthy = false;
+            sup.consecutive_fails = 0;
+            LOCAL_ACTIVE.store(false, Ordering::SeqCst);
+            set_uplink_coverage(UplinkCoverage::none());
+            let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            st.local_healthy = false;
+            st.local_active = false;
+            st.host_active = false;
+            st.ipv6_blocked = false;
+            st.suppressed_reason = None;
+            st.error = Some(e);
+            return;
+        }
     };
     let installed = Path::new(SMARTDNS).is_file();
     let mut local_up = false;
+    let mut local_restarted = false;
     let mut local_error: Option<String> = None;
 
     if s.enabled && installed {
@@ -1146,7 +1258,10 @@ fn reconcile_once(
             Ok(conf) => {
                 let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
                 match start_smartdns(&mut slot, LOCAL_CONF, LOCAL_PID, conf, LOCAL_PORT) {
-                    Ok(()) => local_up = true,
+                    Ok(restarted) => {
+                        local_up = true;
+                        local_restarted = restarted;
+                    }
                     Err(e) => local_error = Some(e),
                 }
             }
@@ -1179,19 +1294,34 @@ fn reconcile_once(
     let ts_exit = tailscale::exit_node_active();
     let portal = wifi_uplink::portal_active();
 
+    let now = Instant::now();
     let local_healthy = if local_up {
-        if probe_local_port(Duration::from_secs(3)).is_ok() {
-            *consecutive_fails = 0;
-            true
+        if should_run_probe(
+            woken || local_restarted,
+            sup.last_healthy,
+            sup.consecutive_fails,
+            sup.last_probe,
+            now,
+            HEALTHY_PROBE_EVERY,
+        ) {
+            sup.last_probe = Some(now);
+            if probe_local_port(Duration::from_secs(3)).is_ok() {
+                sup.consecutive_fails = 0;
+                true
+            } else {
+                sup.consecutive_fails = sup.consecutive_fails.saturating_add(1);
+                // Fail-open after 2 consecutive probe failures (~5–10 s), or never attach initially.
+                sup.consecutive_fails < 2 && LOCAL_ACTIVE.load(Ordering::SeqCst)
+            }
         } else {
-            *consecutive_fails = consecutive_fails.saturating_add(1);
-            // Fail-open after 2 consecutive probe failures (~10s), or never attach initially.
-            *consecutive_fails < 2 && LOCAL_ACTIVE.load(Ordering::SeqCst)
+            sup.last_healthy
         }
     } else {
-        *consecutive_fails = 0;
+        sup.consecutive_fails = 0;
+        sup.last_probe = None;
         false
     };
+    sup.last_healthy = local_healthy;
 
     let suppressed_reason = if !s.enabled {
         None
@@ -1209,14 +1339,23 @@ fn reconcile_once(
         None
     };
 
-    let lan_active = s.enabled && local_up && local_healthy && !ts_exit && !portal && clock_ok;
-    let host_active = lan_active && s.intercept_host_dns;
-    let ipv6_block = lan_active && s.block_lan_ipv6_dns;
-    let current_lan_ip = if lan_active && !s.intercept_all_lan_dns {
+    let base_active = s.enabled && local_up && local_healthy && !ts_exit && !portal && clock_ok;
+    let current_lan_ip = if base_active && !s.intercept_all_lan_dns {
         lan_ip()
     } else {
         None
     };
+    // Never silently widen router-only mode into full-LAN interception if LAN IP is unavailable.
+    let lan_active = if base_active && !s.intercept_all_lan_dns && current_lan_ip.is_none() {
+        if local_error.is_none() {
+            local_error = Some("Cannot determine router LAN IPv4 address".into());
+        }
+        false
+    } else {
+        base_active
+    };
+    let host_active = base_active && s.intercept_host_dns;
+    let ipv6_block = lan_active && s.block_lan_ipv6_dns;
 
     let key = PlanKey {
         local_up,
@@ -1237,10 +1376,18 @@ fn reconcile_once(
         lan_ip: current_lan_ip.as_deref(),
     };
 
-    let need_apply = last_plan.as_ref() != Some(&key)
-        || (local_up || wg_up)
-            && last_hooks.is_none_or(|t| t.elapsed() >= HOOKS_EVERY)
-            && egress::run("sh", &["-c", &firewall_hooks_check(plan)]).is_err();
+    let mut need_apply = sup.last_plan.as_ref() != Some(&key);
+    if !need_apply
+        && (local_up || wg_up)
+        && sup.last_hooks.is_none_or(|t| t.elapsed() >= HOOKS_EVERY)
+    {
+        // Always refresh `last_hooks` when running the periodic check so healthy hooks do not
+        // re-spawn a shell check on every 5 s tick.
+        sup.last_hooks = Some(Instant::now());
+        if egress::run("sh", &["-c", &firewall_hooks_check(plan)]).is_err() {
+            need_apply = true;
+        }
+    }
 
     let mut fw_error = None;
     if need_apply {
@@ -1252,22 +1399,30 @@ fn reconcile_once(
         if let Err(e) = egress::script("DNS DoH", &script) {
             fw_error = Some(e);
         } else {
-            *last_plan = Some(key);
-            *last_hooks = Some(Instant::now());
+            sup.last_plan = Some(key);
+            sup.last_hooks = Some(Instant::now());
         }
     }
 
-    let prev_active = LOCAL_ACTIVE.swap(lan_active && fw_error.is_none(), Ordering::SeqCst);
-    if prev_active != (lan_active && fw_error.is_none()) {
-        // Notify Wi-Fi uplink to switch OUUP_DNS/OUUP_OUT between DoH-yield and plaintext fallback.
-        wifi_uplink::wake_from_dns();
-    }
+    let fw_ok = fw_error.is_none();
+    let effective_lan = lan_active && fw_ok;
+    let effective_host = host_active && fw_ok;
+    LOCAL_ACTIVE.store(effective_lan || effective_host, Ordering::SeqCst);
+    set_uplink_coverage(UplinkCoverage {
+        lan_all: effective_lan && s.intercept_all_lan_dns,
+        lan_router_ip: if effective_lan && !s.intercept_all_lan_dns {
+            current_lan_ip
+        } else {
+            None
+        },
+        host: effective_host,
+    });
 
     let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
     st.local_healthy = local_healthy;
-    st.local_active = lan_active && fw_error.is_none();
-    st.host_active = host_active && fw_error.is_none();
-    st.ipv6_blocked = ipv6_block && fw_error.is_none();
+    st.local_active = effective_lan;
+    st.host_active = effective_host;
+    st.ipv6_blocked = ipv6_block && fw_ok;
     st.suppressed_reason = suppressed_reason;
     st.error = local_error.or(fw_error);
 }
@@ -1279,11 +1434,10 @@ pub fn start() {
         kill_pidfile(WG_PID);
         let _ = egress::script("DNS DoH", &firewall_cleanup_script());
 
-        let mut last_plan = None;
-        let mut last_hooks = None;
-        let mut consecutive_fails = 0u32;
+        let mut sup = SupervisorState::new();
+        let mut woken = true;
         loop {
-            reconcile_once(&mut last_plan, &mut last_hooks, &mut consecutive_fails);
+            reconcile_once(&mut sup, woken);
             let (lock, cvar) = &WAKE;
             let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !*flag {
@@ -1292,6 +1446,7 @@ pub fn start() {
                     .unwrap_or_else(|e| e.into_inner());
                 flag = next_flag;
             }
+            woken = *flag;
             *flag = false;
         }
     });
@@ -1421,12 +1576,7 @@ pub fn update(body: &[u8]) -> (u16, Value) {
 
     // Propagate changes into running Clash / WireGuard without holding SETTINGS_LOCK.
     let mut warnings: Vec<String> = Vec::new();
-    let clash_dns_changed = old.clash_dns_policy != next.clash_dns_policy
-        || old.local_servers != next.local_servers
-        || old.remote_servers != next.remote_servers
-        || old.bootstrap_servers != next.bootstrap_servers
-        || old.extra_fake_ip_filter != next.extra_fake_ip_filter;
-    if clash_dns_changed {
+    if should_reload_clash(&old, &next) {
         if let Err(e) = clash::reload_profile_if_running() {
             warnings.push(format!("Clash reload: {e}"));
         }
@@ -1466,13 +1616,18 @@ pub fn test() -> (u16, Value) {
                     "ips": ips.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
                     "error": null,
                 }),
-                Err(e) => json!({
-                    "ok": false,
-                    "via": "smartdns-local",
-                    "latency_ms": null,
-                    "ips": [],
-                    "error": e,
-                }),
+                Err(e) => {
+                    // Prompt the supervisor to run an immediate health probe instead of waiting
+                    // for the steady-state 90 s interval.
+                    wake();
+                    json!({
+                        "ok": false,
+                        "via": "smartdns-local",
+                        "latency_ms": null,
+                        "ips": [],
+                        "error": e,
+                    })
+                }
             }
         } else if clash::core_running() {
             let started = Instant::now();
@@ -1657,9 +1812,9 @@ mod tests {
             Some(DHCP_LEASES),
         )
         .unwrap();
-        assert!(local.contains("bind 0.0.0.0:5353 -group local"));
-        assert!(local.contains("bind-tcp 0.0.0.0:5353 -group local"));
-        assert!(local.contains("bind 127.0.0.1:5355 -group local -no-cache"));
+        assert!(local.contains("bind 0.0.0.0:6053 -group local"));
+        assert!(local.contains("bind-tcp 0.0.0.0:6053 -group local"));
+        assert!(local.contains("bind 127.0.0.1:6055 -group local -no-cache"));
         assert!(local.contains("hosts-file /etc/hosts"));
         assert!(local.contains("dnsmasq-lease-file /tmp/dhcp.leases"));
         assert!(local.contains("local-domain lan"));
@@ -1682,7 +1837,7 @@ mod tests {
             Some(HOSTS_FILE),
         )
         .unwrap();
-        assert!(wg.contains("bind 0.0.0.0:5354 -group wg-remote"));
+        assert!(wg.contains("bind 0.0.0.0:6054 -group wg-remote"));
         assert!(wg.contains("serve-expired no"));
         assert!(!wg.contains("-set-mark 0x"));
         assert!(wg.contains("server 10.64.0.1 -bootstrap-dns -set-mark 1073741824"));
@@ -1709,11 +1864,11 @@ mod tests {
             intercept_all_lan: true,
             lan_ip: Some("192.168.0.1"),
         });
-        assert!(script.contains("OUDNS_IN ! -i br-lan -p udp --dport 5353 -j DROP"));
+        assert!(script.contains("OUDNS_IN ! -i br-lan -p udp --dport 6053 -j DROP"));
         assert!(script.contains(
-            "OUDNS_IN -i br-lan -m mark --mark 0x40000000/0x40000000 -p udp --dport 5354 -j ACCEPT"
+            "OUDNS_IN -i br-lan -m mark --mark 0x40000000/0x40000000 -p udp --dport 6054 -j ACCEPT"
         ));
-        assert!(script.contains("OUDNS_LAN -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+        assert!(script.contains("OUDNS_LAN -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j REDIRECT --to-ports 6053"));
         assert!(script.contains("OUDNS_OUT -m mark --mark 0x10000000/0x10000000 -j RETURN"));
         assert!(script.contains("OUDNS_OUT -m mark --mark 0x40000000/0x40000000 -j RETURN"));
         assert!(script.contains("OUDNS_OUT -m mark --mark 0x80000/0xff0000 -j RETURN"));
@@ -1732,9 +1887,85 @@ mod tests {
             lan_ip: Some("192.168.0.1"),
         });
         assert!(
-            router_only.contains("-d 192.168.0.1/32 -p udp --dport 53 -j REDIRECT --to-ports 5353")
+            router_only.contains("-d 192.168.0.1/32 -p udp --dport 53 -j REDIRECT --to-ports 6053")
         );
         assert!(!router_only.contains("OUDNS_OUT -p udp"));
+
+        // Router-only mode without a discovered LAN IP must never silently widen to full LAN.
+        let missing_ip = firewall_apply_script(FirewallPlan {
+            local_port_open: true,
+            wg_port_open: false,
+            lan_active: true,
+            host_active: false,
+            ipv6_block: false,
+            intercept_all_lan: false,
+            lan_ip: None,
+        });
+        assert!(!missing_ip.contains("OUDNS_LAN -i br-lan"));
+        assert!(!missing_ip.contains("-I PREROUTING 1 -j OUDNS_LAN"));
+    }
+
+    #[test]
+    fn adaptive_probe_cadence_and_clash_reload_scope() {
+        let now = Instant::now();
+        let interval = Duration::from_secs(90);
+        // Healthy and recently probed -> skip external probe to preserve battery/baseband sleep.
+        assert!(!should_run_probe(
+            false,
+            true,
+            0,
+            Some(now),
+            now + Duration::from_secs(5),
+            interval
+        ));
+        // Healthy after steady-state interval elapses -> run probe.
+        assert!(should_run_probe(
+            false,
+            true,
+            0,
+            Some(now),
+            now + Duration::from_secs(90),
+            interval
+        ));
+        // Unhealthy, failing, or woken -> probe immediately.
+        assert!(should_run_probe(
+            false,
+            false,
+            0,
+            Some(now),
+            now + Duration::from_secs(1),
+            interval
+        ));
+        assert!(should_run_probe(
+            false,
+            true,
+            1,
+            Some(now),
+            now + Duration::from_secs(1),
+            interval
+        ));
+        assert!(should_run_probe(
+            true,
+            true,
+            0,
+            Some(now),
+            now + Duration::from_secs(1),
+            interval
+        ));
+
+        // Changing DoH upstreams while Clash stays on `profile` must not reload Clash.
+        let old_profile = Settings::default();
+        let mut next_profile = old_profile.clone();
+        next_profile.local_servers = vec!["https://dns.alidns.com/dns-query".into()];
+        assert!(!should_reload_clash(&old_profile, &next_profile));
+
+        // Switching policy or editing upstreams under `managed` reloads Clash.
+        let mut next_managed = old_profile.clone();
+        next_managed.clash_dns_policy = "managed".into();
+        assert!(should_reload_clash(&old_profile, &next_managed));
+        let mut next_managed_servers = next_managed.clone();
+        next_managed_servers.remote_servers = vec!["https://8.8.8.8/dns-query".into()];
+        assert!(should_reload_clash(&next_managed, &next_managed_servers));
     }
 
     #[test]

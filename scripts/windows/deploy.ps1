@@ -216,6 +216,19 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
+Show-Step '准备 SmartDNS（加密 DNS）' 'Preparing SmartDNS (Encrypted DNS)'
+$SmartDns = [IO.Path]::Combine($Root, 'build', 'smartdns', 'smartdns')
+Invoke-Python @('scripts/prepare-smartdns.py', '--output', $SmartDns)
+if ($LASTEXITCODE -ne 0) {
+    if (Test-Path -LiteralPath $SmartDns -PathType Leaf) {
+        Show-Warning '下载失败，改用上次下载的 SmartDNS。' 'The download failed; using the SmartDNS binary downloaded last time.'
+    } elseif (Confirm-Choice 'SmartDNS 下载失败。不更新 SmartDNS，继续？' 'The SmartDNS download failed. Continue without updating it?' $true) {
+        $SmartDns = $null
+    } else {
+        Stop-Script '已停止，设备没有改动。' 'Stopped; nothing on the modem changed.'
+    }
+}
+
 Show-Step '连接设置' 'Connection'
 $SettingsFile = [IO.Path]::Combine($Root, 'build', 'windows-deploy.json')
 $saved = $null
@@ -242,6 +255,7 @@ $Deploy = @('scripts/deploy-components.py', '--gateway', $Gateway, '--ssh-key', 
     '--agent', (Join-Path $Release 'zte-agent'), '--dashboard', (Join-Path $Release 'dashboard-dist.tar.gz'),
     '--screen', (Join-Path $Release 'openui-screen'), '--lpac', (Join-Path $Release 'lpac'), '--mihomo', (Join-Path $Release 'mihomo'))
 if ($Geo) { $Deploy += @('--mihomo-geodata', $Geo) }
+if ($SmartDns) { $Deploy += @('--smartdns', $SmartDns) }
 if (-not $All) { $Deploy += '--skip-unchanged' }
 
 Show-Step '试运行（只读取，不改动设备）' 'Dry run (reads only, changes nothing)'

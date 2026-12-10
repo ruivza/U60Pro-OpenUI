@@ -233,7 +233,7 @@ for _ in $(seq 1 40); do
 done
 [ -f "$BASE/ready" ] || { echo "FAIL: mock upstream did not start"; exit 1; }
 
-# ── Start Local SmartDNS (:5353) and WG Remote SmartDNS (:5354) in R ───────────
+# ── Start Local SmartDNS (:6053) and WG Remote SmartDNS (:6054) in R ───────────
 cat > "$BASE/hosts" <<'EOF'
 127.0.0.1 localhost
 255.255.255.255 dmcn.ztems.com
@@ -243,8 +243,8 @@ cat > "$BASE/dhcp.leases" <<'EOF'
 EOF
 
 cat > "$BASE/smartdns-local.conf" <<EOF
-bind 0.0.0.0:5353 -group local
-bind-tcp 0.0.0.0:5353 -group local
+bind 0.0.0.0:6053 -group local
+bind-tcp 0.0.0.0:6053 -group local
 ca-file $BASE/ca.pem
 cache-size 128
 cache-persist no
@@ -260,8 +260,8 @@ server-https https://local-doh.test/dns-query -group local -exclude-default-grou
 EOF
 
 cat > "$BASE/smartdns-wg.conf" <<EOF
-bind 0.0.0.0:5354 -group wg-remote
-bind-tcp 0.0.0.0:5354 -group wg-remote
+bind 0.0.0.0:6054 -group wg-remote
+bind-tcp 0.0.0.0:6054 -group wg-remote
 ca-file $BASE/ca.pem
 cache-size 0
 cache-persist no
@@ -328,14 +328,14 @@ ans=$(ip netns exec "$C" dig +short +time=3 +tries=1 @192.0.2.1 test-phone.lan A
 [ "$ans" = "192.0.2.2" ] || { echo "FAIL: DHCP lease hostname broken, got '$ans'"; exit 1; }
 echo "PASS: Firmware lock (/etc/hosts) and DHCP lease (.lan) resolution preserved"
 
-# ── 7. WAN port isolation (OUDNS_IN blocks WAN access to :5353 and :5354) ──────
-if ip netns exec "$S" dig +short +time=1 +tries=1 -p 5353 @198.18.0.1 wan-probe.test A | grep -q '[0-9]'; then
-  echo "FAIL: WAN reached SmartDNS :5353"; exit 1
+# ── 7. WAN port isolation (OUDNS_IN blocks WAN access to :6053 and :6054) ──────
+if ip netns exec "$S" dig +short +time=1 +tries=1 -p 6053 @198.18.0.1 wan-probe.test A | grep -q '[0-9]'; then
+  echo "FAIL: WAN reached SmartDNS :6053"; exit 1
 fi
-if ip netns exec "$S" dig +short +time=1 +tries=1 -p 5354 @198.18.0.1 wan-probe.test A | grep -q '[0-9]'; then
-  echo "FAIL: WAN reached SmartDNS :5354"; exit 1
+if ip netns exec "$S" dig +short +time=1 +tries=1 -p 6054 @198.18.0.1 wan-probe.test A | grep -q '[0-9]'; then
+  echo "FAIL: WAN reached SmartDNS :6054"; exit 1
 fi
-echo "PASS: WAN blocked from SmartDNS :5353 and :5354"
+echo "PASS: WAN blocked from SmartDNS :6053 and :6054"
 
 # ── 8. LAN IPv6 DNS guard (OUDNS_DNS6 + OUDNS_V6DNS) ───────────────────────────
 if ip netns exec "$C" dig +short +time=1 +tries=1 @fd00:192::1 v6-router.test A | grep -q '[0-9]'; then
@@ -356,7 +356,7 @@ ans=$(ip netns exec "$C" dig +short +time=3 +tries=1 @8.8.8.8 router-only-direct
 : > "$BASE/plain53_trap.log"
 echo "PASS: Router-only interception mode verified"
 
-# ── 10. WireGuard Remote DoH (:5354 + 0x40000000 + table 10420 + kill-switch) ──
+# ── 10. WireGuard Remote DoH (:6054 + 0x40000000 + table 10420 + kill-switch) ──
 ip netns exec "$R" sh "$BASE/apply-full.sh"
 ip netns exec "$R" sh "$BASE/wg-doh.sh"
 : > "$BASE/remote_doh.log"

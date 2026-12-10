@@ -624,4 +624,5 @@ export default {
   'Clash DNS returned non-zero status': 'Clash DNS 返回非零状态',
   'No A records returned': '未返回 A 记录',
   'No active proxy backend for Remote DoH': '当前没有用于远程 DoH 的活动代理后端',
+  'Cannot determine router LAN IPv4 address': '无法获取路由器局域网 IPv4 地址',
 } satisfies Dict

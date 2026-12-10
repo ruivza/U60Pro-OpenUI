@@ -706,7 +706,7 @@ pub(crate) fn active_dns() -> Option<String> {
     }
     s.tunnel.map(|t| t.dns)
 }
-/// Re-applies WireGuard's `OUWG_DNS` rule (switching between tunnel DNAT and `:5354`
+/// Re-applies WireGuard's `OUWG_DNS` rule (switching between tunnel DNAT and `:6054`
 /// Remote DoH REDIRECT) under the standard transition + WireGuard lock order.
 pub(crate) fn reapply_dns_policy() -> Result<(), String> {
     let _transition = crate::transition::lock();
@@ -722,8 +722,26 @@ pub(crate) fn reapply_dns_policy() -> Result<(), String> {
     let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns))?;
     EGRESS.script(&EGRESS.hold())?;
     let res = EGRESS.script(&(EGRESS.cleanup_policy() + &policy_for(&s, use_remote_doh)));
-    let _ = EGRESS.script(&EGRESS.release());
-    res
+    match res {
+        Ok(()) => {
+            EGRESS.script(&EGRESS.release())?;
+            Ok(())
+        }
+        Err(err) => {
+            // Fail-closed: restore plaintext tunnel DNS if Remote DoH rules failed, and only
+            // release the transition guard once a valid tunnel policy is back in place.
+            if use_remote_doh {
+                let _ = dns_doh::sync_wg_remote(None);
+                if EGRESS
+                    .script(&(EGRESS.cleanup_policy() + &policy_for(&s, false)))
+                    .is_ok()
+                {
+                    let _ = EGRESS.script(&EGRESS.release());
+                }
+            }
+            Err(err)
+        }
+    }
 }
 /// Saved state and readiness for the backend selector, read like `stored_enabled`: a
 /// running Clash switch holds the lock for minutes.
@@ -1156,11 +1174,11 @@ mod tests {
         };
         let plain = policy_for(&s, false);
         assert!(plain.contains("DNAT --to-destination 1.1.1.1"));
-        assert!(!plain.contains("REDIRECT --to-ports 5354"));
+        assert!(!plain.contains("REDIRECT --to-ports 6054"));
 
         let doh = policy_for(&s, true);
-        assert!(doh.contains("REDIRECT --to-ports 5354"));
+        assert!(doh.contains("REDIRECT --to-ports 6054"));
         assert!(!doh.contains("DNAT --to-destination 1.1.1.1"));
-        assert!(doh.contains("--dport 5354 -j ACCEPT"));
+        assert!(doh.contains("--dport 6054 -j ACCEPT"));
     }
 }

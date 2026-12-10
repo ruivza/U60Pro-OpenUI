@@ -263,13 +263,19 @@ fn route(client: &str) -> Value {
     check("route", status, data, detail)
 }
 /// Where `-S <chain>` output jumps to the owned chain: `None` when missing, `Some(false)`
-/// when a rule that is not one of ours comes first.
+/// when a rule that is not one of ours comes first. OpenUI's non-conflicting sibling chains
+/// (`OUDNS_*` for Local DoH, `OUUP_*` for Wi-Fi relay) are allowed ahead of Clash hooks because
+/// they match `0/0x60000000` (unmarked traffic) or non-53 ports and never intercept Clash flows.
 fn hook_first(rules: &str, prefix: &str, own: &str) -> Option<bool> {
     let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
     let target = format!("-j {prefix}_{own}");
     let at = jumps.iter().position(|l| l.ends_with(&target))?;
     let ours = format!("-j {prefix}_");
-    Some(jumps[..at].iter().all(|l| l.contains(&ours)))
+    Some(
+        jumps[..at]
+            .iter()
+            .all(|l| l.contains(&ours) || l.contains("-j OUDNS_") || l.contains("-j OUUP_")),
+    )
 }
 /// Packets the kill-switch rejected: marked traffic that was not routed into the TUN.
 fn rejected(counters: &str) -> u64 {
@@ -453,6 +459,8 @@ mod tests {
     fn hooks_must_come_first_except_for_our_guards() {
         let first = "-P FORWARD DROP\n-A FORWARD -j OUCL_HOLD\n-A FORWARD -j OUCL_FWD\n-A FORWARD -j forwarding_rule\n";
         assert_eq!(hook_first(first, "OUCL", "FWD"), Some(true));
+        let with_doh = "-P PREROUTING ACCEPT\n-A PREROUTING -j OUDNS_LAN\n-A PREROUTING -j OUUP_DNS\n-A PREROUTING -j OUCL_DNS\n";
+        assert_eq!(hook_first(with_doh, "OUCL", "DNS"), Some(true));
         let pushed = "-P FORWARD DROP\n-A FORWARD -j QCMAP_FWD\n-A FORWARD -j OUCL_FWD\n";
         assert_eq!(hook_first(pushed, "OUCL", "FWD"), Some(false));
         assert_eq!(hook_first("-A INPUT -j OUCL_DNS4\n", "OUCL", "DNS"), None);
