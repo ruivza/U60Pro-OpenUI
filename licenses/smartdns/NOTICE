@@ -1,0 +1,13 @@
+SmartDNS — local DNS / DoH / DoT / DoQ server run by OpenUI for Local DNS (DoH)
+and optional WireGuard Remote DNS (DoH).
+
+Copyright (C) 2018-2026 Nick Peng <pymumu@gmail.com> and SmartDNS contributors.
+Source: https://github.com/pymumu/smartdns, release Release48.5 (build 1.2026.11.20-0147).
+Binary: smartdns-aarch64 (static-pie ELF64, SHA-256
+024f8c876ad2519f14e032168efa88516a0937fb9f4d96783c7192ef08564668), fetched and
+verified by scripts/prepare-smartdns.py.
+
+License: GNU General Public License v3.0 (GPL-3.0).
+SmartDNS is a separate standalone executable supervised by the MIT-licensed
+OpenUI agent via runtime configuration files and UDP/TCP sockets; the agent's
+licence does not change SmartDNS's.

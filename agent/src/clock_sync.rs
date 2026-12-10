@@ -43,6 +43,11 @@ const SKEW_LIMIT: i64 = 30;
 const FAST: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(3600);
 
+/// True when the system clock is inside the plausible range (safe for TLS/DoH verification).
+pub(crate) fn clock_plausible() -> bool {
+    (FLOOR..=CEILING).contains(&now())
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,6 +158,7 @@ fn tick() -> bool {
     match set_clock(server) {
         Ok(()) => {
             eprintln!("[clock] set from HTTP Date (was off by {skew}s)");
+            crate::dns_doh::wake();
             true
         }
         Err(e) => {

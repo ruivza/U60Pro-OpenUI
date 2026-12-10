@@ -107,6 +107,18 @@ class Transactions(unittest.TestCase):
         self.assertEqual((self.root / 'data/bin/mihomo').read_text(), 'old core')
         self.assertFalse((self.root / 'data/share/mihomo').exists())
 
+    def test_smartdns_binary_is_restored_by_transaction(self):
+        self.action('begin', transaction='test-123')
+        self.write('data/bin/smartdns', 'new smartdns')
+        self.action('restore', transaction='test-123')
+        self.assertFalse((self.root / 'data/bin/smartdns').exists())
+
+        self.write('data/bin/smartdns', 'old smartdns')
+        self.action('begin', transaction='test-124')
+        self.write('data/bin/smartdns', 'replaced smartdns')
+        self.action('restore', transaction='test-124')
+        self.assertEqual((self.root / 'data/bin/smartdns').read_text(), 'old smartdns')
+
     def test_legacy_snapshot_does_not_delete_untracked_new_components(self):
         self.action('begin')
         # Historical snapshots have no per-snapshot target inventory.

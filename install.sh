@@ -154,6 +154,8 @@ if [ -f "$WORK/mihomo" ]; then
 fi
 info 'Preparing the WireGuard tool…'
 python3 scripts/prepare-wireguard.py --output "$WORK/wg"
+info 'Preparing SmartDNS (Local/Remote DoH)…'
+python3 scripts/prepare-smartdns.py --output "$WORK/smartdns"
 if [ "$TAILSCALE" = 1 ]; then
 	info 'Preparing Tailscale…'
 	python3 scripts/prepare-tailscale.py --output "$WORK/tailscale"
@@ -207,7 +209,7 @@ fi
 
 # ── 5. Install (one transaction; a failure restores the previous state) ────────
 ARGS=(--gateway "$GATEWAY" --agent "$WORK/zte-agent" --dashboard "$WORK/dashboard-dist.tar.gz"
-	--lpac "$WORK/lpac" --wireguard-tools "$WORK/wg")
+	--lpac "$WORK/lpac" --wireguard-tools "$WORK/wg" --smartdns "$WORK/smartdns")
 [ -f "$WORK/mihomo" ] && ARGS+=(--mihomo "$WORK/mihomo" --mihomo-geodata "$WORK/geo")
 [ "$SCREEN" = 1 ] && ARGS+=(--screen "$WORK/openui-screen")
 [ "$TAILSCALE" = 1 ] && ARGS+=(--tailscale "$WORK/tailscale")

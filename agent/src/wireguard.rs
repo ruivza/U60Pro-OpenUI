@@ -1,8 +1,8 @@
 //! One managed kernel tunnel, with MAC-based LAN policy. Never changes main routes,
 //! stock firewall chains, init.d, or UCI. Private keys are never returned by the API.
 use crate::{
-    clash,
-    egress::{run, Egress},
+    clash, dns_doh,
+    egress::{run, DnsTarget, Egress},
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -459,11 +459,21 @@ fn config_text(t: &Tunnel) -> String {
     }
     s
 }
+fn policy_for(s: &Settings, use_remote_doh: bool) -> String {
+    let target = if use_remote_doh {
+        DnsTarget::RedirectPort(dns_doh::WG_REMOTE_PORT)
+    } else {
+        DnsTarget::Dnat(&s.tunnel.as_ref().unwrap().dns)
+    };
+    EGRESS.policy_with_dns(&s.mode, &s.macs, target)
+}
+#[cfg(test)]
 fn policy(s: &Settings) -> String {
-    EGRESS.policy(&s.mode, &s.macs, &s.tunnel.as_ref().unwrap().dns)
+    policy_for(s, false)
 }
 fn apply(s: &Settings) -> Result<(), String> {
     if !s.enabled {
+        let _ = dns_doh::sync_wg_remote(None);
         if EGRESS.owned() {
             EGRESS.script(&EGRESS.cleanup())?;
         }
@@ -499,7 +509,8 @@ fn apply(s: &Settings) -> Result<(), String> {
     // Loose reverse-path checking only on our new interface (main route still uses WAN).
     fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
         .map_err(|_| "Cannot set tunnel reverse-path check")?;
-    EGRESS.script(&policy(s))
+    let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns)).unwrap_or(false);
+    EGRESS.script(&policy_for(s, use_remote_doh))
 }
 fn response(s: &Settings) -> Value {
     let interface = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
@@ -686,6 +697,33 @@ pub(crate) fn lock() -> MutexGuard<'static, ()> {
 /// Whether WireGuard is saved as on. Read without the lock (atomic file replacement).
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
+}
+/// Active WireGuard profile's DNS IPv4 when WireGuard is saved as enabled.
+pub(crate) fn active_dns() -> Option<String> {
+    let s = load().ok()?;
+    if !s.enabled {
+        return None;
+    }
+    s.tunnel.map(|t| t.dns)
+}
+/// Re-applies WireGuard's `OUWG_DNS` rule (switching between tunnel DNAT and `:5354`
+/// Remote DoH REDIRECT) under the standard transition + WireGuard lock order.
+pub(crate) fn reapply_dns_policy() -> Result<(), String> {
+    let _transition = crate::transition::lock();
+    let _guard = LOCK.lock().unwrap();
+    let s = load()?;
+    if !s.enabled || !Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
+        let _ = dns_doh::sync_wg_remote(None);
+        return Ok(());
+    }
+    let Some(t) = s.tunnel.as_ref() else {
+        return Ok(());
+    };
+    let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns))?;
+    EGRESS.script(&EGRESS.hold())?;
+    let res = EGRESS.script(&(EGRESS.cleanup_policy() + &policy_for(&s, use_remote_doh)));
+    let _ = EGRESS.script(&EGRESS.release());
+    res
 }
 /// Saved state and readiness for the backend selector, read like `stored_enabled`: a
 /// running Clash switch holds the lock for minutes.
@@ -1108,5 +1146,21 @@ mod tests {
         assert!(!endpoint("a\n:80"));
         assert!(!address("0.0.0.0/0"));
         assert!(!key(&("A".repeat(43) + "=")));
+    }
+    #[test]
+    fn remote_doh_switches_tunnel_dns_to_local_redirect_port() {
+        let s = Settings {
+            enabled: true,
+            tunnel: Some(parse(&sample()).unwrap()),
+            ..Default::default()
+        };
+        let plain = policy_for(&s, false);
+        assert!(plain.contains("DNAT --to-destination 1.1.1.1"));
+        assert!(!plain.contains("REDIRECT --to-ports 5354"));
+
+        let doh = policy_for(&s, true);
+        assert!(doh.contains("REDIRECT --to-ports 5354"));
+        assert!(!doh.contains("DNAT --to-destination 1.1.1.1"));
+        assert!(doh.contains("--dport 5354 -j ACCEPT"));
     }
 }

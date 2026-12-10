@@ -1,12 +1,53 @@
-import type { ClashDnsMode, ClashLogLevel, ClashStack } from '../../types'
+import { useEffect, useState } from 'react'
+import { api } from '../../data/api'
+import { ApiError } from '../../data/client'
+import type { ClashDnsMode, ClashDnsPolicy, ClashLogLevel, ClashStack, DnsDohStatus } from '../../types'
 import { Field, Select } from '../../ui/controls'
+import { toast, toastError } from '../../ui/feedback'
 import { Card } from '../../ui/primitives'
 import { useClash } from './ClashContext'
 import CoreCard from './CoreCard'
-import { t } from '../../i18n'
+import { t, tm } from '../../i18n'
 
 export default function AdvancedTab() {
   const { status, busy, update } = useClash()
+  const [doh, setDoh] = useState<DnsDohStatus | null>(null)
+  const [dohBusy, setDohBusy] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    api
+      .dnsDoh()
+      .then((s) => {
+        if (alive) setDoh(s)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  async function setDnsPolicy(clash_dns_policy: ClashDnsPolicy) {
+    if (!doh) return
+    setDohBusy(true)
+    try {
+      const next = await api.dnsDohSet({ expected_revision: doh.revision, clash_dns_policy })
+      setDoh(next)
+      if (next.warning) {
+        toast(tm(next.warning), 'err')
+      } else {
+        toast(t('Clash DNS policy updated'))
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        api.dnsDoh().then(setDoh).catch(() => {})
+      }
+      toastError(e, t('Unable to change Clash DNS policy'))
+    } finally {
+      setDohBusy(false)
+    }
+  }
+
   if (!status) return <p className="text-sm text-ink2">{t('Loading…')}</p>
 
   return (
@@ -36,6 +77,24 @@ export default function AdvancedTab() {
             </Select>
           </Field>
         </div>
+        {doh && (
+          <div className="mt-4 border-t border-line/10 pt-3">
+            <Field
+              label={t('Clash DNS policy')}
+              hint={t('Managed mode routes Rule (CN Local / Proxy Remote), Global (Remote), and Direct (Local) automatically. Configure upstream DoH servers under Network → Router.')}
+            >
+              <Select
+                aria-label={t('Clash DNS policy')}
+                value={doh.clash_dns_policy}
+                disabled={busy || dohBusy}
+                onChange={e => void setDnsPolicy(e.target.value as ClashDnsPolicy)}
+              >
+                <option value="profile">{t('Use subscription profile DNS')}</option>
+                <option value="managed">{t('Managed Local + Remote DoH')}</option>
+              </Select>
+            </Field>
+          </div>
+        )}
         <p className="mt-3 text-xs text-ink3">{t('IPv6 internet and IPv6 DNS are blocked for proxy devices so nothing bypasses the core. Router management always stays reachable.')}</p>
       </Card>
       <CoreCard />

@@ -633,6 +633,9 @@ pub fn route(
         // Router
         (&Method::Get, "/api/router/dns") => router::router_dns_get(state),
         (&Method::Put, "/api/router/dns") => router::router_dns_set(state, body),
+        (&Method::Get, "/api/dns/doh") => crate::dns_doh::get(),
+        (&Method::Put, "/api/dns/doh") => crate::dns_doh::update(body),
+        (&Method::Post, "/api/dns/doh/test") => crate::dns_doh::test(),
         (&Method::Get, "/api/router/lan") => router::router_lan_get(state),
         (&Method::Put, "/api/router/lan") => router::router_lan_set(state, body),
         (&Method::Post, "/api/router/lan/confirm") => router::router_lan_confirm(state, body),

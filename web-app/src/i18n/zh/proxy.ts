@@ -577,4 +577,7 @@ export default {
   '{n} addresses tested': '已测试 {n} 个地址',
   '{n} MB used': '消耗 {n} MB',
   'next in {d}': '{d}后再次运行',
+  'Clash DNS policy updated': 'Clash DNS 策略已更新',
+  'Unable to change Clash DNS policy': '无法更改 Clash DNS 策略',
+  'Managed mode routes Rule (CN Local / Proxy Remote), Global (Remote), and Direct (Local) automatically. Configure upstream DoH servers under Network → Router.': '托管模式自动按代理模式路由：规则（国内本地 / 代理远程）、全局（远程）、直连（本地）。可在“网络 → 路由器”配置上游 DoH 服务器。',
 } satisfies Dict

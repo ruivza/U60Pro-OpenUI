@@ -60,6 +60,17 @@ pub fn script(label: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How marked clients' UDP/TCP port-53 traffic is redirected in `{prefix}_DNS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsTarget<'a> {
+    /// Destination-NAT to an IPv4 address routed through the backend tunnel (e.g. `198.19.0.53`
+    /// for Clash TUN or the WireGuard profile's resolver IP).
+    Dnat(&'a str),
+    /// Redirect locally to a router port (e.g. SmartDNS WireGuard Remote DoH on `:5354`, whose
+    /// outbound sockets carry `SO_MARK` back into the tunnel table).
+    RedirectPort(u16),
+}
+
 impl Egress {
     fn hooks(&self) -> [(&'static str, &'static str, &'static str, String); 8] {
         let p = self.prefix;
@@ -146,6 +157,10 @@ ip -4 route flush table {table} 2>/dev/null || true
     /// `mode` is `all` (macs are exclusions) or `selected`; `dns` is the IPv4 resolver that
     /// marked clients' port-53 traffic is redirected to. Inputs must already be validated.
     pub fn policy(&self, mode: &str, macs: &[String], dns: &str) -> String {
+        self.policy_with_dns(mode, macs, DnsTarget::Dnat(dns))
+    }
+    /// Like `policy`, allowing either a tunnel-routed DNAT IPv4 target or a local `REDIRECT` port.
+    pub fn policy_with_dns(&self, mode: &str, macs: &[String], dns: DnsTarget<'_>) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         let mut out = String::from("set -eu\n");
         // Create unreachable fallback first: marked packets must never fall through to WAN.
@@ -168,7 +183,10 @@ ip -4 route flush table {table} 2>/dev/null || true
             &format!("MARK --set-xmark {mark}/{mark}"),
         ));
         for proto in ["udp", "tcp"] {
-            out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j DNAT --to-destination {dns}\n"));
+            match dns {
+                DnsTarget::Dnat(ip) => out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j DNAT --to-destination {ip}\n")),
+                DnsTarget::RedirectPort(port) => out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REDIRECT --to-ports {port}\n")),
+            }
         }
         if self.masquerade {
             out.push_str(&format!("iptables -w 2 -t nat -A {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE\n"));
@@ -209,6 +227,11 @@ ip -4 route flush table {table} 2>/dev/null || true
         }
         if self.accept_input {
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i {iface} -j ACCEPT\n"));
+        }
+        if let DnsTarget::RedirectPort(port) = dns {
+            for proto in ["tcp", "udp"] {
+                out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport {port} -j ACCEPT\n"));
+            }
         }
         for proto in ["tcp", "udp"] {
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REJECT\n"));

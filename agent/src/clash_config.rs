@@ -67,12 +67,37 @@ const DEFAULT_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
 const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "*.lan",
     "*.local",
+    "*.home.arpa",
+    "+.ts.net",
+    "+.tailscale.com",
+    "+.ztedevice.com",
+    "+.zte.home",
     "+.msftconnecttest.com",
     "+.msftncsi.com",
+    "captive.apple.com",
+    "connectivitycheck.gstatic.com",
     "+.pool.ntp.org",
     "time.*.com",
     "ntp.*.com",
 ];
+/// Local/LAN/Tailscale domains kept on Local DoH in both Rule and Global managed modes.
+const MANAGED_LOCAL_POLICY_DOMAINS: &[&str] = &[
+    "+.lan",
+    "+.local",
+    "+.home.arpa",
+    "+.ztedevice.com",
+    "+.zte.home",
+    "+.ts.net",
+    "+.tailscale.com",
+];
+
+pub struct ManagedDns<'a> {
+    pub local_servers: &'a [String],
+    pub remote_servers: &'a [String],
+    pub bootstrap_servers: &'a [String],
+    pub extra_fake_ip_filter: &'a [String],
+    pub has_geosite: bool,
+}
 
 pub struct Options<'a> {
     pub proxy_mode: &'a str,
@@ -81,6 +106,7 @@ pub struct Options<'a> {
     pub dns_mode: &'a str,
     pub iface: &'a str,
     pub controller: &'a str,
+    pub managed_dns: Option<ManagedDns<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -206,7 +232,99 @@ fn drop_servers(value: &mut Value, ports: &[u16]) -> bool {
         v => !stale(v),
     }
 }
+fn string_vec(items: &[String]) -> Value {
+    Value::Sequence(items.iter().map(|s| key(s)).collect())
+}
+fn direct_tagged(servers: &[String]) -> Vec<String> {
+    servers.iter().map(|s| format!("{s}#DIRECT")).collect()
+}
+fn merged_fake_ip_filter(source: Option<&Value>, extra: &[String]) -> Value {
+    let mut list: Vec<String> = DEFAULT_FAKE_IP_FILTER
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(Value::Mapping(m)) = source {
+        if let Some(Value::Sequence(seq)) = m.get("fake-ip-filter") {
+            for item in seq {
+                if let Some(s) = item.as_str() {
+                    if !list.iter().any(|x| x == s) {
+                        list.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for item in extra {
+        if !list.iter().any(|x| x == item) {
+            list.push(item.clone());
+        }
+    }
+    string_vec(&list)
+}
+/// Composes OpenUI-managed Local + Remote DoH DNS config tailored to `o.proxy_mode`:
+/// - `rule`: Local DoH (#DIRECT) for CN/LAN/direct/node domains; Remote DoH via rules for proxy.
+/// - `global`: Remote DoH uniformly via GLOBAL (only LAN/Tailscale + node bootstrap stay direct).
+/// - `direct`: Local DoH (#DIRECT) uniformly; never dials Remote DoH (avoids domestic timeouts).
+fn managed_dns(source: Option<&Value>, o: &Options, m: &ManagedDns) -> Value {
+    let local_direct = direct_tagged(m.local_servers);
+    let mut out = Mapping::new();
+    out.insert(key("enable"), Value::Bool(true));
+    out.insert(key("listen"), key(DNS_LISTEN));
+    out.insert(key("ipv6"), Value::Bool(false));
+    out.insert(key("enhanced-mode"), key(o.dns_mode));
+    out.insert(key("fake-ip-range"), key(FAKE_IP_RANGE));
+    out.insert(key("use-hosts"), Value::Bool(true));
+    out.insert(key("use-system-hosts"), Value::Bool(true));
+    out.insert(key("prefer-h3"), Value::Bool(false));
+    out.insert(key("default-nameserver"), string_vec(m.bootstrap_servers));
+    out.insert(key("proxy-server-nameserver"), string_vec(&local_direct));
+    out.insert(key("direct-nameserver"), string_vec(&local_direct));
+    out.insert(key("direct-nameserver-follow-policy"), Value::Bool(false));
+
+    match o.proxy_mode {
+        "direct" => {
+            out.insert(key("respect-rules"), Value::Bool(false));
+            out.insert(key("nameserver"), string_vec(&local_direct));
+        }
+        "global" => {
+            out.insert(key("respect-rules"), Value::Bool(true));
+            out.insert(key("nameserver"), string_vec(m.remote_servers));
+            let mut policy = Mapping::new();
+            for dom in MANAGED_LOCAL_POLICY_DOMAINS {
+                policy.insert(key(dom), string_vec(&local_direct));
+            }
+            out.insert(key("nameserver-policy"), Value::Mapping(policy));
+        }
+        _ => {
+            // Rule mode (default): split Local DoH (#DIRECT) vs Remote DoH (via rules).
+            out.insert(key("respect-rules"), Value::Bool(true));
+            out.insert(key("nameserver"), string_vec(m.remote_servers));
+            let mut policy = Mapping::new();
+            if m.has_geosite {
+                policy.insert(key("geosite:private"), string_vec(&local_direct));
+                policy.insert(key("geosite:cn"), string_vec(&local_direct));
+            } else {
+                policy.insert(key("+.cn"), string_vec(&local_direct));
+            }
+            for dom in MANAGED_LOCAL_POLICY_DOMAINS {
+                policy.insert(key(dom), string_vec(&local_direct));
+            }
+            out.insert(key("nameserver-policy"), Value::Mapping(policy));
+        }
+    }
+
+    if o.dns_mode == "fake-ip" {
+        out.insert(
+            key("fake-ip-filter"),
+            merged_fake_ip_filter(source, m.extra_fake_ip_filter),
+        );
+    }
+    Value::Mapping(out)
+}
 fn dns(source: Option<&Value>, o: &Options) -> Value {
+    if let Some(m) = &o.managed_dns {
+        return managed_dns(source, o, m);
+    }
     let mut dns = match source {
         Some(Value::Mapping(m)) => m.clone(),
         _ => Mapping::new(),
@@ -586,6 +704,7 @@ mod tests {
             dns_mode: "fake-ip",
             iface: "ou-clash0",
             controller: "/data/local/tmp/openui-clash/home/mihomo.sock",
+            managed_dns: None,
         }
     }
     const SUB: &str = r#"
@@ -777,6 +896,98 @@ rules:
         assert!(err.contains("base64"), "{err}");
     }
     #[test]
+    fn managed_doh_adapts_dns_routing_across_rule_global_and_direct_modes() {
+        let local = vec!["https://223.5.5.5/dns-query".to_string()];
+        let remote = vec!["https://1.1.1.1/dns-query".to_string()];
+        let boot = vec!["223.5.5.5".to_string()];
+        let extra = vec!["+.corp.lan".to_string()];
+        let source = parse(SUB).unwrap();
+
+        let render = |proxy_mode: &str, has_geosite: bool| -> Mapping {
+            let opts = Options {
+                proxy_mode,
+                log_level: "warning",
+                stack: "system",
+                dns_mode: "fake-ip",
+                iface: "ou-clash0",
+                controller: "/tmp/mihomo.sock",
+                managed_dns: Some(ManagedDns {
+                    local_servers: &local,
+                    remote_servers: &remote,
+                    bootstrap_servers: &boot,
+                    extra_fake_ip_filter: &extra,
+                    has_geosite,
+                }),
+            };
+            let text = compose(&source, &opts);
+            let parsed: Mapping = serde_norway::from_str(&text).unwrap();
+            parsed["dns"].as_mapping().unwrap().clone()
+        };
+
+        // Rule mode with GeoSite.dat: CN/private/LAN -> Local DoH (#DIRECT), rest -> Remote DoH.
+        let rule = render("rule", true);
+        assert_eq!(rule["respect-rules"], Value::Bool(true));
+        assert_eq!(rule["use-system-hosts"], Value::Bool(true));
+        assert_eq!(rule["prefer-h3"], Value::Bool(false));
+        assert_eq!(rule["nameserver"], strings(&["https://1.1.1.1/dns-query"]));
+        assert_eq!(
+            rule["proxy-server-nameserver"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        assert_eq!(
+            rule["direct-nameserver"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        let rp = rule["nameserver-policy"].as_mapping().unwrap();
+        assert_eq!(
+            rp["geosite:cn"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        assert_eq!(
+            rp["+.ts.net"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        // Preserves subscription fake-ip-filter + defaults + extra.
+        let fif = rule["fake-ip-filter"].as_sequence().unwrap();
+        assert!(fif.contains(&key("+.example.cn")));
+        assert!(fif.contains(&key("+.ts.net")));
+        assert!(fif.contains(&key("+.corp.lan")));
+
+        // Rule mode without GeoSite.dat falls back to +.cn instead of geosite:cn.
+        let rule_nogeo = render("rule", false);
+        let rp_ng = rule_nogeo["nameserver-policy"].as_mapping().unwrap();
+        assert!(rp_ng.get("geosite:cn").is_none());
+        assert_eq!(
+            rp_ng["+.cn"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+
+        // Global mode: Remote DoH uniformly (no geosite:cn local leak), node bootstrap stays #DIRECT.
+        let global = render("global", true);
+        assert_eq!(global["respect-rules"], Value::Bool(true));
+        assert_eq!(
+            global["nameserver"],
+            strings(&["https://1.1.1.1/dns-query"])
+        );
+        assert_eq!(
+            global["proxy-server-nameserver"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        let gp = global["nameserver-policy"].as_mapping().unwrap();
+        assert!(gp.get("geosite:cn").is_none());
+        assert!(gp.get("+.lan").is_some());
+
+        // Direct mode: Local DoH (#DIRECT) uniformly, never touches Remote DoH.
+        let direct = render("direct", true);
+        assert_eq!(direct["respect-rules"], Value::Bool(false));
+        assert_eq!(
+            direct["nameserver"],
+            strings(&["https://223.5.5.5/dns-query#DIRECT"])
+        );
+        assert!(direct.get("nameserver-policy").is_none());
+    }
+
+    #[test]
     fn exported_smoke_configuration() {
         // `OPENUI_CLASH_TEST_CONFIG=path cargo test` writes a composed file for `mihomo -t`.
         if let Ok(path) = std::env::var("OPENUI_CLASH_TEST_CONFIG") {
@@ -845,6 +1056,7 @@ rules:
             dns_mode: "fake-ip",
             iface: "mihomo0",
             controller: "/tmp/mihomo.sock",
+            managed_dns: None,
         };
         let rendered = compose(&source, &opts);
         assert!(!rendered.contains("127.0.0.1:9090"), "{rendered}");

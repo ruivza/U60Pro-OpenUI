@@ -1022,3 +1022,78 @@ export interface UplinkUpdate {
   enabled?: boolean
   networks?: UplinkNetworkEdit[]
 }
+
+// ── Local DNS + Remote DNS (DoH) (agent/src/dns_doh.rs) ───────────────────────
+
+export type ClashDnsPolicy = 'profile' | 'managed'
+export type DnsDohSuppressedReason =
+  | 'binary_missing'
+  | 'tailscale_exit_node'
+  | 'wifi_portal_login'
+  | 'clock_not_synced'
+  | 'probe_failed'
+
+export interface DnsDohStatus {
+  revision: number
+  enabled: boolean
+  local_servers: string[]
+  remote_servers: string[]
+  bootstrap_servers: string[]
+  clash_dns_policy: ClashDnsPolicy
+  intercept_all_lan_dns: boolean
+  intercept_host_dns: boolean
+  block_lan_ipv6_dns: boolean
+  wireguard_remote_doh: boolean
+  extra_fake_ip_filter: string[]
+  installed: boolean
+  version: string | null
+  local_port: number
+  wg_remote_port: number
+  local_running: boolean
+  local_pid: number | null
+  local_uptime: number
+  local_memory_kib: number
+  local_healthy: boolean
+  local_active: boolean
+  host_active: boolean
+  ipv6_blocked: boolean
+  suppressed_reason: DnsDohSuppressedReason | null
+  wg_remote_running: boolean
+  wg_remote_pid: number | null
+  wg_remote_memory_kib: number
+  wg_remote_active: boolean
+  wg_remote_error: string | null
+  clash_managed_active: boolean
+  clash_proxy_mode: 'rule' | 'global' | 'direct'
+  active_backend: 'off' | 'clash' | 'wireguard' | 'tailscale'
+  clock_plausible: boolean
+  error: string | null
+  warning?: string
+}
+
+export interface DnsDohUpdate {
+  expected_revision: number
+  enabled?: boolean
+  local_servers?: string[]
+  remote_servers?: string[]
+  bootstrap_servers?: string[]
+  clash_dns_policy?: ClashDnsPolicy
+  intercept_all_lan_dns?: boolean
+  intercept_host_dns?: boolean
+  block_lan_ipv6_dns?: boolean
+  wireguard_remote_doh?: boolean
+  extra_fake_ip_filter?: string[]
+}
+
+export interface DnsDohProbe {
+  ok: boolean
+  via: string
+  latency_ms: number | null
+  ips: string[]
+  error: string | null
+}
+
+export interface DnsDohTestResult {
+  local: DnsDohProbe
+  remote: DnsDohProbe
+}

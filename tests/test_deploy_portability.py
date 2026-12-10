@@ -202,6 +202,30 @@ class Deployment(unittest.TestCase):
                 self.module.deploy(args)
             self.assertIn('Nothing to deploy', ' '.join(str(c) for c in printed.call_args_list))
 
+    def test_smartdns_checksum_verification_and_skip_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / 'smartdns'
+            payload = aarch64(b'smartdns-test')
+            binary.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'SmartDNS does not match the pinned build'):
+                self.module.prepare_smartdns(str(binary), False)
+            dynamic = Path(temp) / 'smartdns-dyn'
+            dynamic.write_bytes(aarch64(b'/lib/ld-linux-aarch64.so.1'))
+            with self.assertRaisesRegex(ValueError, 'statically linked'):
+                self.module.prepare_smartdns(str(dynamic), True)
+            self.assertEqual(self.module.prepare_smartdns(str(binary), True)[0], payload)
+            fake_pinned = SimpleNamespace(SHA256=digest, VERSION='Release48.5')
+            with patch.object(self.module, 'load_script', return_value=fake_pinned):
+                self.assertEqual(self.module.prepare_smartdns(str(binary), False), (payload, 'Release48.5'))
+                modem = FakeModem(installed=f'{digest}  /data/bin/smartdns\n')
+                args = self.args(smartdns=str(binary), allow_unpinned_smartdns=False, skip_unchanged=True)
+                with patch.object(self.module, 'Transport', return_value=modem), patch('builtins.print') as printed:
+                    self.module.deploy(args)
+                output = ' '.join(str(c) for c in printed.call_args_list)
+                self.assertIn('Already installed, skipped: smartdns', output)
+                self.assertIn('Nothing to deploy', output)
+
 
 class DownloadRelease(unittest.TestCase):
     def test_files_are_kept_only_when_they_match_the_release_checksums(self):

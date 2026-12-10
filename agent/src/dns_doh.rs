@@ -1,0 +1,1846 @@
+//! Local DNS + Remote DNS (DoH/DoT/DoQ) orchestration backed by a pinned static SmartDNS
+//! binary and pure runtime `OUDNS_*` netfilter chains.
+//!
+//! Safety invariants:
+//! - Never writes UCI `dhcp`, never edits `/etc/resolv.conf`, never restarts stock `dnsmasq`.
+//! - Local DoH is fail-open: host/LAN redirection attaches only after the system clock is
+//!   plausible and a live probe succeeds, and is automatically withdrawn on crash or probe
+//!   failure so the router always falls back cleanly to stock DNS.
+//! - WireGuard Remote DoH runs in an isolated SmartDNS instance whose bootstrap and upstream
+//!   sockets carry `SO_MARK = 0x40000000` (table 10420 with `unreachable default` kill-switch).
+//! - Automatically yields to Tailscale Exit Node (`100.100.100.100`) and Wi-Fi relay captive
+//!   portal login mode (`logging_in`).
+
+use crate::{clash, clock_sync, egress, storage, tailscale, wifi_uplink, wireguard};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+pub(crate) const SMARTDNS: &str = "/data/bin/smartdns";
+pub(crate) const LOCAL_PORT: u16 = 5353;
+/// Loopback-only uncached listener used for live upstream health probes (`-no-cache`), so
+/// `serve-expired yes` on `LOCAL_PORT` never masks an upstream DoH outage from fail-open detection.
+const LOCAL_PROBE_PORT: u16 = 5355;
+pub(crate) const WG_REMOTE_PORT: u16 = 5354;
+/// Distinct fwmark bit (bit 28) outside WireGuard (0x40000000), Clash (0x20000000), and
+/// Tailscale (0x00ff0000). Marks Local SmartDNS outbound/bootstrap packets to prevent loops.
+pub(crate) const BYPASS_MARK: &str = "0x10000000";
+const WG_MARK: &str = "0x40000000";
+/// SmartDNS parses `-set-mark` in base-10 decimal (`atoi`), so `0x...` silently becomes `0`!
+/// Always pass decimal mark values to SmartDNS (`268435456 == 0x10000000`, `1073741824 == 0x40000000`).
+const BYPASS_MARK_DEC: u32 = 0x1000_0000;
+const WG_MARK_DEC: u32 = 0x4000_0000;
+const TUNNEL_MARKS: &str = "0x60000000";
+const TS_MARK: &str = "0x80000/0xff0000";
+const PREFIX: &str = "OUDNS";
+
+const DIR: &str = "/data/local/tmp/openui-dns";
+const CONFIG: &str = "/data/local/tmp/openui-dns/config.json";
+const RUN: &str = "/tmp/openui-dns";
+const LOCAL_CONF: &str = "/tmp/openui-dns/local.conf";
+const LOCAL_PID: &str = "/tmp/openui-dns/local.pid";
+const WG_CONF: &str = "/tmp/openui-dns/wg.conf";
+const WG_PID: &str = "/tmp/openui-dns/wg.pid";
+const CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const HOSTS_FILE: &str = "/etc/hosts";
+const DHCP_LEASES: &str = "/tmp/dhcp.leases";
+
+const MAX_SERVERS: usize = 6;
+const MAX_BOOTSTRAP: usize = 4;
+const MAX_EXTRA_FILTER: usize = 64;
+const LOOP_TICK: Duration = Duration::from_secs(5);
+const HOOKS_EVERY: Duration = Duration::from_secs(15);
+const PROBE_DOMAINS: [&str; 2] = ["www.baidu.com", "example.com"];
+const REMOTE_PROBE_DOMAIN: &str = "example.com";
+
+pub(crate) const DEFAULT_LOCAL_SERVERS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://1.12.12.12/dns-query",
+];
+pub(crate) const DEFAULT_REMOTE_SERVERS: &[&str] =
+    &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
+pub(crate) const DEFAULT_BOOTSTRAP_SERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
+
+/// Serializes settings mutations (`PUT /api/dns/doh`). Never held while calling into
+/// Clash, WireGuard, or Wi-Fi uplink to avoid lock-order inversions.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+/// Dedicated lock for the WireGuard Remote SmartDNS child process (port 5354).
+/// Safe to acquire from `wireguard.rs` while holding `transition::lock()` + `wireguard::lock()`.
+static WG_PROC_LOCK: Mutex<Option<Proc>> = Mutex::new(None);
+/// Local SmartDNS child process (port 5353), owned by the supervisor thread.
+static LOCAL_PROC: Mutex<Option<Proc>> = Mutex::new(None);
+/// Lock-free flag read by `wifi_uplink.rs` to yield plaintext `OUUP_DNS`/`OUUP_OUT`
+/// while Local DoH is actively intercepting LAN/host DNS.
+static LOCAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RUNTIME_STATUS: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus::new());
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+struct Proc {
+    child: Child,
+    conf_text: String,
+    started: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeStatus {
+    local_healthy: bool,
+    local_active: bool,
+    host_active: bool,
+    ipv6_blocked: bool,
+    suppressed_reason: Option<String>,
+    wg_remote_error: Option<String>,
+    error: Option<String>,
+}
+impl RuntimeStatus {
+    const fn new() -> Self {
+        Self {
+            local_healthy: false,
+            local_active: false,
+            host_active: false,
+            ipv6_blocked: false,
+            suppressed_reason: None,
+            wg_remote_error: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Settings {
+    pub revision: u64,
+    pub enabled: bool,
+    pub local_servers: Vec<String>,
+    pub remote_servers: Vec<String>,
+    pub bootstrap_servers: Vec<String>,
+    /// `"managed"` (OpenUI composes Local + Remote DoH per proxy_mode) or `"profile"`.
+    pub clash_dns_policy: String,
+    pub intercept_all_lan_dns: bool,
+    pub intercept_host_dns: bool,
+    pub block_lan_ipv6_dns: bool,
+    pub wireguard_remote_doh: bool,
+    pub extra_fake_ip_filter: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            enabled: false,
+            local_servers: DEFAULT_LOCAL_SERVERS.iter().map(|s| (*s).into()).collect(),
+            remote_servers: DEFAULT_REMOTE_SERVERS.iter().map(|s| (*s).into()).collect(),
+            bootstrap_servers: DEFAULT_BOOTSTRAP_SERVERS
+                .iter()
+                .map(|s| (*s).into())
+                .collect(),
+            clash_dns_policy: "profile".into(),
+            intercept_all_lan_dns: true,
+            intercept_host_dns: true,
+            block_lan_ipv6_dns: true,
+            wireguard_remote_doh: false,
+            extra_fake_ip_filter: vec![],
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Update {
+    expected_revision: u64,
+    enabled: Option<bool>,
+    local_servers: Option<Vec<String>>,
+    remote_servers: Option<Vec<String>>,
+    bootstrap_servers: Option<Vec<String>>,
+    clash_dns_policy: Option<String>,
+    intercept_all_lan_dns: Option<bool>,
+    intercept_host_dns: Option<bool>,
+    block_lan_ipv6_dns: Option<bool>,
+    wireguard_remote_doh: Option<bool>,
+    extra_fake_ip_filter: Option<Vec<String>>,
+}
+
+/// Owned snapshot handed to `clash_config::compose` when `clash_dns_policy == "managed"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedClashDns {
+    pub local_servers: Vec<String>,
+    pub remote_servers: Vec<String>,
+    pub bootstrap_servers: Vec<String>,
+    pub extra_fake_ip_filter: Vec<String>,
+}
+
+// ---------- Strict validation ----------
+
+fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_loopback()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_link_local()
+        || a == 0
+        || a >= 240
+        || (a == 198 && (18..=19).contains(&b))
+}
+
+fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_disallowed_ipv4(mapped);
+    }
+    #[allow(deprecated)]
+    if let Some(compat) = v6.to_ipv4() {
+        if !(v6.is_loopback() || v6.is_unspecified()) {
+            return is_disallowed_ipv4(compat);
+        }
+    }
+    let s = v6.segments();
+    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xffc0) == 0xfe80
+}
+
+fn is_numeric_ip_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_authority(authority: &str) -> Result<(), String> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('/')
+    {
+        return Err("Invalid DNS server host".into());
+    }
+    if let Some(v6_rest) = authority.strip_prefix('[') {
+        let Some((raw_v6, tail)) = v6_rest.split_once(']') else {
+            return Err("Invalid IPv6 DNS server address".into());
+        };
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                return Err("Invalid DNS server port".into());
+            }
+        } else if !tail.is_empty() {
+            return Err("Invalid IPv6 DNS server address".into());
+        }
+        let v6 = raw_v6
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "Invalid IPv6 DNS server address")?;
+        if is_disallowed_ipv6(v6) {
+            return Err("Loopback or reserved DNS server address is not allowed".into());
+        }
+        return Ok(());
+    }
+    let raw_host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.parse::<u16>().is_ok_and(|p| p > 0) {
+                return Err("Invalid DNS server port".into());
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err("Invalid DNS server host".into());
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("Loopback DNS server host is not allowed".into());
+    }
+    if let Ok(v4) = lower.parse::<Ipv4Addr>() {
+        if is_disallowed_ipv4(v4) {
+            return Err("Loopback or reserved DNS server address is not allowed".into());
+        }
+        return Ok(());
+    }
+    if lower.split('.').all(is_numeric_ip_label) {
+        return Err("Invalid numeric DNS server host".into());
+    }
+    if !lower.contains('.') {
+        return Err("DNS server hostname must be a fully qualified domain or IP".into());
+    }
+    Ok(())
+}
+
+/// Validates an encrypted upstream URL (`https://`, `h3://`, `tls://`, `quic://`).
+/// Rejects whitespace, `#` fragments, shell/config metacharacters, and loopback targets.
+pub(crate) fn validate_encrypted_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.len() < 8 || url.len() > 256 {
+        return Err("Encrypted DNS URL must be 8–256 characters".into());
+    }
+    if url.bytes().any(|b| {
+        !(0x21..=0x7e).contains(&b)
+            || matches!(
+                b,
+                b'#' | b'"' | b'\'' | b'\\' | b';' | b'`' | b'$' | b'?' | b'&'
+            )
+    }) {
+        return Err("Encrypted DNS URL contains disallowed characters".into());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(
+            "Encrypted DNS server must start with https://, h3://, tls://, or quic://".into(),
+        );
+    };
+    match scheme {
+        "https" | "h3" => {
+            let (authority, path) = match rest.split_once('/') {
+                Some((a, p)) => (a, Some(p)),
+                None => (rest, None),
+            };
+            validate_authority(authority)?;
+            if let Some(p) = path {
+                if !p.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~')
+                }) {
+                    return Err("Encrypted DNS URL path contains disallowed characters".into());
+                }
+            }
+        }
+        "tls" | "quic" => {
+            if rest.contains('/') {
+                return Err("DoT/DoQ servers must not contain a URL path".into());
+            }
+            validate_authority(rest)?;
+        }
+        _ => {
+            return Err(
+                "Encrypted DNS server must start with https://, h3://, tls://, or quic://".into(),
+            );
+        }
+    }
+    Ok(url.to_string())
+}
+
+pub(crate) fn validate_bootstrap_ip(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let v4 = trimmed
+        .parse::<Ipv4Addr>()
+        .map_err(|_| "Bootstrap DNS must be a valid IPv4 address")?;
+    if is_disallowed_ipv4(v4) {
+        return Err("Bootstrap DNS cannot be a loopback or reserved IPv4 address".into());
+    }
+    Ok(v4.to_string())
+}
+
+fn validate_filter_pattern(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 128
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'*' | b'+' | b'-' | b'_'))
+    {
+        return Err("Invalid Fake-IP filter domain pattern".into());
+    }
+    Ok(s.to_string())
+}
+
+fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn validate(s: &Settings) -> Result<(), String> {
+    if s.local_servers.is_empty() || s.local_servers.len() > MAX_SERVERS {
+        return Err("Local DNS requires 1–6 encrypted server URLs".into());
+    }
+    for u in &s.local_servers {
+        validate_encrypted_url(u)?;
+    }
+    if s.remote_servers.is_empty() || s.remote_servers.len() > MAX_SERVERS {
+        return Err("Remote DNS requires 1–6 encrypted server URLs".into());
+    }
+    for u in &s.remote_servers {
+        validate_encrypted_url(u)?;
+    }
+    if s.bootstrap_servers.is_empty() || s.bootstrap_servers.len() > MAX_BOOTSTRAP {
+        return Err("Bootstrap DNS requires 1–4 IPv4 addresses".into());
+    }
+    for ip in &s.bootstrap_servers {
+        validate_bootstrap_ip(ip)?;
+    }
+    if !matches!(s.clash_dns_policy.as_str(), "profile" | "managed") {
+        return Err("Clash DNS policy must be 'profile' or 'managed'".into());
+    }
+    if s.extra_fake_ip_filter.len() > MAX_EXTRA_FILTER {
+        return Err("Too many custom Fake-IP filter entries (maximum 64)".into());
+    }
+    for f in &s.extra_fake_ip_filter {
+        validate_filter_pattern(f)?;
+    }
+    Ok(())
+}
+
+fn edited(old: &Settings, u: Update) -> Result<Settings, String> {
+    if u.expected_revision != old.revision {
+        return Err("Configuration changed; refresh before saving".into());
+    }
+    let mut next = old.clone();
+    next.revision = old
+        .revision
+        .checked_add(1)
+        .ok_or("Configuration revision exhausted")?;
+    if let Some(v) = u.enabled {
+        next.enabled = v;
+    }
+    if let Some(list) = u.local_servers {
+        let mut clean = Vec::with_capacity(list.len());
+        for raw in list {
+            clean.push(validate_encrypted_url(&raw)?);
+        }
+        next.local_servers = dedup_preserve_order(clean);
+    }
+    if let Some(list) = u.remote_servers {
+        let mut clean = Vec::with_capacity(list.len());
+        for raw in list {
+            clean.push(validate_encrypted_url(&raw)?);
+        }
+        next.remote_servers = dedup_preserve_order(clean);
+    }
+    if let Some(list) = u.bootstrap_servers {
+        let mut clean = Vec::with_capacity(list.len());
+        for raw in list {
+            clean.push(validate_bootstrap_ip(&raw)?);
+        }
+        next.bootstrap_servers = dedup_preserve_order(clean);
+    }
+    if let Some(v) = u.clash_dns_policy {
+        next.clash_dns_policy = v;
+    }
+    if let Some(v) = u.intercept_all_lan_dns {
+        next.intercept_all_lan_dns = v;
+    }
+    if let Some(v) = u.intercept_host_dns {
+        next.intercept_host_dns = v;
+    }
+    if let Some(v) = u.block_lan_ipv6_dns {
+        next.block_lan_ipv6_dns = v;
+    }
+    if let Some(v) = u.wireguard_remote_doh {
+        next.wireguard_remote_doh = v;
+    }
+    if let Some(list) = u.extra_fake_ip_filter {
+        let mut clean = Vec::with_capacity(list.len());
+        for raw in list {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            clean.push(validate_filter_pattern(&raw)?);
+        }
+        next.extra_fake_ip_filter = dedup_preserve_order(clean);
+    }
+    validate(&next)?;
+    Ok(next)
+}
+
+// ---------- Persistence & lock-free accessors ----------
+
+pub(crate) fn load() -> Result<Settings, String> {
+    match fs::read(CONFIG) {
+        Ok(bytes) => {
+            let s: Settings = serde_json::from_slice(&bytes)
+                .map_err(|_| "Saved DNS DoH configuration is invalid")?;
+            validate(&s)?;
+            Ok(s)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(_) => Err("Cannot read saved DNS DoH configuration".into()),
+    }
+}
+
+fn persist(s: &Settings) -> Result<(), String> {
+    fs::create_dir_all(DIR).map_err(|_| "Cannot create DNS state directory")?;
+    fs::set_permissions(DIR, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "Cannot protect DNS state directory")?;
+    storage::atomic_write(Path::new(CONFIG), &serde_json::to_vec(s).unwrap())
+        .map_err(|_| "Cannot save DNS DoH configuration".into())
+}
+
+/// Returns the managed Clash DNS bundle when `clash_dns_policy == "managed"`.
+/// Lock-free atomic file read, safe to call from `clash.rs`.
+pub(crate) fn managed_clash_dns() -> Option<ManagedClashDns> {
+    let s = load().ok()?;
+    if s.clash_dns_policy != "managed" {
+        return None;
+    }
+    Some(ManagedClashDns {
+        local_servers: s.local_servers,
+        remote_servers: s.remote_servers,
+        bootstrap_servers: s.bootstrap_servers,
+        extra_fake_ip_filter: s.extra_fake_ip_filter,
+    })
+}
+
+pub(crate) fn clash_managed() -> bool {
+    load().is_ok_and(|s| s.clash_dns_policy == "managed")
+}
+
+/// True while `OUDNS_LAN` / `OUDNS_OUT` are actively intercepting non-tunnel DNS.
+/// Read by `wifi_uplink.rs` so `OUUP_DNS` yields to encrypted Local DoH.
+pub(crate) fn local_active() -> bool {
+    LOCAL_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub(crate) fn wake() {
+    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    WAKE.1.notify_all();
+}
+
+// ---------- SmartDNS config rendering ----------
+
+fn smartdns_server_line(url: &str, group: &str, mark: u32) -> Result<String, String> {
+    let url = validate_encrypted_url(url)?;
+    let (scheme, rest) = url.split_once("://").ok_or("Invalid encrypted DNS URL")?;
+    Ok(match scheme {
+        "https" => {
+            format!("server-https {url} -group {group} -exclude-default-group -set-mark {mark}")
+        }
+        "h3" => format!(
+            "server-http3 https://{rest} -group {group} -exclude-default-group -set-mark {mark}"
+        ),
+        "tls" => {
+            format!("server-tls {rest} -group {group} -exclude-default-group -set-mark {mark}")
+        }
+        "quic" => {
+            format!("server-quic {rest} -group {group} -exclude-default-group -set-mark {mark}")
+        }
+        _ => return Err("Unsupported encrypted DNS scheme".into()),
+    })
+}
+
+pub(crate) fn render_local_conf(
+    s: &Settings,
+    port: u16,
+    ca_file: Option<&str>,
+    hosts_file: Option<&str>,
+    leases_file: Option<&str>,
+) -> Result<String, String> {
+    validate(s)?;
+    let mut out = format!(
+        "server-name openui-local-dns\n\
+         bind 0.0.0.0:{port} -group local\n\
+         bind-tcp 0.0.0.0:{port} -group local\n\
+         bind 127.0.0.1:{LOCAL_PROBE_PORT} -group local -no-cache\n\
+         cache-size 4096\n\
+         cache-persist no\n\
+         prefetch-domain yes\n\
+         serve-expired yes\n\
+         serve-expired-ttl 86400\n\
+         speed-check-mode none\n\
+         log-level warn\n\
+         log-file /dev/null\n\
+         log-console yes\n\
+         local-domain lan\n"
+    );
+    if let Some(ca) = ca_file {
+        out.push_str(&format!("ca-file {ca}\n"));
+    }
+    if let Some(hosts) = hosts_file {
+        out.push_str(&format!("hosts-file {hosts}\n"));
+    }
+    if let Some(leases) = leases_file {
+        out.push_str(&format!("dnsmasq-lease-file {leases}\n"));
+    }
+    for ip in &s.bootstrap_servers {
+        out.push_str(&format!(
+            "server {ip} -bootstrap-dns -set-mark {BYPASS_MARK_DEC}\n"
+        ));
+    }
+    for url in &s.local_servers {
+        out.push_str(&smartdns_server_line(url, "local", BYPASS_MARK_DEC)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub(crate) fn render_wg_conf(
+    s: &Settings,
+    wg_bootstrap_dns: &str,
+    port: u16,
+    ca_file: Option<&str>,
+    hosts_file: Option<&str>,
+) -> Result<String, String> {
+    validate(s)?;
+    let boot = validate_bootstrap_ip(wg_bootstrap_dns)?;
+    let mut out = format!(
+        "server-name openui-wg-dns\n\
+         bind 0.0.0.0:{port} -group wg-remote\n\
+         bind-tcp 0.0.0.0:{port} -group wg-remote\n\
+         cache-size 2048\n\
+         cache-persist no\n\
+         prefetch-domain yes\n\
+         serve-expired no\n\
+         speed-check-mode none\n\
+         log-level warn\n\
+         log-file /dev/null\n\
+         log-console yes\n"
+    );
+    if let Some(ca) = ca_file {
+        out.push_str(&format!("ca-file {ca}\n"));
+    }
+    if let Some(hosts) = hosts_file {
+        out.push_str(&format!("hosts-file {hosts}\n"));
+    }
+    // Bootstrap strictly inside ou-wg0 (table 10420) so domain-based Remote DoH URLs
+    // never leak to the local ISP or WAN.
+    out.push_str(&format!(
+        "server {boot} -bootstrap-dns -set-mark {WG_MARK_DEC}\n"
+    ));
+    for url in &s.remote_servers {
+        out.push_str(&smartdns_server_line(url, "wg-remote", WG_MARK_DEC)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// ---------- Runtime OUDNS_* firewall scripts ----------
+
+const HOOKS: [(&str, &str, &str, &str); 5] = [
+    ("iptables", "filter", "INPUT", "IN"),
+    ("iptables", "nat", "PREROUTING", "LAN"),
+    ("iptables", "nat", "OUTPUT", "OUT"),
+    ("ip6tables", "filter", "INPUT", "DNS6"),
+    ("ip6tables", "filter", "FORWARD", "V6DNS"),
+];
+
+pub(crate) fn firewall_cleanup_script() -> String {
+    let p = PREFIX;
+    let mut out = String::new();
+    for (bin, table, hook, chain) in HOOKS {
+        let c = format!("{p}_{chain}");
+        out.push_str(&format!(
+            "while {bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null; do {bin} -w 2 -t {table} -D {hook} -j {c} || break; done\n\
+             {bin} -w 2 -t {table} -F {c} 2>/dev/null || true\n\
+             {bin} -w 2 -t {table} -X {c} 2>/dev/null || true\n"
+        ));
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FirewallPlan<'a> {
+    pub local_port_open: bool,
+    pub wg_port_open: bool,
+    pub lan_active: bool,
+    pub host_active: bool,
+    pub ipv6_block: bool,
+    pub intercept_all_lan: bool,
+    pub lan_ip: Option<&'a str>,
+}
+
+/// Builds a pure runtime iptables/ip6tables script that only touches `OUDNS_*` chains.
+/// Never modifies stock chains, main routes, UCI, or `/etc/resolv.conf`.
+pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
+    let p = PREFIX;
+    let mut out = String::from("set -eu\n");
+    for (bin, table, _, chain) in HOOKS {
+        out.push_str(&format!(
+            "{bin} -w 2 -t {table} -N {p}_{chain} 2>/dev/null || {bin} -w 2 -t {table} -F {p}_{chain}\n"
+        ));
+    }
+    if plan.local_port_open {
+        for proto in ["udp", "tcp"] {
+            out.push_str(&format!(
+                "iptables -w 2 -A {p}_IN -i lo -p {proto} --dport {LOCAL_PORT} -j ACCEPT\n\
+                 iptables -w 2 -A {p}_IN -i br-lan -p {proto} --dport {LOCAL_PORT} -j ACCEPT\n\
+                 iptables -w 2 -A {p}_IN ! -i br-lan -p {proto} --dport {LOCAL_PORT} -j DROP\n"
+            ));
+        }
+    }
+    if plan.wg_port_open {
+        for proto in ["udp", "tcp"] {
+            out.push_str(&format!(
+                "iptables -w 2 -A {p}_IN -i lo -p {proto} --dport {WG_REMOTE_PORT} -j ACCEPT\n\
+                 iptables -w 2 -A {p}_IN -i br-lan -m mark --mark {WG_MARK}/{WG_MARK} -p {proto} --dport {WG_REMOTE_PORT} -j ACCEPT\n\
+                 iptables -w 2 -A {p}_IN -p {proto} --dport {WG_REMOTE_PORT} -j DROP\n"
+            ));
+        }
+    }
+    if plan.lan_active {
+        let dst = if plan.intercept_all_lan {
+            String::new()
+        } else if let Some(ip) = plan.lan_ip {
+            format!(" -d {ip}/32")
+        } else {
+            String::new()
+        };
+        for proto in ["udp", "tcp"] {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_LAN -i br-lan -m mark --mark 0/{TUNNEL_MARKS}{dst} -p {proto} --dport 53 -j REDIRECT --to-ports {LOCAL_PORT}\n"
+            ));
+        }
+    }
+    if plan.host_active {
+        out.push_str(&format!(
+            "iptables -w 2 -t nat -A {p}_OUT -m mark --mark {BYPASS_MARK}/{BYPASS_MARK} -j RETURN\n\
+             iptables -w 2 -t nat -A {p}_OUT -m mark --mark {WG_MARK}/{WG_MARK} -j RETURN\n\
+             iptables -w 2 -t nat -A {p}_OUT -m mark --mark {TS_MARK} -j RETURN\n\
+             iptables -w 2 -t nat -A {p}_OUT -d 100.100.100.100/32 -j RETURN\n"
+        ));
+        for proto in ["udp", "tcp"] {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_OUT -p {proto} --dport 53 -j REDIRECT --to-ports {LOCAL_PORT}\n"
+            ));
+        }
+    }
+    if plan.ipv6_block {
+        for proto in ["udp", "tcp"] {
+            out.push_str(&format!(
+                "ip6tables -w 2 -A {p}_DNS6 -i br-lan -p {proto} --dport 53 -j REJECT\n\
+                 ip6tables -w 2 -A {p}_V6DNS -i br-lan ! -o br-lan -p {proto} --dport 53 -j REJECT\n"
+            ));
+        }
+    }
+    // Attach jumps only for chains that are needed; detach idle hooks cleanly.
+    let active_flags = [
+        plan.local_port_open || plan.wg_port_open,
+        plan.lan_active,
+        plan.host_active,
+        plan.ipv6_block,
+        plan.ipv6_block,
+    ];
+    for ((bin, table, hook, chain), active) in HOOKS.iter().zip(active_flags) {
+        let c = format!("{p}_{chain}");
+        if active {
+            out.push_str(&format!(
+                "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "while {bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null; do {bin} -w 2 -t {table} -D {hook} -j {c} || break; done\n"
+            ));
+        }
+    }
+    out
+}
+
+fn firewall_hooks_check(plan: FirewallPlan<'_>) -> String {
+    let p = PREFIX;
+    let active_flags = [
+        plan.local_port_open || plan.wg_port_open,
+        plan.lan_active,
+        plan.host_active,
+        plan.ipv6_block,
+        plan.ipv6_block,
+    ];
+    let mut out = String::from("set -e\n");
+    for ((bin, table, hook, chain), active) in HOOKS.iter().zip(active_flags) {
+        if active {
+            out.push_str(&format!(
+                "{bin} -w 2 -t {table} -C {hook} -j {p}_{chain} 2>/dev/null\n"
+            ));
+        }
+    }
+    out
+}
+
+// ---------- Pure-Rust RFC 1035 UDP DNS probe ----------
+
+fn build_dns_query(id: u16, domain: &str) -> Result<Vec<u8>, String> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in domain.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("Invalid probe domain".into());
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    Ok(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Result<usize, String> {
+    let mut steps = 0;
+    loop {
+        if offset >= pkt.len() || steps > 64 {
+            return Err("Malformed DNS response name".into());
+        }
+        let b = pkt[offset];
+        if b == 0 {
+            return Ok(offset + 1);
+        }
+        if (b & 0xC0) == 0xC0 {
+            if offset + 1 >= pkt.len() {
+                return Err("Truncated DNS compression pointer".into());
+            }
+            return Ok(offset + 2);
+        }
+        if (b & 0xC0) != 0 {
+            return Err("Invalid DNS label prefix".into());
+        }
+        offset += 1 + usize::from(b);
+        steps += 1;
+    }
+}
+
+fn parse_dns_response(pkt: &[u8], expected_id: u16) -> Result<Vec<Ipv4Addr>, String> {
+    if pkt.len() < 12 {
+        return Err("Truncated DNS response".into());
+    }
+    let id = u16::from_be_bytes([pkt[0], pkt[1]]);
+    if id != expected_id {
+        return Err("DNS transaction ID mismatch".into());
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 {
+        return Err("DNS packet is not a response".into());
+    }
+    let rcode = flags & 0x000f;
+    if rcode != 0 {
+        return Err(format!("DNS returned RCODE {rcode}"));
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_dns_name(pkt, offset)?;
+        if offset + 4 > pkt.len() {
+            return Err("Truncated DNS question".into());
+        }
+        offset += 4;
+    }
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        offset = skip_dns_name(pkt, offset)?;
+        if offset + 10 > pkt.len() {
+            return Err("Truncated DNS answer header".into());
+        }
+        let rtype = u16::from_be_bytes([pkt[offset], pkt[offset + 1]]);
+        let rclass = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[offset + 8], pkt[offset + 9]]));
+        offset += 10;
+        if offset + rdlen > pkt.len() {
+            return Err("Truncated DNS answer data".into());
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ips.push(Ipv4Addr::new(
+                pkt[offset],
+                pkt[offset + 1],
+                pkt[offset + 2],
+                pkt[offset + 3],
+            ));
+        }
+        offset += rdlen;
+    }
+    Ok(ips)
+}
+
+fn udp_probe(port: u16, domain: &str, timeout: Duration) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    let sock = UdpSocket::bind("127.0.0.1:0").map_err(|_| "Cannot open local UDP probe socket")?;
+    sock.set_read_timeout(Some(timeout))
+        .and_then(|_| sock.set_write_timeout(Some(timeout)))
+        .map_err(|_| "Cannot configure DNS probe timeout")?;
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let id = ((Instant::now().elapsed().subsec_nanos() ^ u32::from(port) ^ std::process::id())
+        & 0xffff) as u16;
+    let query = build_dns_query(id, domain)?;
+    let started = Instant::now();
+    sock.send_to(&query, target)
+        .map_err(|_| "Cannot reach local SmartDNS listener")?;
+    let mut buf = [0u8; 1024];
+    let (n, _) = sock
+        .recv_from(&mut buf)
+        .map_err(|_| "DNS probe timed out")?;
+    let ips = parse_dns_response(&buf[..n], id)?;
+    if ips.is_empty() {
+        return Err("DNS probe returned no IPv4 records".into());
+    }
+    Ok((started.elapsed().as_millis() as u64, ips))
+}
+
+fn probe_local_port(timeout: Duration) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    let mut last_err = String::from("Local DoH probe failed");
+    for domain in PROBE_DOMAINS {
+        match udp_probe(LOCAL_PROBE_PORT, domain, timeout) {
+            Ok(res) => return Ok(res),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+// ---------- Process management ----------
+
+fn ensure_run_dir() -> Result<(), String> {
+    fs::create_dir_all(RUN).map_err(|_| "Cannot create DNS runtime directory")?;
+    fs::set_permissions(RUN, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "Cannot protect DNS runtime directory".to_string())
+}
+
+fn kill_pidfile(pidfile: &str) {
+    let Some(pid) = fs::read_to_string(pidfile)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|p| *p > 1)
+    else {
+        let _ = fs::remove_file(pidfile);
+        return;
+    };
+    let exe = format!("/proc/{pid}/exe");
+    let ours = || fs::read_link(&exe).is_ok_and(|p| p.to_string_lossy().starts_with(SMARTDNS));
+    if ours() {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        for _ in 0..30 {
+            if !ours() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if ours() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    let _ = fs::remove_file(pidfile);
+}
+
+fn stop_proc(slot: &mut Option<Proc>, pidfile: &str) {
+    if let Some(mut proc) = slot.take() {
+        let pid = proc.child.id() as i32;
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        for _ in 0..30 {
+            if !matches!(proc.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if matches!(proc.child.try_wait(), Ok(None)) {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = proc.child.wait();
+    }
+    kill_pidfile(pidfile);
+}
+
+fn proc_alive(slot: &mut Option<Proc>) -> Option<(u32, u64)> {
+    match slot.as_mut().map(|p| p.child.try_wait()) {
+        Some(Ok(None)) => slot
+            .as_ref()
+            .map(|p| (p.child.id(), p.started.elapsed().as_secs())),
+        Some(_) => {
+            if let Some(mut p) = slot.take() {
+                let _ = p.child.wait();
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+fn start_smartdns(
+    slot: &mut Option<Proc>,
+    conf_path: &str,
+    pidfile: &str,
+    conf_text: String,
+    port: u16,
+) -> Result<(), String> {
+    if !Path::new(SMARTDNS).is_file() {
+        return Err("SmartDNS binary missing: install /data/bin/smartdns".into());
+    }
+    ensure_run_dir()?;
+    if proc_alive(slot).is_some() && slot.as_ref().is_some_and(|p| p.conf_text == conf_text) {
+        return Ok(());
+    }
+    stop_proc(slot, pidfile);
+    storage::atomic_write(Path::new(conf_path), conf_text.as_bytes())
+        .map_err(|_| "Cannot write SmartDNS configuration")?;
+    let child = Command::new(SMARTDNS)
+        .args(["-f", "-c", conf_path, "-p", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Cannot start SmartDNS")?;
+    let _ = storage::atomic_write(Path::new(pidfile), child.id().to_string().as_bytes());
+    *slot = Some(Proc {
+        child,
+        conf_text,
+        started: Instant::now(),
+    });
+    // Wait up to 3s for listener socket readiness (non-fatal if upstream WAN isn't up yet).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if proc_alive(slot).is_none() {
+            return Err("SmartDNS exited immediately after startup".into());
+        }
+        if std::net::TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(150),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if proc_alive(slot).is_none() {
+        return Err("SmartDNS exited immediately after startup".into());
+    }
+    Ok(())
+}
+
+fn rss_kib(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+fn smartdns_version() -> Option<String> {
+    if !Path::new(SMARTDNS).is_file() {
+        return None;
+    }
+    egress::run(SMARTDNS, &["-v"]).ok().and_then(|s| {
+        s.lines()
+            .next()
+            .map(|l| l.trim().chars().take(64).collect())
+    })
+}
+
+fn lan_ip() -> Option<String> {
+    egress::run(
+        "ip",
+        &[
+            "-o", "-4", "addr", "show", "dev", "br-lan", "scope", "global",
+        ],
+    )
+    .ok()
+    .and_then(|text| {
+        text.split_ascii_whitespace()
+            .skip_while(|f| *f != "inet")
+            .nth(1)
+            .and_then(|a| a.split('/').next())
+            .and_then(|a| a.parse::<Ipv4Addr>().ok())
+            .map(|a| a.to_string())
+    })
+}
+
+/// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 5354).
+/// Called by `wireguard.rs` BEFORE attaching `OUWG_DNS` and on WireGuard disable.
+/// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 5354`.
+pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
+    let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(tunnel_dns) = wg_tunnel_dns else {
+        stop_proc(&mut slot, WG_PID);
+        RUNTIME_STATUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wg_remote_error = None;
+        wake();
+        return Ok(false);
+    };
+    let s = load()?;
+    if !s.wireguard_remote_doh {
+        stop_proc(&mut slot, WG_PID);
+        RUNTIME_STATUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wg_remote_error = None;
+        wake();
+        return Ok(false);
+    }
+    let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
+    let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
+    let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
+    let res = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT);
+    match res {
+        Ok(()) => {
+            RUNTIME_STATUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wg_remote_error = None;
+            wake();
+            Ok(true)
+        }
+        Err(e) => {
+            stop_proc(&mut slot, WG_PID);
+            RUNTIME_STATUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wg_remote_error = Some(e.clone());
+            wake();
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn wg_remote_running() -> bool {
+    let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    proc_alive(&mut slot).is_some()
+}
+
+// ---------- Supervisor loop ----------
+
+#[derive(PartialEq, Eq)]
+struct PlanKey {
+    local_up: bool,
+    wg_up: bool,
+    lan_active: bool,
+    host_active: bool,
+    ipv6_block: bool,
+    intercept_all_lan: bool,
+    lan_ip: Option<String>,
+}
+
+fn reconcile_once(
+    last_plan: &mut Option<PlanKey>,
+    last_hooks: &mut Option<Instant>,
+    consecutive_fails: &mut u32,
+) {
+    let Ok(s) = load() else {
+        return;
+    };
+    let installed = Path::new(SMARTDNS).is_file();
+    let mut local_up = false;
+    let mut local_error: Option<String> = None;
+
+    if s.enabled && installed {
+        let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
+        let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
+        let leases = Path::new(DHCP_LEASES).is_file().then_some(DHCP_LEASES);
+        match render_local_conf(&s, LOCAL_PORT, ca, hosts, leases) {
+            Ok(conf) => {
+                let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+                match start_smartdns(&mut slot, LOCAL_CONF, LOCAL_PID, conf, LOCAL_PORT) {
+                    Ok(()) => local_up = true,
+                    Err(e) => local_error = Some(e),
+                }
+            }
+            Err(e) => local_error = Some(e),
+        }
+    } else {
+        let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+        stop_proc(&mut slot, LOCAL_PID);
+        if s.enabled && !installed {
+            local_error = Some("SmartDNS binary missing: install /data/bin/smartdns".into());
+        }
+    }
+
+    // Keep WG Remote SmartDNS alive if WireGuard is enabled + option enabled.
+    let wg_dns = wireguard::active_dns();
+    if s.wireguard_remote_doh && installed {
+        if let Some(ref dns_ip) = wg_dns {
+            if !wg_remote_running() {
+                let _ = sync_wg_remote(Some(dns_ip));
+            }
+        } else if wg_remote_running() {
+            let _ = sync_wg_remote(None);
+        }
+    } else if wg_remote_running() {
+        let _ = sync_wg_remote(None);
+    }
+    let wg_up = wg_remote_running();
+
+    let clock_ok = clock_sync::clock_plausible();
+    let ts_exit = tailscale::exit_node_active();
+    let portal = wifi_uplink::portal_active();
+
+    let local_healthy = if local_up {
+        if probe_local_port(Duration::from_secs(3)).is_ok() {
+            *consecutive_fails = 0;
+            true
+        } else {
+            *consecutive_fails = consecutive_fails.saturating_add(1);
+            // Fail-open after 2 consecutive probe failures (~10s), or never attach initially.
+            *consecutive_fails < 2 && LOCAL_ACTIVE.load(Ordering::SeqCst)
+        }
+    } else {
+        *consecutive_fails = 0;
+        false
+    };
+
+    let suppressed_reason = if !s.enabled {
+        None
+    } else if !installed {
+        Some("binary_missing".to_string())
+    } else if ts_exit {
+        Some("tailscale_exit_node".to_string())
+    } else if portal {
+        Some("wifi_portal_login".to_string())
+    } else if !clock_ok {
+        Some("clock_not_synced".to_string())
+    } else if !local_healthy {
+        Some("probe_failed".to_string())
+    } else {
+        None
+    };
+
+    let lan_active = s.enabled && local_up && local_healthy && !ts_exit && !portal && clock_ok;
+    let host_active = lan_active && s.intercept_host_dns;
+    let ipv6_block = lan_active && s.block_lan_ipv6_dns;
+    let current_lan_ip = if lan_active && !s.intercept_all_lan_dns {
+        lan_ip()
+    } else {
+        None
+    };
+
+    let key = PlanKey {
+        local_up,
+        wg_up,
+        lan_active,
+        host_active,
+        ipv6_block,
+        intercept_all_lan: s.intercept_all_lan_dns,
+        lan_ip: current_lan_ip.clone(),
+    };
+    let plan = FirewallPlan {
+        local_port_open: local_up,
+        wg_port_open: wg_up,
+        lan_active,
+        host_active,
+        ipv6_block,
+        intercept_all_lan: s.intercept_all_lan_dns,
+        lan_ip: current_lan_ip.as_deref(),
+    };
+
+    let need_apply = last_plan.as_ref() != Some(&key)
+        || (local_up || wg_up)
+            && last_hooks.is_none_or(|t| t.elapsed() >= HOOKS_EVERY)
+            && egress::run("sh", &["-c", &firewall_hooks_check(plan)]).is_err();
+
+    let mut fw_error = None;
+    if need_apply {
+        let script = if !local_up && !wg_up {
+            firewall_cleanup_script()
+        } else {
+            firewall_apply_script(plan)
+        };
+        if let Err(e) = egress::script("DNS DoH", &script) {
+            fw_error = Some(e);
+        } else {
+            *last_plan = Some(key);
+            *last_hooks = Some(Instant::now());
+        }
+    }
+
+    let prev_active = LOCAL_ACTIVE.swap(lan_active && fw_error.is_none(), Ordering::SeqCst);
+    if prev_active != (lan_active && fw_error.is_none()) {
+        // Notify Wi-Fi uplink to switch OUUP_DNS/OUUP_OUT between DoH-yield and plaintext fallback.
+        wifi_uplink::wake_from_dns();
+    }
+
+    let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    st.local_healthy = local_healthy;
+    st.local_active = lan_active && fw_error.is_none();
+    st.host_active = host_active && fw_error.is_none();
+    st.ipv6_blocked = ipv6_block && fw_error.is_none();
+    st.suppressed_reason = suppressed_reason;
+    st.error = local_error.or(fw_error);
+}
+
+pub fn start() {
+    std::thread::spawn(|| {
+        // Clean up any stale SmartDNS process or OUDNS_* chains left by a previous agent run.
+        kill_pidfile(LOCAL_PID);
+        kill_pidfile(WG_PID);
+        let _ = egress::script("DNS DoH", &firewall_cleanup_script());
+
+        let mut last_plan = None;
+        let mut last_hooks = None;
+        let mut consecutive_fails = 0u32;
+        loop {
+            reconcile_once(&mut last_plan, &mut last_hooks, &mut consecutive_fails);
+            let (lock, cvar) = &WAKE;
+            let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*flag {
+                let (next_flag, _) = cvar
+                    .wait_timeout(flag, LOOP_TICK)
+                    .unwrap_or_else(|e| e.into_inner());
+                flag = next_flag;
+            }
+            *flag = false;
+        }
+    });
+}
+
+// ---------- HTTP API ----------
+
+fn active_backend_name() -> &'static str {
+    if tailscale::exit_node_active() {
+        "tailscale"
+    } else if wireguard::stored_enabled() {
+        "wireguard"
+    } else if clash::stored_enabled() {
+        "clash"
+    } else {
+        "off"
+    }
+}
+
+fn response(s: &Settings) -> Value {
+    let (local_running, local_pid, local_uptime, local_mem) = {
+        let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+        match proc_alive(&mut slot) {
+            Some((pid, up)) => (true, Some(pid), up, rss_kib(pid)),
+            None => (false, None, 0, 0),
+        }
+    };
+    let (wg_running, wg_pid, wg_mem) = {
+        let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match proc_alive(&mut slot) {
+            Some((pid, _)) => (true, Some(pid), rss_kib(pid)),
+            None => (false, None, 0),
+        }
+    };
+    let rt = RUNTIME_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let clash_on = clash::stored_enabled() && clash::core_running();
+    let clash_mode = clash::stored_proxy_mode();
+    json!({
+        "revision": s.revision,
+        "enabled": s.enabled,
+        "local_servers": s.local_servers,
+        "remote_servers": s.remote_servers,
+        "bootstrap_servers": s.bootstrap_servers,
+        "clash_dns_policy": s.clash_dns_policy,
+        "intercept_all_lan_dns": s.intercept_all_lan_dns,
+        "intercept_host_dns": s.intercept_host_dns,
+        "block_lan_ipv6_dns": s.block_lan_ipv6_dns,
+        "wireguard_remote_doh": s.wireguard_remote_doh,
+        "extra_fake_ip_filter": s.extra_fake_ip_filter,
+        "installed": Path::new(SMARTDNS).is_file(),
+        "version": smartdns_version(),
+        "local_port": LOCAL_PORT,
+        "wg_remote_port": WG_REMOTE_PORT,
+        "local_running": local_running,
+        "local_pid": local_pid,
+        "local_uptime": local_uptime,
+        "local_memory_kib": local_mem,
+        "local_healthy": rt.local_healthy,
+        "local_active": rt.local_active,
+        "host_active": rt.host_active,
+        "ipv6_blocked": rt.ipv6_blocked,
+        "suppressed_reason": rt.suppressed_reason,
+        "wg_remote_running": wg_running,
+        "wg_remote_pid": wg_pid,
+        "wg_remote_memory_kib": wg_mem,
+        "wg_remote_active": wg_running && wireguard::stored_enabled(),
+        "wg_remote_error": rt.wg_remote_error,
+        "clash_managed_active": s.clash_dns_policy == "managed" && clash_on,
+        "clash_proxy_mode": clash_mode,
+        "active_backend": active_backend_name(),
+        "clock_plausible": clock_sync::clock_plausible(),
+        "error": rt.error,
+    })
+}
+
+pub fn get() -> (u16, Value) {
+    match load() {
+        Ok(s) => (200, json!({"ok": true, "data": response(&s)})),
+        Err(e) => (500, json!({"ok": false, "error": e})),
+    }
+}
+
+pub fn update(body: &[u8]) -> (u16, Value) {
+    let parsed: Update = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                400,
+                json!({"ok": false, "error": "Invalid DNS DoH request"}),
+            )
+        }
+    };
+    let (old, next) = {
+        let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = match load() {
+            Ok(s) => s,
+            Err(e) => return (500, json!({"ok": false, "error": e})),
+        };
+        let next = match edited(&old, parsed) {
+            Ok(s) => s,
+            Err(e) => {
+                let code = if e.starts_with("Configuration changed;") {
+                    409
+                } else {
+                    400
+                };
+                return (code, json!({"ok": false, "error": e}));
+            }
+        };
+        if (next.enabled || next.wireguard_remote_doh) && !Path::new(SMARTDNS).is_file() {
+            return (
+                400,
+                json!({"ok": false, "error": "SmartDNS binary missing: install /data/bin/smartdns"}),
+            );
+        }
+        if let Err(e) = persist(&next) {
+            return (500, json!({"ok": false, "error": e}));
+        }
+        (old, next)
+    };
+
+    // Wake supervisor immediately to apply SmartDNS + OUDNS_* changes.
+    wake();
+
+    // Propagate changes into running Clash / WireGuard without holding SETTINGS_LOCK.
+    let mut warnings: Vec<String> = Vec::new();
+    let clash_dns_changed = old.clash_dns_policy != next.clash_dns_policy
+        || old.local_servers != next.local_servers
+        || old.remote_servers != next.remote_servers
+        || old.bootstrap_servers != next.bootstrap_servers
+        || old.extra_fake_ip_filter != next.extra_fake_ip_filter;
+    if clash_dns_changed {
+        if let Err(e) = clash::reload_profile_if_running() {
+            warnings.push(format!("Clash reload: {e}"));
+        }
+    }
+
+    let wg_dns_changed = old.wireguard_remote_doh != next.wireguard_remote_doh
+        || (next.wireguard_remote_doh && old.remote_servers != next.remote_servers);
+    if wg_dns_changed {
+        if let Err(e) = wireguard::reapply_dns_policy() {
+            warnings.push(format!("WireGuard DNS update: {e}"));
+        }
+    }
+
+    let mut data = response(&next);
+    if !warnings.is_empty() {
+        data["warning"] = json!(warnings.join("; "));
+    }
+    (200, json!({"ok": true, "data": data}))
+}
+
+pub fn test() -> (u16, Value) {
+    let s = match load() {
+        Ok(s) => s,
+        Err(e) => return (500, json!({"ok": false, "error": e})),
+    };
+    let local = {
+        let running = {
+            let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+            proc_alive(&mut slot).is_some()
+        };
+        if running {
+            match probe_local_port(Duration::from_secs(4)) {
+                Ok((ms, ips)) => json!({
+                    "ok": true,
+                    "via": "smartdns-local",
+                    "latency_ms": ms,
+                    "ips": ips.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                    "error": null,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "via": "smartdns-local",
+                    "latency_ms": null,
+                    "ips": [],
+                    "error": e,
+                }),
+            }
+        } else if clash::core_running() {
+            let started = Instant::now();
+            match clash::ctl("GET", "/dns/query?name=www.baidu.com&type=A", None, 6) {
+                Ok(v) if v["Status"].as_u64() == Some(0) => {
+                    let ips: Vec<String> = v["Answer"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| a["type"].as_u64() == Some(1))
+                        .filter_map(|a| a["data"].as_str().map(str::to_string))
+                        .collect();
+                    json!({
+                        "ok": !ips.is_empty(),
+                        "via": "clash-core",
+                        "latency_ms": started.elapsed().as_millis() as u64,
+                        "ips": ips,
+                        "error": if ips.is_empty() { Value::String("No A records returned".into()) } else { Value::Null },
+                    })
+                }
+                Ok(_) => {
+                    json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": "Clash DNS returned non-zero status"})
+                }
+                Err(e) => {
+                    json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": e})
+                }
+            }
+        } else {
+            json!({
+                "ok": false,
+                "via": "none",
+                "latency_ms": null,
+                "ips": [],
+                "error": "Local DoH is not running",
+            })
+        }
+    };
+
+    let remote = if wg_remote_running() {
+        match udp_probe(WG_REMOTE_PORT, REMOTE_PROBE_DOMAIN, Duration::from_secs(5)) {
+            Ok((ms, ips)) => json!({
+                "ok": true,
+                "via": "smartdns-wireguard",
+                "latency_ms": ms,
+                "ips": ips.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                "error": null,
+            }),
+            Err(e) => json!({
+                "ok": false,
+                "via": "smartdns-wireguard",
+                "latency_ms": null,
+                "ips": [],
+                "error": e,
+            }),
+        }
+    } else if clash::core_running() {
+        let started = Instant::now();
+        match clash::ctl(
+            "GET",
+            &format!("/dns/query?name={REMOTE_PROBE_DOMAIN}&type=A"),
+            None,
+            6,
+        ) {
+            Ok(v) if v["Status"].as_u64() == Some(0) => {
+                let ips: Vec<String> = v["Answer"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a["type"].as_u64() == Some(1))
+                    .filter_map(|a| a["data"].as_str().map(str::to_string))
+                    .collect();
+                json!({
+                    "ok": !ips.is_empty(),
+                    "via": if s.clash_dns_policy == "managed" { "clash-managed" } else { "clash-profile" },
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                    "ips": ips,
+                    "error": if ips.is_empty() { Value::String("No A records returned".into()) } else { Value::Null },
+                })
+            }
+            Ok(_) => {
+                json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": "Clash DNS returned non-zero status"})
+            }
+            Err(e) => {
+                json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": e})
+            }
+        }
+    } else {
+        json!({
+            "ok": false,
+            "via": "none",
+            "latency_ms": null,
+            "ips": [],
+            "error": "No active proxy backend for Remote DoH",
+        })
+    };
+
+    (
+        200,
+        json!({
+            "ok": true,
+            "data": {
+                "local": local,
+                "remote": remote,
+                "clock_plausible": clock_sync::clock_plausible(),
+            }
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_encrypted_dns_urls_and_rejects_injection_or_loopback() {
+        for good in [
+            "https://223.5.5.5/dns-query",
+            "https://dns.alidns.com/dns-query",
+            "https://1.1.1.1:443/dns-query",
+            "https://[2606:4700:4700::1111]/dns-query",
+            "h3://dns.google/dns-query",
+            "tls://dns.quad9.net:853",
+            "quic://dns.adguard-dns.com:853",
+        ] {
+            assert!(validate_encrypted_url(good).is_ok(), "should accept {good}");
+        }
+        for bad in [
+            "http://223.5.5.5/dns-query",
+            "udp://223.5.5.5:53",
+            "https://127.0.0.1/dns-query",
+            "https://localhost/dns-query",
+            "https://198.18.0.1/dns-query",
+            "https://[::1]/dns-query",
+            "https://2130706433/dns-query",
+            "https://0177.0.0.1/dns-query",
+            "https://dns.google/dns-query#DIRECT",
+            "https://dns.google/dns-query\nserver 1.1.1.1",
+            "https://dns.google/dns-query -set-mark 0",
+            "https://user:pw@dns.google/dns-query",
+            "tls://dns.google/path",
+            "https://singlelabel/dns-query",
+        ] {
+            assert!(validate_encrypted_url(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn validates_bootstrap_ipv4_addresses() {
+        assert!(validate_bootstrap_ip("223.5.5.5").is_ok());
+        assert!(validate_bootstrap_ip("192.168.1.1").is_ok());
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "198.18.0.53",
+            "224.0.0.1",
+            "255.255.255.255",
+            "dns.alidns.com",
+        ] {
+            assert!(validate_bootstrap_ip(bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn renders_local_and_wg_smartdns_configs_with_marks_and_hosts() {
+        let s = Settings {
+            local_servers: vec![
+                "https://dns.alidns.com/dns-query".into(),
+                "tls://1.12.12.12:853".into(),
+            ],
+            remote_servers: vec![
+                "https://1.1.1.1/dns-query".into(),
+                "h3://dns.google/dns-query".into(),
+                "quic://dns.adguard-dns.com:853".into(),
+            ],
+            ..Default::default()
+        };
+        let local = render_local_conf(
+            &s,
+            LOCAL_PORT,
+            Some(CA_FILE),
+            Some(HOSTS_FILE),
+            Some(DHCP_LEASES),
+        )
+        .unwrap();
+        assert!(local.contains("bind 0.0.0.0:5353 -group local"));
+        assert!(local.contains("bind-tcp 0.0.0.0:5353 -group local"));
+        assert!(local.contains("bind 127.0.0.1:5355 -group local -no-cache"));
+        assert!(local.contains("hosts-file /etc/hosts"));
+        assert!(local.contains("dnsmasq-lease-file /tmp/dhcp.leases"));
+        assert!(local.contains("local-domain lan"));
+        assert!(local.contains("log-level warn"));
+        assert!(!local.contains("log-level warning"));
+        assert!(!local.contains("-set-mark 0x"));
+        assert!(local.contains("server 223.5.5.5 -bootstrap-dns -set-mark 268435456"));
+        assert!(local.contains(
+            "server-https https://dns.alidns.com/dns-query -group local -exclude-default-group -set-mark 268435456"
+        ));
+        assert!(local.contains(
+            "server-tls 1.12.12.12:853 -group local -exclude-default-group -set-mark 268435456"
+        ));
+
+        let wg = render_wg_conf(
+            &s,
+            "10.64.0.1",
+            WG_REMOTE_PORT,
+            Some(CA_FILE),
+            Some(HOSTS_FILE),
+        )
+        .unwrap();
+        assert!(wg.contains("bind 0.0.0.0:5354 -group wg-remote"));
+        assert!(wg.contains("serve-expired no"));
+        assert!(!wg.contains("-set-mark 0x"));
+        assert!(wg.contains("server 10.64.0.1 -bootstrap-dns -set-mark 1073741824"));
+        assert!(wg.contains(
+            "server-https https://1.1.1.1/dns-query -group wg-remote -exclude-default-group -set-mark 1073741824"
+        ));
+        assert!(wg.contains(
+            "server-http3 https://dns.google/dns-query -group wg-remote -exclude-default-group -set-mark 1073741824"
+        ));
+        assert!(wg.contains(
+            "server-quic dns.adguard-dns.com:853 -group wg-remote -exclude-default-group -set-mark 1073741824"
+        ));
+        assert!(!wg.contains("223.5.5.5"));
+    }
+
+    #[test]
+    fn firewall_scripts_protect_marks_tailscale_magicdns_and_external_input() {
+        let script = firewall_apply_script(FirewallPlan {
+            local_port_open: true,
+            wg_port_open: true,
+            lan_active: true,
+            host_active: true,
+            ipv6_block: true,
+            intercept_all_lan: true,
+            lan_ip: Some("192.168.0.1"),
+        });
+        assert!(script.contains("OUDNS_IN ! -i br-lan -p udp --dport 5353 -j DROP"));
+        assert!(script.contains(
+            "OUDNS_IN -i br-lan -m mark --mark 0x40000000/0x40000000 -p udp --dport 5354 -j ACCEPT"
+        ));
+        assert!(script.contains("OUDNS_LAN -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+        assert!(script.contains("OUDNS_OUT -m mark --mark 0x10000000/0x10000000 -j RETURN"));
+        assert!(script.contains("OUDNS_OUT -m mark --mark 0x40000000/0x40000000 -j RETURN"));
+        assert!(script.contains("OUDNS_OUT -m mark --mark 0x80000/0xff0000 -j RETURN"));
+        assert!(script.contains("OUDNS_OUT -d 100.100.100.100/32 -j RETURN"));
+        assert!(script.contains("OUDNS_DNS6 -i br-lan -p udp --dport 53 -j REJECT"));
+        assert!(script.contains("OUDNS_V6DNS -i br-lan ! -o br-lan -p tcp --dport 53 -j REJECT"));
+
+        // Router-only LAN interception mode restricts destination to LAN IP.
+        let router_only = firewall_apply_script(FirewallPlan {
+            local_port_open: true,
+            wg_port_open: false,
+            lan_active: true,
+            host_active: false,
+            ipv6_block: false,
+            intercept_all_lan: false,
+            lan_ip: Some("192.168.0.1"),
+        });
+        assert!(
+            router_only.contains("-d 192.168.0.1/32 -p udp --dport 53 -j REDIRECT --to-ports 5353")
+        );
+        assert!(!router_only.contains("OUDNS_OUT -p udp"));
+    }
+
+    #[test]
+    fn rfc1035_query_and_response_parser_roundtrips_and_rejects_bad_packets() {
+        let q = build_dns_query(0x1234, "example.com").unwrap();
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        // Construct a synthetic valid A response with compressed name pointer 0xC00C.
+        let mut resp = q.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[7] = 1; // ANCOUNT=1
+        resp.extend_from_slice(&[
+            0xc0, 0x0c, // pointer to QNAME
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x00, 0x3c, // TTL 60
+            0x00, 0x04, // RDLENGTH 4
+            93, 184, 216, 34,
+        ]);
+        let ips = parse_dns_response(&resp, 0x1234).unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+        assert!(parse_dns_response(&resp, 0x9999).is_err());
+        let mut nx = resp.clone();
+        nx[3] = 0x83; // NXDOMAIN
+        assert!(parse_dns_response(&nx, 0x1234).is_err());
+    }
+
+    #[test]
+    fn optimistic_revision_and_dedup_on_update() {
+        let s = Settings::default();
+        let next = edited(
+            &s,
+            serde_json::from_value(json!({
+                "expected_revision": 0,
+                "enabled": true,
+                "local_servers": ["https://223.5.5.5/dns-query", "https://223.5.5.5/dns-query"],
+                "clash_dns_policy": "managed",
+                "wireguard_remote_doh": true,
+                "extra_fake_ip_filter": ["+.corp.internal", ""]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next.revision, 1);
+        assert!(next.enabled);
+        assert_eq!(next.local_servers.len(), 1);
+        assert_eq!(next.clash_dns_policy, "managed");
+        assert!(next.wireguard_remote_doh);
+        assert_eq!(next.extra_fake_ip_filter, vec!["+.corp.internal"]);
+        assert!(edited(
+            &next,
+            serde_json::from_value(json!({"expected_revision": 0, "enabled": false})).unwrap()
+        )
+        .unwrap_err()
+        .starts_with("Configuration changed;"));
+    }
+
+    #[test]
+    fn export_doh_netns_scripts() {
+        if let Ok(dir) = std::env::var("OPENUI_DOH_TEST_SCRIPTS") {
+            let p = Path::new(&dir);
+            fs::create_dir_all(p).unwrap();
+            let apply_full = firewall_apply_script(FirewallPlan {
+                local_port_open: true,
+                wg_port_open: true,
+                lan_active: true,
+                host_active: true,
+                ipv6_block: true,
+                intercept_all_lan: true,
+                lan_ip: Some("192.0.2.1"),
+            });
+            let apply_router_only = firewall_apply_script(FirewallPlan {
+                local_port_open: true,
+                wg_port_open: false,
+                lan_active: true,
+                host_active: true,
+                ipv6_block: true,
+                intercept_all_lan: false,
+                lan_ip: Some("192.0.2.1"),
+            });
+            fs::write(p.join("apply-full.sh"), apply_full).unwrap();
+            fs::write(p.join("apply-router-only.sh"), apply_router_only).unwrap();
+            fs::write(p.join("cleanup.sh"), firewall_cleanup_script()).unwrap();
+            fs::write(
+                p.join("hooks-full.sh"),
+                firewall_hooks_check(FirewallPlan {
+                    local_port_open: true,
+                    wg_port_open: true,
+                    lan_active: true,
+                    host_active: true,
+                    ipv6_block: true,
+                    intercept_all_lan: true,
+                    lan_ip: Some("192.0.2.1"),
+                }),
+            )
+            .unwrap();
+            fs::write(
+                p.join("wg-doh.sh"),
+                wireguard::EGRESS.policy_with_dns(
+                    "all",
+                    &[],
+                    egress::DnsTarget::RedirectPort(WG_REMOTE_PORT),
+                ),
+            )
+            .unwrap();
+            fs::write(p.join("wg-cleanup.sh"), wireguard::EGRESS.cleanup()).unwrap();
+        }
+    }
+}

@@ -4,9 +4,10 @@
 //! on loopback and a Unix socket inside the root-only state directory.
 use crate::{
     clash_cfopt,
-    clash_config::{self, Options},
+    clash_config::{self, ManagedDns, Options},
     clash_ctl,
     clash_sub::{self, Usage},
+    dns_doh,
     egress::Egress,
     storage, wireguard,
 };
@@ -683,7 +684,11 @@ fn start_core() -> Result<(), String> {
 
 // ---------- Profile and policy ----------
 
-fn options(s: &Settings) -> Options<'_> {
+fn options<'a>(
+    s: &'a Settings,
+    managed: Option<&'a dns_doh::ManagedClashDns>,
+    has_geosite: bool,
+) -> Options<'a> {
     Options {
         proxy_mode: &s.proxy_mode,
         log_level: &s.log_level,
@@ -691,6 +696,13 @@ fn options(s: &Settings) -> Options<'_> {
         dns_mode: &s.dns_mode,
         iface: IFACE,
         controller: SOCKET,
+        managed_dns: managed.map(|m| ManagedDns {
+            local_servers: &m.local_servers,
+            remote_servers: &m.remote_servers,
+            bootstrap_servers: &m.bootstrap_servers,
+            extra_fake_ip_filter: &m.extra_fake_ip_filter,
+            has_geosite,
+        }),
     }
 }
 /// `<binary> -d <home> -t` against a candidate profile; the error is the core's own
@@ -736,9 +748,12 @@ fn test_composed(
     map: &Mapping,
     s: &Settings,
 ) -> Result<(), String> {
+    let managed = dns_doh::managed_clash_dns();
+    let has_geosite =
+        Path::new(GEODATA).join("GeoSite.dat").is_file() || home.join("GeoSite.dat").is_file();
     storage::atomic_write(
         candidate,
-        clash_config::compose(map, &options(s)).as_bytes(),
+        clash_config::compose(map, &options(s, managed.as_ref(), has_geosite)).as_bytes(),
     )
     .map_err(|_| "Cannot write Clash profile")?;
     test_profile(core, home, candidate).inspect_err(|_| {
@@ -784,6 +799,23 @@ pub(crate) fn reload_profile() -> Result<(), String> {
     let s = load()?;
     if !s.enabled || !core_running() {
         return Err("Clash is not running".into());
+    }
+    write_profile(&s)?;
+    ctl(
+        "PUT",
+        "/configs?force=true",
+        Some(&json!({"path":"","payload":""})),
+        60,
+    )
+    .map(|_| ())
+}
+/// Like `reload_profile`, but a no-op when Clash is off or not running (used by `dns_doh`).
+pub(crate) fn reload_profile_if_running() -> Result<(), String> {
+    let _transition = crate::transition::lock();
+    let _guard = LOCK.lock().unwrap();
+    let s = load()?;
+    if !s.enabled || !core_running() {
+        return Ok(());
     }
     write_profile(&s)?;
     ctl(
@@ -930,6 +962,12 @@ pub(crate) struct Suspended(Settings);
 /// Whether Clash is saved as on. Read without the lock (atomic file replacement).
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
+}
+/// Saved proxy mode (`rule`, `global`, `direct`). Read without the lock.
+pub(crate) fn stored_proxy_mode() -> String {
+    load()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_else(|_| "rule".into())
 }
 /// Saved state and readiness for the backend selector, read like `stored_enabled`.
 pub(crate) fn summary() -> Result<Value, String> {
@@ -1240,6 +1278,24 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
             persist(&next)
         } else if active_changed(&old, &next) || profile_changed {
             transact(&old, &next, wg_on, &undo)
+        } else if old.proxy_mode != next.proxy_mode && dns_doh::clash_managed() {
+            // Managed DoH changes the generated `dns:` block per mode (Rule / Global / Direct),
+            // so hot-reload the full composed profile instead of a mode-only PATCH.
+            let reload = write_profile(&next).and_then(|_| {
+                ctl(
+                    "PUT",
+                    "/configs?force=true",
+                    Some(&json!({"path":"","payload":""})),
+                    60,
+                )
+            });
+            match reload {
+                Ok(_) => persist(&next),
+                Err(e) => {
+                    let _ = write_profile(&old);
+                    Err(e)
+                }
+            }
         } else if old.proxy_mode != next.proxy_mode || old.log_level != next.log_level {
             // Runtime-only: patch the live core, then keep the profile consistent for restarts.
             ctl(
@@ -1877,7 +1933,7 @@ echo "configuration file $5 test is successful"
         let tested = fs::read_to_string(root.join("tested.yaml")).unwrap();
         assert_eq!(
             tested,
-            clash_config::compose(&profile("aes-128-gcm"), &options(&s))
+            clash_config::compose(&profile("aes-128-gcm"), &options(&s, None, false))
         );
         assert!(tested.contains("stack: gvisor") && tested.contains("mode: global"));
         assert_eq!(left_in_home(), 0);
@@ -1917,7 +1973,7 @@ echo "configuration file $5 test is successful"
             let o = Options {
                 log_level: "info",
                 controller: socket.to_str().unwrap(),
-                ..options(&s)
+                ..options(&s, None, false)
             };
             let text = clash_config::compose(&clash_config::parse(profile).unwrap(), &o);
             fs::write(p.join("config.yaml"), text).unwrap();

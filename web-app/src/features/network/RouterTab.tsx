@@ -6,6 +6,7 @@ import { Button, Field, Input, Toggle } from '../../ui/controls'
 import { toast, toastError } from '../../ui/feedback'
 import { Card } from '../../ui/primitives'
 import { t, tm } from '../../i18n'
+import DohSection from './DohSection'
 
 const DNS_PRESETS: { label: string; v: DnsConfig }[] = [
   {
@@ -50,6 +51,9 @@ function DnsSection() {
 
   return (
     <Card title={t('DNS servers')}>
+      <p className="mb-3 text-xs text-ink3">
+        {t('Plaintext WAN DNS used as fallback when Encrypted DNS (DoH) is off or initializing.')}
+      </p>
       <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
         <Field label={t('Primary DNS (IPv4)')}>
           <Input value={dns.primary} onChange={(e) => setDns((d) => ({ ...d, primary: e.target.value }))} placeholder="1.1.1.1" inputMode="numeric" />
@@ -190,6 +194,7 @@ export default function RouterTab() {
   return (
     <div className="space-y-3">
       <LanSection />
+      <DohSection />
       <DnsSection />
     </div>
   )

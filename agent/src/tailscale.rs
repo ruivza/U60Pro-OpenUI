@@ -1142,6 +1142,11 @@ fn exit_route_absent() -> bool {
 pub(crate) fn native_allowed() -> bool {
     !BLOCK_NATIVE.load(Ordering::SeqCst) && load().is_ok_and(|s| !exclusive(&s))
 }
+/// True when Tailscale is configured with an exit node (`CorpDNS=true`), so Local DoH
+/// yields to `100.100.100.100` to prevent exit-node DNS leaks.
+pub(crate) fn exit_node_active() -> bool {
+    load().is_ok_and(|s| exclusive(&s))
+}
 /// Called ONLY with transition lock, before Clash or WireGuard turns on: Tailscale mode
 /// with an exit node gives way (ensure_down); without one it stays connected.
 pub(crate) fn make_room() -> Result<(), String> {
@@ -1480,7 +1485,10 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
         *ERROR.lock().unwrap() = Some(e.clone());
     }
     match &result {
-        Ok(_) => eprintln!("[tailscale] {action}: ok"),
+        Ok(_) => {
+            eprintln!("[tailscale] {action}: ok");
+            crate::dns_doh::wake();
+        }
         Err(e) => eprintln!("[tailscale] {action}: {e}"),
     }
     reply(result)

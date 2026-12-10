@@ -30,6 +30,7 @@ MOCK_PY = ROOT / "web-app/tools/mock_agent.py"
 # which is an adequate stub for fire-and-forget mutations. It only needs a real
 # fixture where the dashboard reads a payload back: every GET, plus these POSTs.
 MOCK_PAYLOAD_POSTS = {
+    "/api/dns/doh/test",
     "/api/sms/list",
     "/api/at/send",
     "/api/system/kill-bloat",

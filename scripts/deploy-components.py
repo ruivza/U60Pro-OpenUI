@@ -338,7 +338,8 @@ def current_credentials(transport):
 
 
 # Where each component is installed; --skip-unchanged leaves alone those already there.
-INSTALLED = {'agent': '/data/zte-agent', 'wg': '/data/bin/wg', 'openui-screen': '/data/bin/openui-screen',
+INSTALLED = {'agent': '/data/zte-agent', 'wg': '/data/bin/wg', 'smartdns': '/data/bin/smartdns',
+             'openui-screen': '/data/bin/openui-screen',
              'mihomo': '/data/bin/mihomo', 'lpac': '/data/bin/lpac',
              'tailscale': '/data/bin/tailscale', 'tailscaled': '/data/bin/tailscaled'}
 
@@ -540,6 +541,18 @@ def prepare_lpac(path, allow_unpinned):
     return data, pinned.VERSION
 
 
+def prepare_smartdns(path, allow_unpinned):
+    data = read_limited(path)
+    if len(data) < 64 or data[:6] != b'\x7fELF\x02\x01' or int.from_bytes(data[18:20], 'little') != 183:
+        raise ValueError('SmartDNS must be an aarch64 ELF64 executable')
+    if b'/lib/ld-' in data[:4096]:
+        raise ValueError('SmartDNS must be statically linked')
+    pinned = load_script('prepare-smartdns')
+    if hashlib.sha256(data).hexdigest() != pinned.SHA256 and not allow_unpinned:
+        raise ValueError('SmartDNS does not match the pinned build; fetch with scripts/prepare-smartdns.py')
+    return data, pinned.VERSION
+
+
 def prepare_geodata(directory):
     # Only files listed in the preparer's SHA256SUMS, under the names the core looks for.
     root = Path(directory)
@@ -558,6 +571,7 @@ def prepare_geodata(directory):
 def deploy(args):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', args.gateway): raise ValueError('Invalid gateway')
     if not any((args.agent, args.dashboard, args.harden, getattr(args, 'screen', None), getattr(args, 'wireguard_tools', None),
+                getattr(args, 'smartdns', None),
                 getattr(args, 'mihomo', None), getattr(args, 'mihomo_geodata', None), getattr(args, 'lpac', None),
                 getattr(args, 'tailscale', None), getattr(args, 'imei_dir', None))):
         raise ValueError('Select at least one component')
@@ -586,6 +600,8 @@ def deploy(args):
         if len(wg) < 64 or wg[:6] != b'\x7fELF\x02\x01' or int.from_bytes(wg[18:20], 'little') != 183:
             raise ValueError('WireGuard tool must be an aarch64 ELF64 executable')
         programs['wg'] = wg
+    if getattr(args, 'smartdns', None):
+        programs['smartdns'], smartdns_version = prepare_smartdns(args.smartdns, getattr(args, 'allow_unpinned_smartdns', False))
     if getattr(args, 'tailscale', None):
         # tailscale and tailscaled from scripts/prepare-tailscale.py (static, pinned).
         for name in ('tailscale', 'tailscaled'):
@@ -669,6 +685,13 @@ def deploy(args):
             transport.shell('mkdir -p /data/bin')
             transport.push(programs['wg'], '/data/bin/wg.staged', True)
             transport.shell('set -e; /data/bin/wg.staged --version >/dev/null; mv /data/bin/wg.staged /data/bin/wg')
+        if 'smartdns' in programs:
+            transport.shell('mkdir -p /data/bin')
+            transport.push(programs['smartdns'], '/data/bin/smartdns.staged', True)
+            transport.shell(f'set -e; /data/bin/smartdns.staged -v | grep -qF {q(smartdns_version)}; mv /data/bin/smartdns.staged /data/bin/smartdns')
+            transport.shell("for pf in /tmp/openui-dns/local.pid /tmp/openui-dns/wg.pid; do "
+                            "pid=$(cat \"$pf\" 2>/dev/null) || continue; "
+                            "case \"$(readlink /proc/$pid/exe 2>/dev/null)\" in /data/bin/smartdns*) kill \"$pid\" 2>/dev/null || true;; esac; done")
         if 'tailscale' in programs or 'tailscaled' in programs:
             transport.shell('mkdir -p /data/bin')
             for name in ('tailscale', 'tailscaled'):
@@ -780,6 +803,8 @@ def main():
     parser.add_argument('--screen', help='aarch64 openui-screen binary; web entry remains gated until recovery verification')
     parser.add_argument('--imei-dir', help='Optional pinned IMEI helper build directory; hashes checked, no helper executed')
     parser.add_argument('--wireguard-tools', help='Verified aarch64 wg binary to include in the deployment snapshot')
+    parser.add_argument('--smartdns', help='Pinned static aarch64 SmartDNS binary from scripts/prepare-smartdns.py')
+    parser.add_argument('--allow-unpinned-smartdns', action='store_true', help='accept a SmartDNS binary whose checksum differs from the pinned build')
     parser.add_argument('--tailscale', help='Directory with tailscale and tailscaled from scripts/prepare-tailscale.py')
     parser.add_argument('--mihomo', help='aarch64 Clash core built by scripts/prepare-mihomo.py')
     parser.add_argument('--mihomo-geodata', help='Geo data directory prepared by scripts/prepare-geodata.py')
