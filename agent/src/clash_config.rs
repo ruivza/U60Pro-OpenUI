@@ -80,17 +80,18 @@ const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "time.*.com",
     "ntp.*.com",
 ];
-/// Private/LAN domains resolved strictly via the router's local `system` resolver
-/// (`/etc/hosts` + DHCP leases) so internal hostnames never leak to public DoH servers.
+/// Private/LAN and tailnet-private domains resolved via the router's local `system` resolver
+/// so internal hostnames (`.lan`, `.ts.net`, etc.) never leak to public DoH servers.
 const MANAGED_PRIVATE_POLICY_DOMAINS: &[&str] = &[
     "+.lan",
     "+.local",
     "+.home.arpa",
     "+.ztedevice.com",
     "+.zte.home",
+    "+.ts.net",
 ];
 /// Public Tailscale control-plane domains kept on direct Local DoH in both Rule and Global modes.
-const MANAGED_DIRECT_PUBLIC_DOMAINS: &[&str] = &["+.ts.net", "+.tailscale.com"];
+const MANAGED_DIRECT_PUBLIC_DOMAINS: &[&str] = &["+.tailscale.com"];
 
 pub struct ManagedDns<'a> {
     pub local_servers: &'a [String],
@@ -962,12 +963,13 @@ rules:
         let rp = rule["nameserver-policy"].as_mapping().unwrap();
         assert_eq!(rp["geosite:private"], strings(&["system"]));
         assert_eq!(rp["+.lan"], strings(&["system"]));
+        assert_eq!(rp["+.ts.net"], strings(&["system"]));
         assert_eq!(
             rp["geosite:cn"],
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
         assert_eq!(
-            rp["+.ts.net"],
+            rp["+.tailscale.com"],
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
         // Preserves subscription fake-ip-filter + defaults + extra.
@@ -1001,8 +1003,9 @@ rules:
         assert!(gp.get("geosite:cn").is_none());
         assert_eq!(gp["geosite:private"], strings(&["system"]));
         assert_eq!(gp["+.lan"], strings(&["system"]));
+        assert_eq!(gp["+.ts.net"], strings(&["system"]));
         assert_eq!(
-            gp["+.ts.net"],
+            gp["+.tailscale.com"],
             strings(&["https://223.5.5.5/dns-query#DIRECT"])
         );
 

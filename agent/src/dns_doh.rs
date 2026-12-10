@@ -1167,6 +1167,7 @@ struct SupervisorState {
     last_probe: Option<Instant>,
     last_healthy: bool,
     consecutive_fails: u32,
+    config_error_cleaned: bool,
 }
 
 impl SupervisorState {
@@ -1177,7 +1178,31 @@ impl SupervisorState {
             last_probe: None,
             last_healthy: false,
             consecutive_fails: 0,
+            config_error_cleaned: false,
         }
+    }
+}
+
+/// Adaptive probe cadence:
+/// - Healthy steady-state: `healthy_interval` (90 s) to let the cellular baseband sleep.
+/// - First failure while active / initial startup: `LOOP_TICK` (5 s) for rapid fail-open (~5–10 s).
+/// - Sustained outage (`!last_healthy`, `consecutive_fails >= 3`): progressive backoff
+///   15 s -> 30 s -> 60 s so offline devices do not wake the modem every 10 s.
+fn probe_interval(
+    last_healthy: bool,
+    consecutive_fails: u32,
+    healthy_interval: Duration,
+) -> Duration {
+    if last_healthy && consecutive_fails == 0 {
+        healthy_interval
+    } else if consecutive_fails <= 2 {
+        LOOP_TICK
+    } else if consecutive_fails == 3 {
+        Duration::from_secs(15)
+    } else if consecutive_fails == 4 {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(60)
     }
 }
 
@@ -1189,10 +1214,14 @@ fn should_run_probe(
     now: Instant,
     healthy_interval: Duration,
 ) -> bool {
-    force
-        || !last_healthy
-        || consecutive_fails > 0
-        || last_probe.is_none_or(|t| now.saturating_duration_since(t) >= healthy_interval)
+    if force {
+        return true;
+    }
+    let Some(prev) = last_probe else {
+        return true;
+    };
+    now.saturating_duration_since(prev)
+        >= probe_interval(last_healthy, consecutive_fails, healthy_interval)
 }
 
 fn should_reload_clash(old: &Settings, next: &Settings) -> bool {
@@ -1221,14 +1250,21 @@ fn set_uplink_coverage(cov: UplinkCoverage) {
 
 fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     let s = match load() {
-        Ok(s) => s,
+        Ok(s) => {
+            sup.config_error_cleaned = false;
+            s
+        }
         Err(e) => {
-            // Fail-open on corrupt persisted config: withdraw rules, stop Local SmartDNS, surface error.
-            {
-                let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
-                stop_proc(&mut slot, LOCAL_PID);
+            // Fail-open on corrupt persisted config: withdraw rules & stop Local SmartDNS once,
+            // then avoid re-running cleanup shells on every 5 s tick while surfacing the error.
+            if !sup.config_error_cleaned || sup.last_plan.is_some() {
+                {
+                    let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+                    stop_proc(&mut slot, LOCAL_PID);
+                }
+                let _ = egress::script("DNS DoH", &firewall_cleanup_script());
+                sup.config_error_cleaned = true;
             }
-            let _ = egress::script("DNS DoH", &firewall_cleanup_script());
             sup.last_plan = None;
             sup.last_probe = None;
             sup.last_healthy = false;
@@ -1927,13 +1963,13 @@ mod tests {
             now + Duration::from_secs(90),
             interval
         ));
-        // Unhealthy, failing, or woken -> probe immediately.
-        assert!(should_run_probe(
+        // First failure while still attached -> rapid 5 s re-probe for 2-strike fail-open.
+        assert!(!should_run_probe(
             false,
-            false,
-            0,
+            true,
+            1,
             Some(now),
-            now + Duration::from_secs(1),
+            now + Duration::from_secs(2),
             interval
         ));
         assert!(should_run_probe(
@@ -1941,13 +1977,64 @@ mod tests {
             true,
             1,
             Some(now),
-            now + Duration::from_secs(1),
+            now + Duration::from_secs(5),
+            interval
+        ));
+        // Sustained outage backs off progressively: 15 s -> 30 s -> 60 s (capped).
+        assert!(!should_run_probe(
+            false,
+            false,
+            3,
+            Some(now),
+            now + Duration::from_secs(10),
             interval
         ));
         assert!(should_run_probe(
+            false,
+            false,
+            3,
+            Some(now),
+            now + Duration::from_secs(15),
+            interval
+        ));
+        assert!(!should_run_probe(
+            false,
+            false,
+            4,
+            Some(now),
+            now + Duration::from_secs(20),
+            interval
+        ));
+        assert!(should_run_probe(
+            false,
+            false,
+            4,
+            Some(now),
+            now + Duration::from_secs(30),
+            interval
+        ));
+        assert!(!should_run_probe(
+            false,
+            false,
+            8,
+            Some(now),
+            now + Duration::from_secs(45),
+            interval
+        ));
+        assert!(should_run_probe(
+            false,
+            false,
+            8,
+            Some(now),
+            now + Duration::from_secs(60),
+            interval
+        ));
+        // Never probed yet or explicit wake -> probe immediately even during backoff.
+        assert!(should_run_probe(false, false, 0, None, now, interval));
+        assert!(should_run_probe(
             true,
-            true,
-            0,
+            false,
+            8,
             Some(now),
             now + Duration::from_secs(1),
             interval

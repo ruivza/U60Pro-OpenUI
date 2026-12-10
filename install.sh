@@ -155,7 +155,11 @@ fi
 info 'Preparing the WireGuard tool…'
 python3 scripts/prepare-wireguard.py --output "$WORK/wg"
 info 'Preparing SmartDNS (Local/Remote DoH)…'
-python3 scripts/prepare-smartdns.py --output "$WORK/smartdns"
+SMARTDNS_BIN="build/smartdns/smartdns"
+if ! python3 scripts/prepare-smartdns.py --output "$SMARTDNS_BIN"; then
+	warn 'SmartDNS download failed; continuing without updating SmartDNS (Encrypted DNS remains optional).'
+	SMARTDNS_BIN=''
+fi
 if [ "$TAILSCALE" = 1 ]; then
 	info 'Preparing Tailscale…'
 	python3 scripts/prepare-tailscale.py --output "$WORK/tailscale"
@@ -209,7 +213,8 @@ fi
 
 # ── 5. Install (one transaction; a failure restores the previous state) ────────
 ARGS=(--gateway "$GATEWAY" --agent "$WORK/zte-agent" --dashboard "$WORK/dashboard-dist.tar.gz"
-	--lpac "$WORK/lpac" --wireguard-tools "$WORK/wg" --smartdns "$WORK/smartdns")
+	--lpac "$WORK/lpac" --wireguard-tools "$WORK/wg")
+[ -n "$SMARTDNS_BIN" ] && [ -f "$SMARTDNS_BIN" ] && ARGS+=(--smartdns "$SMARTDNS_BIN")
 [ -f "$WORK/mihomo" ] && ARGS+=(--mihomo "$WORK/mihomo" --mihomo-geodata "$WORK/geo")
 [ "$SCREEN" = 1 ] && ARGS+=(--screen "$WORK/openui-screen")
 [ "$TAILSCALE" = 1 ] && ARGS+=(--tailscale "$WORK/tailscale")
