@@ -31,14 +31,11 @@ const SOURCES: [&str; 5] = [
 /// Any epoch below this is implausible: a system clock under it is wrong and a fetched
 /// time under it is rejected. 2026-06-01 UTC, comfortably before this build.
 const FLOOR: i64 = 1_780_000_000;
-/// Upper plausibility bound (~10 years past FLOOR, 2036-06) so a spoofed HTTP Date
-/// cannot push the system clock decades into the future.
-const CEILING: i64 = FLOOR + 10 * 365 * 86_400;
+/// Upper plausibility bound (~25 years past FLOOR, 2051-06) so a spoofed HTTP Date
+/// cannot push the system clock to year 2099 / overflow ranges.
+const CEILING: i64 = FLOOR + 25 * 365 * 86_400;
 /// Maximum allowed discrepancy between agreeing time sources for quorum.
 const QUORUM_SPREAD: i64 = 120;
-/// Once the system clock is already plausible (>= FLOOR), refuse backward jumps larger
-/// than this window so a spoofed Date cannot rewind wall time to break TLS/lockouts.
-const MAX_BACKWARD_WHEN_PLAUSIBLE: i64 = 3600;
 /// Correct the clock only past this gap, so sub-second fetch latency is not a reason to set.
 const SKEW_LIMIT: i64 = 30;
 /// Retry quickly until the first good sync (the uplink may not be up yet at boot), then
@@ -70,7 +67,7 @@ fn fetch(url: &str) -> Option<i64> {
         .and_then(|(_, v)| http_date(v.trim()))
 }
 
-/// Returns the median of the first agreeing pair (or cluster) of plausible timestamps
+/// Returns the median of the first agreeing pair of plausible timestamps
 /// from at least two independent sources within `QUORUM_SPREAD` seconds.
 fn quorum_time(samples: &[i64]) -> Option<i64> {
     let mut plausible: Vec<i64> = samples
@@ -87,32 +84,46 @@ fn quorum_time(samples: &[i64]) -> Option<i64> {
     None
 }
 
-/// Quorum server time across the sources (requires at least 2 independent sources
-/// agreeing within `QUORUM_SPREAD`), or `None` when quorum is not reached.
-fn server_time() -> Option<i64> {
+/// Selects a consensus server time from collected samples. Always prefers a 2-source
+/// quorum; if the local clock is implausible (outside `[FLOOR, CEILING]`, e.g. `< FLOOR`
+/// at boot or corrupted far-future RTC) on a restricted network where only a single source
+/// is reachable, falls back to that single plausible sample.
+fn resolve_server_time(samples: &[i64], system: i64) -> Option<i64> {
+    if let Some(agreed) = quorum_time(samples) {
+        return Some(agreed);
+    }
+    if !(FLOOR..=CEILING).contains(&system) {
+        return samples
+            .iter()
+            .copied()
+            .find(|&t| (FLOOR..=CEILING).contains(&t));
+    }
+    None
+}
+
+/// Queries time sources, stopping early as soon as two sources agree within `QUORUM_SPREAD`.
+fn server_time(system: i64) -> Option<i64> {
     let mut samples = Vec::new();
     for u in SOURCES {
-        if let Some(t) = fetch(u).filter(|&t| (FLOOR..=CEILING).contains(&t)) {
+        if let Some(t) = fetch(u) {
+            if !(FLOOR..=CEILING).contains(&t) {
+                eprintln!("[clock] ignoring out-of-range HTTP Date {t} from {u}");
+                continue;
+            }
             samples.push(t);
             if let Some(agreed) = quorum_time(&samples) {
                 return Some(agreed);
             }
         }
     }
-    None
+    resolve_server_time(&samples, system)
 }
 
 /// Whether a fetched server time should replace the system time: plausible (within
-/// `[FLOOR, CEILING]`), not a large backward rewind from an already-plausible clock,
-/// and off by more than the tolerated skew.
+/// `[FLOOR, CEILING]`) and off by more than the tolerated skew (in either direction,
+/// so a fast clock such as B31's +8h Beijing-as-UTC offset or a prior spoof recovers).
 fn should_set(server: i64, system: i64) -> bool {
-    if !(FLOOR..=CEILING).contains(&server) {
-        return false;
-    }
-    if system >= FLOOR && server < system - MAX_BACKWARD_WHEN_PLAUSIBLE {
-        return false;
-    }
-    (server - system).abs() > SKEW_LIMIT
+    (FLOOR..=CEILING).contains(&server) && (server - system).abs() > SKEW_LIMIT
 }
 
 /// Set the system clock, leaving the timezone alone. Returns the OS error text on failure.
@@ -131,10 +142,11 @@ fn set_clock(epoch: i64) -> Result<(), String> {
 
 /// One reconcile. Returns true once the clock is known-good, so the caller can slow down.
 fn tick() -> bool {
-    let Some(server) = server_time() else {
-        return false; // no uplink or no source yet
+    let current = now();
+    let Some(server) = server_time(current) else {
+        return false; // no uplink or no source consensus yet
     };
-    if !should_set(server, now()) {
+    if !should_set(server, current) {
         return true; // already in sync
     }
     let skew = server - now();
@@ -182,20 +194,28 @@ mod audit_fix_tests {
     use super::*;
 
     #[test]
-    fn audit_fix_h04_bounds_ceiling_quorum_and_backward_rewind() {
+    fn audit_fix_h04_bounds_ceiling_quorum_and_bidirectional_correction() {
         let now_2026 = 1_795_000_000_i64;
         let year_2099 = http_date("Thu, 01 Jan 2099 00:00:00 GMT").unwrap();
         assert!(!should_set(year_2099, now_2026), "must reject year 2099");
+        // Must allow correcting a clock that jumped ahead (e.g. B31 +8h Beijing-as-UTC or prior spoof)
         assert!(
-            !should_set(FLOOR, now_2026),
-            "must reject large backward jump once clock is plausible"
+            should_set(now_2026, now_2026 + 8 * 3600),
+            "must correct +8h fast clock backward"
         );
         assert!(
             should_set(now_2026, 1_735_949_422),
             "must still correct implausible boot clock"
         );
-        assert_eq!(quorum_time(&[now_2026]), None);
+        // Once system clock is plausible, single source or disagreeing pair is rejected
+        assert_eq!(resolve_server_time(&[now_2026], now_2026 + 120), None);
         assert_eq!(quorum_time(&[now_2026, now_2026 + 5000]), None);
         assert_eq!(quorum_time(&[now_2026, now_2026 + 10]), Some(now_2026 + 5));
+        // When system clock is implausible (< FLOOR or > CEILING), single reachable source bootstraps
+        assert_eq!(
+            resolve_server_time(&[now_2026], 1_735_949_422),
+            Some(now_2026)
+        );
+        assert_eq!(resolve_server_time(&[now_2026], year_2099), Some(now_2026));
     }
 }

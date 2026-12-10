@@ -93,24 +93,36 @@
 #![deny(rust_2018_idioms)]
 #![allow(clippy::match_like_matches_macro)]
 
-/// Longest a read or write on a client connection may block, including the wait for the
-/// next request on a kept-alive connection.
+/// Longest a write (or body transfer once started) on a client connection may block.
 const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Longest a newly accepted connection may sit idle before sending its first request byte.
+const FIRST_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Tighter initial read timeout applied while the connection worker pool is at least half full.
+const PRESSURE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Active connection worker threshold at which `PRESSURE_READ_TIMEOUT` engages.
+const PRESSURE_THRESHOLD: usize = 32;
+/// Maximum concurrent connections allowed from a single client IP so one LAN peer cannot
+/// exhaust the worker pool and starve other clients.
+const MAX_CONNS_PER_IP: usize = 16;
+
+const SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
 use zeroize::Zeroizing;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::io::Error as IoError;
 use std::io::ErrorKind as IoErrorKind;
 use std::io::Result as IoResult;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::io::Write;
+use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use client::ClientConnection;
 use connection::Connection;
@@ -292,16 +304,84 @@ impl Server {
         let inside_close_trigger = close_trigger.clone();
         let inside_messages = messages.clone();
         thread::spawn(move || {
+            struct IpConnGuard {
+                counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+                ip: IpAddr,
+            }
+            impl Drop for IpConnGuard {
+                fn drop(&mut self) {
+                    let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(count) = map.get_mut(&self.ip) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            map.remove(&self.ip);
+                        }
+                    }
+                }
+            }
+
+            let reject_busy = |mut sock: Connection| {
+                // Non-blocking best-effort 503 so a stalled peer can never block accept().
+                let _ = sock.set_nonblocking(true);
+                let _ = sock.write_all(SERVICE_UNAVAILABLE_RESPONSE);
+                let _ = sock.shutdown(Shutdown::Both);
+            };
+
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
+            let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
-                    Ok((sock, _)) => {
-                        // Without this a stalled client held its threads indefinitely; a
-                        // connection that cannot take the timeout is not served.
-                        if sock.set_timeouts(Some(CONNECTION_TIMEOUT)).is_err() {
+                    Ok((sock, peer)) => {
+                        let ip_guard = if let Some(addr) = peer {
+                            let ip = match addr.ip() {
+                                IpAddr::V6(v6) => {
+                                    v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6))
+                                }
+                                v4 => v4,
+                            };
+                            let mut map = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+                            let count = map.entry(ip).or_insert(0);
+                            if *count >= MAX_CONNS_PER_IP {
+                                drop(map);
+                                log::warn!(
+                                    "rejecting connection from {}: per-IP limit ({}) reached",
+                                    ip,
+                                    MAX_CONNS_PER_IP
+                                );
+                                reject_busy(sock);
+                                continue;
+                            }
+                            *count += 1;
+                            Some(IpConnGuard {
+                                counts: per_ip.clone(),
+                                ip,
+                            })
+                        } else {
+                            None
+                        };
+
+                        // Reject before wrapping in RefinedTcpStream (whose Drop sends SHUT_WR),
+                        // so overflow clients receive an explicit 503 instead of bare EOF.
+                        if !tasks_pool.has_capacity() {
+                            log::warn!("rejecting connection: worker pool and backlog saturated");
+                            reject_busy(sock);
+                            continue;
+                        }
+
+                        // Write timeout stays 60s for slow downloads; initial first-byte read
+                        // timeout stays tight (5s, or 2s under pool pressure) so idle sockets
+                        // cannot pin worker threads.
+                        let initial_read = if tasks_pool.active_count() >= PRESSURE_THRESHOLD {
+                            PRESSURE_READ_TIMEOUT
+                        } else {
+                            FIRST_BYTE_TIMEOUT
+                        };
+                        if sock.set_timeouts(Some(CONNECTION_TIMEOUT)).is_err()
+                            || sock.set_read_timeout(Some(initial_read)).is_err()
+                        {
                             continue;
                         }
                         // For the requests' body readers; see `ConnectionControl`.
@@ -327,17 +407,34 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable, socket))
+                        let accepted_at = Instant::now();
+                        Ok((
+                            ClientConnection::new(write_closable, read_closable, socket),
+                            ip_guard,
+                            accepted_at,
+                            initial_read,
+                        ))
                     }
                     Err(e) => Err(e),
                 };
 
                 match new_client {
-                    Ok(client) => {
+                    Ok((client, ip_guard, accepted_at, initial_read)) => {
                         let messages = inside_messages.clone();
                         let mut client = Some(client);
-                        tasks_pool.spawn(Box::new(move || {
+                        let mut ip_guard = ip_guard;
+                        let accepted = tasks_pool.try_spawn(Box::new(move || {
+                            let _guard = ip_guard.take();
                             if let Some(client) = client.take() {
+                                // Deduct backlog wait time so queued idle sockets expire quickly
+                                // while queued clients that already sent bytes are still served.
+                                let waited = accepted_at.elapsed();
+                                if waited >= Duration::from_millis(100) {
+                                    let remaining = initial_read
+                                        .saturating_sub(waited)
+                                        .max(Duration::from_millis(50));
+                                    client.set_read_timeout(Some(remaining));
+                                }
                                 // Synchronization is needed for HTTPS requests to avoid a deadlock
                                 if client.secure() {
                                     let (sender, receiver) = mpsc::channel();
@@ -352,6 +449,9 @@ impl Server {
                                 }
                             }
                         }));
+                        if !accepted {
+                            log::warn!("dropping connection: worker pool saturated concurrently");
+                        }
                     }
 
                     Err(e) => {

@@ -110,11 +110,62 @@ const DESTRUCTIVE_PATHS: &[&str] = &[
 ];
 
 /// Default socket read timeout restored after a tight per-request body deadline.
-const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tight cumulative deadline for unauthenticated JSON endpoints (`/api/auth/login`, `/api/router/lan/confirm`).
 const UNAUTH_BODY_DEADLINE: Duration = Duration::from_secs(2);
-/// Cumulative deadline for authenticated JSON API request bodies (up to 1 MiB).
-const AUTH_BODY_DEADLINE: Duration = Duration::from_secs(15);
+/// Cumulative deadline for authenticated JSON API request bodies (up to 1 MiB; generous for slow cellular/tailnet links).
+const AUTH_BODY_DEADLINE: Duration = Duration::from_secs(45);
+
+fn valid_hostname_token(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && !h.starts_with('.')
+        && !h.contains("..")
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn load_extra_allowed_hosts() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |name: &str| {
+        let trimmed = name.trim().trim_end_matches('.');
+        if valid_hostname_token(trimmed)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Ok(extra) = std::env::var("ZTE_AGENT_ALLOWED_HOSTS") {
+        for item in extra.split(',') {
+            push(item);
+        }
+    }
+    #[cfg(not(test))]
+    if let Ok(hostname) = crate::ubus::uci_get("system.@system[0].hostname") {
+        let h = hostname.trim().trim_end_matches('.');
+        if valid_hostname_token(h) && !h.contains('.') {
+            push(h);
+            push(&format!("{h}.lan"));
+            push(&format!("{h}.local"));
+        }
+    }
+    out
+}
+
+fn extra_allowed_hosts() -> &'static std::sync::Mutex<Vec<String>> {
+    static HOSTS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| std::sync::Mutex::new(load_extra_allowed_hosts()))
+}
+
+fn is_extra_allowed_host(host: &str) -> bool {
+    let candidate = host.trim_end_matches('.');
+    !candidate.is_empty()
+        && extra_allowed_hosts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(candidate))
+}
 
 fn parse_host_port(authority: &str) -> Option<&str> {
     if authority.is_empty()
@@ -152,6 +203,7 @@ fn is_allowed_lan_host_str(host: &str) -> bool {
     }
     if crate::tailscale::own_ipv4().as_deref() == Some(host)
         || crate::tailscale::is_own_dns_name(host)
+        || is_extra_allowed_host(host)
     {
         return true;
     }
@@ -1516,5 +1568,182 @@ mod audit_fix_tests {
         assert!(!is_lan_origin("http://other-node.tail1234.ts.net:8080"));
         assert!(!is_lan_origin("http://[2001:4860:4860::8888]:8080"));
         crate::tailscale::set_own_dns_names(&[]);
+    }
+
+    #[test]
+    fn audit_fix_v3_tiny_http_idle_conn_flood_returns_503_and_does_not_starve_other_clients() {
+        // Bind on 0.0.0.0:0 so Linux loopback lets us connect from distinct peer IPs
+        // (attacker on 127.0.0.1 vs legitimate peer on 127.0.0.2).
+        let server = Arc::new(tiny_http::Server::http("0.0.0.0:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let state = test_state();
+
+        let srv = Arc::clone(&server);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                if let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(50)) {
+                    handle_request(req, &state);
+                }
+            }
+        });
+
+        // Attacker opens 64 idle TCP connections from 127.0.0.1 sending zero bytes.
+        // Per-IP cap (16) must fast-reject excess sockets with 503 instead of pinning 64 threads.
+        let mut held = Vec::new();
+        let mut fast_503 = 0usize;
+        for _ in 0..64 {
+            let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            held.push(s);
+        }
+        // Give accept thread a brief moment to process all 64 sockets, then inspect excess sockets.
+        std::thread::sleep(Duration::from_millis(100));
+        for s in held.iter_mut().skip(16) {
+            let mut buf = [0u8; 128];
+            if let Ok(n) = s.read(&mut buf) {
+                if String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 503") {
+                    fast_503 += 1;
+                }
+            }
+        }
+        assert!(
+            fast_503 >= 40,
+            "expected excess idle connections from one IP to receive fast 503, got {fast_503}"
+        );
+
+        // Meanwhile, a legitimate client from another IP (127.0.0.2 bound as source IP)
+        // must be served immediately!
+        let t0 = Instant::now();
+        let mut legit = {
+            use std::os::unix::io::FromRawFd;
+            unsafe {
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                assert!(fd >= 0);
+                let src = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes([127, 0, 0, 2]),
+                    },
+                    sin_zero: [0; 8],
+                };
+                assert_eq!(
+                    libc::bind(
+                        fd,
+                        (&src as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                    ),
+                    0
+                );
+                let dst = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: port.to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                    },
+                    sin_zero: [0; 8],
+                };
+                assert_eq!(
+                    libc::connect(
+                        fd,
+                        (&dst as *const libc::sockaddr_in).cast(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                    ),
+                    0
+                );
+                TcpStream::from_raw_fd(fd)
+            }
+        };
+        legit
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        legit
+            .write_all(
+                b"OPTIONS /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut resp = String::new();
+        let _ = legit.read_to_string(&mut resp);
+        let elapsed = t0.elapsed();
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "legitimate peer must get 200 OK during 64-conn flood, got {resp:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "legitimate peer must not stall behind idle flood (took {elapsed:?})"
+        );
+
+        drop(held);
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn audit_fix_v3_host_whitelist_allows_configured_extra_hosts() {
+        {
+            let mut hosts = extra_allowed_hosts().lock().unwrap();
+            hosts.push("u60router.lan".into());
+            hosts.push("u60router".into());
+        }
+        assert!(is_allowed_host(Some("u60router.lan:9090")));
+        assert!(is_allowed_host(Some("U60ROUTER:9090")));
+        assert!(is_lan_origin("http://u60router.lan:8080"));
+        assert!(!is_allowed_host(Some("evil.example:9090")));
+        extra_allowed_hosts()
+            .lock()
+            .unwrap()
+            .retain(|h| h != "u60router.lan" && h != "u60router");
+    }
+
+    #[test]
+    fn audit_fix_v3_taskpool_burst_does_not_head_of_line_block_legit_request() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let state = test_state();
+
+        let srv = Arc::clone(&server);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                if let Ok(Some(req)) = srv.recv_timeout(Duration::from_millis(20)) {
+                    handle_request(req, &state);
+                }
+            }
+        });
+
+        // 5 consecutive tight bursts of 4 idle sockets + 1 immediate legit request on socket #5:
+        // TaskPool must spawn worker #5 immediately rather than queueing behind the 4 idle sockets.
+        for trial in 0..5 {
+            let mut idle = Vec::new();
+            for _ in 0..4 {
+                idle.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            }
+            let t0 = Instant::now();
+            let mut legit = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            legit
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            legit
+                .write_all(
+                    b"OPTIONS /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let mut resp = String::new();
+            let _ = legit.read_to_string(&mut resp);
+            let elapsed = t0.elapsed();
+            drop(idle);
+            assert!(
+                resp.starts_with("HTTP/1.1 200") && elapsed < Duration::from_millis(500),
+                "trial {trial}: conn #5 head-of-line blocked for {elapsed:?} behind 4 burst idle sockets (resp={resp:?})"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
     }
 }

@@ -2557,8 +2557,14 @@ mod audit_fix_tests {
         let bin = dir.join("probe_bin");
         let marker = dir.join("executed.marker");
 
-        // If clang is available (e.g. Docker test env), compile a real native executable
-        // to prove it is NEVER executed; otherwise use a synthetic ELF64 aarch64 header.
+        // If clang is available (e.g. Docker / GitHub CI), compile a real host-arch executable
+        // and pass the matching ELF machine constant so check_elf passes and check_mihomo_static
+        // is what rejects it BEFORE execution on both x86_64 and aarch64 runners.
+        #[cfg(target_arch = "x86_64")]
+        const HOST_EM: u16 = 62;
+        #[cfg(not(target_arch = "x86_64"))]
+        const HOST_EM: u16 = EM_AARCH64;
+
         let src = dir.join("probe.c");
         fs::write(
             &src,
@@ -2572,7 +2578,9 @@ mod audit_fix_tests {
             .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
             .status()
             .is_ok_and(|s| s.success());
-        if !compiled {
+        let target_machine = if compiled {
+            HOST_EM
+        } else {
             let mut elf = vec![0u8; 64];
             elf[..4].copy_from_slice(b"\x7fELF");
             elf[4] = 2;
@@ -2580,9 +2588,10 @@ mod audit_fix_tests {
             elf[16..18].copy_from_slice(&3u16.to_le_bytes());
             elf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
             fs::write(&bin, elf).unwrap();
-        }
+            EM_AARCH64
+        };
 
-        let err = check_staged(&bin, None, EM_AARCH64).unwrap_err();
+        let err = check_staged(&bin, None, target_machine).unwrap_err();
         assert_eq!(err, "Core is not a mihomo build");
         assert!(
             !marker.exists(),
@@ -2660,22 +2669,25 @@ mod audit_fix_tests {
         .unwrap();
         assert!(check_mihomo_static(&evil_interp).is_err());
 
-        // 4) run_version() scrubs inherited secret environment variables via env_clear()
+        // 4) run_version() scrubs inherited environment variables via env_clear()
+        // Check CARGO_PKG_NAME (already present in every `cargo test` process) without mutating
+        // process-global env so this test stays 100% safe under multi-threaded `cargo test`.
+        assert!(
+            std::env::var("CARGO_PKG_NAME").is_ok(),
+            "expected CARGO_PKG_NAME in test env"
+        );
         let script = dir.join("print_env.sh");
         fs::write(
             &script,
-            "#!/bin/sh\nprintf 'Mihomo Meta v1.19.0 secret=%s\\n' \"$AUDIT_SECRET_CANARY\"\n",
+            "#!/bin/sh\nprintf 'Mihomo Meta v1.19.0 pkg=%s home=%s\\n' \"$CARGO_PKG_NAME\" \"$HOME\"\n",
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var("AUDIT_SECRET_CANARY", "TOP_SECRET_VALUE");
         let out = run_version(&script).unwrap();
-        std::env::remove_var("AUDIT_SECRET_CANARY");
         assert!(
-            !out.contains("TOP_SECRET_VALUE"),
-            "run_version leaked env: {out}"
+            out.contains("pkg= home=/tmp"),
+            "run_version leaked inherited env: {out}"
         );
-        assert!(out.contains("secret="), "unexpected output: {out}");
 
         let _ = fs::remove_dir_all(&dir);
     }

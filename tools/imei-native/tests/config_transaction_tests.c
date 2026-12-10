@@ -15,7 +15,7 @@ static int fault,fault_used,post_commit_reads;
 enum { NO_FAULT, SHORT_WRITE, RENAME_DENIED, POST_COMMIT_READ_ERROR,
        COMMIT_ACK_LOST, OPEN_ACK_MALFORMED, POST_COMMIT_WRONG_FD,
        POST_COMMIT_UNKNOWN_DATA, POST_COMMIT_SYNC_ERROR, SIGNAL_AT_COMMIT,
-       FINAL_CLEANUP_SYNC_ERROR };
+       SIGNAL_PRE_COMMIT, FINAL_CLEANUP_SYNC_ERROR };
 static void respond(const uint8_t *p,size_t n) {
     uint8_t wire[8192];size_t z=0;uint16_t crc=crc16(p,n);
     for(size_t i=0;i<n+2;i++) {
@@ -83,6 +83,7 @@ static int mock_send(int unused,unsigned char *p,int ni) {
             if(fault==POST_COMMIT_SYNC_ERROR&&commits&&!rollbacks&&!fault_used) { fault_used=1;put32(r+10,13); }
             if(fault==FINAL_CLEANUP_SYNC_ERROR&&commits&&!model[1].exists&&!model[2].exists&&!fault_used) { fault_used=1;put32(r+10,13); }
             if(le32(r+10)==306) memcpy(backing_store,model,sizeof(model));
+            if(fault==SIGNAL_PRE_COMMIT&&!commits&&model[1].exists&&model[2].exists&&!fault_used) { interrupted=SIGTERM;fault_used=1; }
             break;
         case 49: assert(0);break;
         default: assert(0);
@@ -138,6 +139,7 @@ int main(void) {
     reset_model(0,POST_COMMIT_READ_ERROR,1);assert(run_operation(0)!=0);assert(live_is(config_original)&&commits==1&&rollbacks==1&&rollback_verified);assert_clean();
     reset_model(0,POST_COMMIT_SYNC_ERROR,1);assert(run_operation(0)!=0);assert(live_is(config_original)&&rollbacks==1&&rollback_verified);assert_clean();
     reset_model(0,SIGNAL_AT_COMMIT,1);assert(run_operation(0)!=0);assert(live_is(config_original)&&rollbacks==1&&rollback_verified);assert_clean();
+    reset_model(0,SIGNAL_PRE_COMMIT,1);assert(run_operation(0)!=0);assert(live_is(config_original)&&!commits&&!rollbacks&&!retain_files);assert_clean();simulate_reboot();assert(live_is(config_original));assert_clean();
     reset_model(0,COMMIT_ACK_LOST,1);assert(run_operation(0)!=0);assert(live_is(config_candidate)&&!rollbacks&&transport_uncertain&&retain_files&&model[2].exists);
     reset_model(0,POST_COMMIT_WRONG_FD,1);assert(run_operation(0)!=0);assert(live_is(config_candidate)&&!rollbacks&&transport_uncertain&&retain_files&&model[2].exists);
     reset_model(0,OPEN_ACK_MALFORMED,1);assert(run_operation(0)!=0);assert(live_is(config_original)&&!commits&&transport_uncertain&&model[2].exists&&!owned_rollback);

@@ -1227,8 +1227,15 @@ fn audit_fix_m15a_complete_stage_recovers_cleanly_after_identity_change() {
     // Simulate firmware / manifest update after the completed IMEI operation.
     f.fake.state.lock().unwrap().identity.firmware = "f".repeat(64);
 
-    // 1) Action::Check retires the stale completed journal and returns clean checked/ready.
+    // 1) Action::Check retires the stale completed journal in a SINGLE inspect() session
+    //    and returns clean checked/ready.
+    let before_inspects = f.fake.inspects.load(Ordering::SeqCst);
     f.act(Action::Check { revision: f.rev() });
+    assert_eq!(
+        f.fake.inspects.load(Ordering::SeqCst) - before_inspects,
+        1,
+        "Action::Check must not open a second DIAG session when retiring a completed journal"
+    );
     let st = f.controller.status();
     assert_eq!(st["phase"], "checked", "got {st}");
     assert_eq!(st["code"], "ready", "got {st}");
@@ -1238,4 +1245,36 @@ fn audit_fix_m15a_complete_stage_recovers_cleanly_after_identity_change() {
     let st2 = f.controller.status();
     assert_eq!(st2["phase"], "preview", "got {st2}");
     assert_eq!(st2["code"], "preview_ready", "got {st2}");
+}
+
+#[test]
+fn audit_fix_v3_complete_stage_rejects_cid_or_config_flag_mismatch() {
+    // Different device CID must NOT retire a completed journal.
+    let f = Fixture::started(2);
+    f.fake.boot(2);
+    f.continued();
+    f.fake.boot(3);
+    f.verify();
+    assert_eq!(f.controller.status()["phase"], "complete");
+    f.fake.state.lock().unwrap().identity.cid = "9".repeat(32);
+    f.act(Action::Check { revision: f.rev() });
+    assert_eq!(f.controller.status()["phase"], "recovery_required");
+    assert_eq!(f.controller.status()["code"], "recovery_required");
+    assert!(f.controller.store.load().unwrap().is_some());
+
+    // Same CID + firmware update, but EFS config_flag != 0 must NOT retire the journal.
+    let f2 = Fixture::started(2);
+    f2.fake.boot(2);
+    f2.continued();
+    f2.fake.boot(3);
+    f2.verify();
+    {
+        let mut st = f2.fake.state.lock().unwrap();
+        st.identity.firmware = "e".repeat(64);
+        st.config = b"1\n".to_vec();
+    }
+    f2.act(Action::Check { revision: f2.rev() });
+    assert_eq!(f2.controller.status()["phase"], "recovery_required");
+    assert_eq!(f2.controller.status()["code"], "recovery_required");
+    assert!(f2.controller.store.load().unwrap().is_some());
 }

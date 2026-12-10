@@ -195,7 +195,7 @@ pub(super) struct Snapshot {
     pub observed: Vec<String>,
     pub stamp: u64,
 }
-// Only the pinned native zte_config.c:238-248 live-mode transition is allowed:
+// Only the pinned native zte_config.c:242-252 live-mode transition is allowed:
 // B31 staging recreates 0x8d00 and boot may add 0x20; B04 stays exactly 0x81a4.
 // This is for a durable operation's live checks, never preview/source equality.
 pub(super) fn live_config_mode_matches(expected: u32, observed: u32) -> bool {

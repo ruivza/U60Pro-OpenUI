@@ -143,6 +143,7 @@ pub fn parse(text: &str) -> Result<Mapping, String> {
             return Err(format!("Subscription {k} must be a list"));
         }
     }
+    validate_providers_and_geox(&map)?;
     Ok(map)
 }
 
@@ -267,72 +268,159 @@ fn len_value(v: &Value) -> usize {
     }
 }
 
-fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+fn is_loopback_or_self_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let [a, b, _, _] = v4.octets();
-    !(v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
+    v4.is_loopback()
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_multicast()
-        || v4.is_documentation()
+        || v4.is_link_local()
         || a == 0
         || a >= 240
-        || (a == 100 && (64..=127).contains(&b)) // CGNAT / Tailscale
-        || (a == 198 && (18..=19).contains(&b))) // Benchmarking / Mihomo TUN & Fake-IP
+        || (a == 198 && (18..=19).contains(&b)) // Mihomo TUN / Fake-IP range
 }
 
-fn is_safe_remote_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.trim().split_once("://") else {
+fn is_loopback_or_self_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+        return is_loopback_or_self_ipv4(mapped_v4);
+    }
+    #[allow(deprecated)]
+    if let Some(compat_v4) = v6.to_ipv4() {
+        if !(v6.is_loopback() || v6.is_unspecified()) {
+            return is_loopback_or_self_ipv4(compat_v4);
+        }
+    }
+    let s = v6.segments();
+    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xffc0) == 0xfe80
+}
+
+fn is_numeric_ip_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validates a provider or geox URL: requires `http(s)` and blocks loopback, unspecified,
+/// link-local, multicast, Mihomo Fake-IP (`198.18.0.0/15`), and `localhost`, while allowing
+/// self-hosted LAN NAS / Tailnet (`100.64.0.0/10`) subscription/rule converters.
+fn is_safe_provider_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
-    if !matches!(scheme, "http" | "https") {
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
         return false;
     }
     let Some(authority) = rest.split(['/', '?', '#']).next() else {
         return false;
     };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let raw_host = if let Some(v6) = authority.strip_prefix('[') {
-        let Some((h, _)) = v6.split_once(']') else {
-            return false;
-        };
-        h
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-    let host = raw_host.trim_end_matches('.');
-    if host.is_empty() {
+    // Reject backslashes inside authority (URL parser differential: `127.0.0.1\@example.com`).
+    if authority.is_empty() || authority.contains('\\') {
         return false;
     }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".lan")
-        || lower.ends_with(".home.arpa")
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(v6_rest) = authority.strip_prefix('[') {
+        let Some((raw_v6, tail)) = v6_rest.split_once(']') else {
+            return false;
+        };
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+        } else if !tail.is_empty() {
+            return false;
+        }
+        // Strip optional RFC 6874 zone ID (`%25eth0` / `%lo`) before strict IPv6 parse.
+        let v6_str = raw_v6.split('%').next().unwrap_or(raw_v6);
+        let Ok(v6) = v6_str.parse::<std::net::Ipv6Addr>() else {
+            return false;
+        };
+        return !is_loopback_or_self_ipv6(v6);
+    }
+    let raw_host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
     {
         return false;
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                    return is_public_ipv4(mapped_v4);
-                }
-                let s = v6.segments();
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xfe00) == 0xfc00
-                    || (s[0] & 0xffc0) == 0xfe80
-                    || (s[0] == 0x2001 && s[1] == 0x0db8))
-            }
-        };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return false;
     }
-    // Reject non-dotted single-label or pure-numeric integer/octal IP hostnames.
-    lower.contains('.') && !lower.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    if let Ok(v4) = lower.parse::<std::net::Ipv4Addr>() {
+        return !is_loopback_or_self_ipv4(v4);
+    }
+    // Reject decimal/octal/hex IPv4 shorthands (e.g. `2130706433`, `0177.0.0.1`,
+    // `0x7f000001`, `0x7f.0.0.1`, `127.0x0.0.1`, `127.1`).
+    !lower.split('.').all(is_numeric_ip_label)
+}
+
+fn validate_providers_and_geox(map: &Mapping) -> Result<(), String> {
+    for section in ["proxy-providers", "rule-providers"] {
+        let Some(Value::Mapping(providers)) = map.get(section) else {
+            continue;
+        };
+        for (k, v) in providers {
+            let name = k.as_str().unwrap_or("<unnamed>");
+            let Value::Mapping(entry) = v else {
+                continue;
+            };
+            if let Some(u) = entry.get("url") {
+                if !u.as_str().is_some_and(is_safe_provider_url) {
+                    return Err(format!(
+                        "Subscription {section} '{name}' uses a disallowed loopback or non-HTTP(S) URL"
+                    ));
+                }
+            }
+            let is_http = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t.eq_ignore_ascii_case("http"));
+            let has_url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(is_safe_provider_url);
+            if let Some(p_val) = entry.get("path") {
+                let path_ok = p_val.as_str().is_some_and(is_safe_provider_path);
+                if !path_ok && !(is_http && has_url) {
+                    return Err(format!(
+                        "Subscription {section} '{name}' uses an unsafe file path"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(Value::Mapping(geox)) = map.get("geox-url") {
+        for (k, v) in geox {
+            let name = k.as_str().unwrap_or("<unnamed>");
+            if !v.as_str().is_some_and(is_safe_provider_url) {
+                return Err(format!(
+                    "Subscription geox-url '{name}' uses a disallowed loopback or non-HTTP(S) URL"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_safe_provider_path(path: &str) -> bool {
@@ -383,14 +471,14 @@ fn sanitize_providers(val: &Value) -> Option<Value> {
             continue;
         };
         if let Some(u) = entry.get("url") {
-            if !u.as_str().is_some_and(is_safe_remote_url) {
+            if !u.as_str().is_some_and(is_safe_provider_url) {
                 continue;
             }
         }
         let has_remote_url = entry
             .get("url")
             .and_then(Value::as_str)
-            .is_some_and(is_safe_remote_url);
+            .is_some_and(is_safe_provider_url);
         let is_http = entry
             .get("type")
             .and_then(Value::as_str)
@@ -416,7 +504,7 @@ fn sanitize_geox_url(val: &Value) -> Option<Value> {
     };
     let mut clean = Mapping::new();
     for (k, v) in map {
-        if v.as_str().is_some_and(is_safe_remote_url) {
+        if v.as_str().is_some_and(is_safe_provider_url) {
             clean.insert(k.clone(), v.clone());
         }
     }
@@ -720,11 +808,14 @@ proxy-providers:
     type: http
     url: https://example.com/sub.yaml
     path: GeoSite.dat
-rule-providers:
-  bad_lan:
+  lan_subconverter:
     type: http
+    url: http://192.168.1.10:25500/sub.yaml
+    path: ./providers/nas.yaml
+rule-providers:
+  bad_file:
+    type: file
     behavior: domain
-    url: http://192.168.0.1:9090/api/auth/login
     path: ../escape.yaml
   good_rules:
     type: http
@@ -737,6 +828,15 @@ geox-url:
 rules:
   - MATCH,DIRECT
 "#;
+        // parse() explicitly rejects disallowed loopback provider URLs naming the provider.
+        let err = parse(yaml).unwrap_err();
+        assert!(
+            err.contains("bad_local") && err.contains("proxy-providers"),
+            "expected explicit provider error, got: {err}"
+        );
+
+        // compose() defense-in-depth still strips unsafe loopback URLs and reserved paths while
+        // preserving legitimate remote and LAN NAS subconverter providers.
         let source: Mapping = serde_norway::from_str(yaml).unwrap();
         let opts = Options {
             proxy_mode: "rule",
@@ -748,12 +848,15 @@ rules:
         };
         let rendered = compose(&source, &opts);
         assert!(!rendered.contains("127.0.0.1:9090"), "{rendered}");
-        assert!(!rendered.contains("192.168.0.1:9090"), "{rendered}");
         assert!(!rendered.contains("GeoSite.dat"), "{rendered}");
         assert!(!rendered.contains("../escape.yaml"), "{rendered}");
         assert!(
             rendered.contains("https://example.com/sub.yaml"),
             "{rendered}"
+        );
+        assert!(
+            rendered.contains("http://192.168.1.10:25500/sub.yaml"),
+            "LAN subconverter should be allowed: {rendered}"
         );
         assert!(rendered.contains("rules/good.yaml"), "{rendered}");
         assert!(
@@ -763,26 +866,46 @@ rules:
     }
 
     #[test]
-    fn audit_fix_v2_m08_blocks_ipv4_mapped_v6_cgnat_benchmark_mdns_and_subdir_reserved_files() {
+    fn audit_fix_v3_m08_blocks_loopback_fakeip_and_reserved_paths_while_allowing_lan_and_tailnet() {
         for blocked_url in [
+            "http://127.0.0.1:9090/api/device/status",
+            "http://[::1]:9090/api/device/status",
+            "http://[::1%25lo]:9090/api/device/status",
+            "http://[fe80::1%25br-lan]:9090/x",
+            "http://[not-an-ip]:9090/x",
             "http://[::ffff:127.0.0.1]:9090/api/device/status",
-            "http://[::ffff:192.168.0.1]:9090/api/auth/login",
-            "http://100.64.0.1:9090/api/tailscale",
+            "http://[::127.0.0.1]:9090/api/device/status",
+            "http://0.0.0.0:9090/x",
             "http://198.18.0.1:9090/api/clash",
             "http://localhost.:9090/api/system/info",
             "http://sub.localhost/x",
-            "http://router.local:9090/x",
-            "http://u60.lan/x",
-            "http://router.home.arpa/x",
             "http://2130706433/x",
+            "http://0x7f000001:9090/x",
+            "http://0x7f.0.0.1:9090/x",
+            "http://127.0x0.0.1:9090/x",
+            "http://127.0.0.1\\@example.com/x",
+            "http://127.0.0.1\t/x",
+            "file:///etc/passwd",
         ] {
             assert!(
-                !is_safe_remote_url(blocked_url),
+                !is_safe_provider_url(blocked_url),
                 "URL should be blocked: {blocked_url}"
             );
         }
-        assert!(is_safe_remote_url("https://sub.example.com/profile.yaml"));
-        assert!(is_safe_remote_url("https://[2606:4700:4700::1111]/sub"));
+        // Public URLs, LAN NAS subconverters, and Tailscale peer services are all allowed.
+        for allowed_url in [
+            "https://sub.example.com/profile.yaml",
+            "https://[2606:4700:4700::1111]/sub",
+            "http://192.168.1.10:25500/sub?target=clash",
+            "http://100.64.0.10:8080/rules.yaml",
+            "http://nas.lan:8080/sub.yaml",
+            "http://subconverter.local:25500/sub",
+        ] {
+            assert!(
+                is_safe_provider_url(allowed_url),
+                "URL should be allowed: {allowed_url}"
+            );
+        }
 
         for blocked_path in [
             "GeoSite.dat",

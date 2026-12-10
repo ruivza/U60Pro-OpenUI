@@ -63,9 +63,18 @@ const FIRMWARE_COMPOSITIONS: [(&str, &str, &str); 2] = [
     ("ecm", "0x1405", "ecm_gsi,mass_storage,ffs"),
 ];
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_FIRMWARE_SWITCH_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// B31: no `zwrt_bsp.usb set`, and a configfs rebuild leaves the gadget unbound (tested:
 /// the host saw no device until a reboot). Only the firmware's script switches cleanly.
 fn firmware_switch_only() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_FIRMWARE_SWITCH_ONLY.with(std::cell::Cell::get) {
+        return true;
+    }
     !stock_usb_set_available() && Path::new(FIRMWARE_USB_SWITCH).exists()
 }
 
@@ -1780,10 +1789,21 @@ mod audit_fix_tests {
     }
 
     #[test]
-    fn audit_fix_h07_b31_blocks_ncm_everywhere_when_b31_simulated() {
-        if std::env::var("AUDIT_SIMULATE_B31").as_deref() != Ok("1") {
-            return;
+    fn audit_fix_h07_b31_blocks_ncm_everywhere() {
+        struct ForceGuard;
+        impl Drop for ForceGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_FIRMWARE_SWITCH_ONLY.with(|c| c.set(false));
+            }
         }
+        // Always runs in CI (isolated to this thread via thread_local) AND also exercises the
+        // real filesystem check when AUDIT_SIMULATE_B31=1 is mounted in Docker.
+        let _guard = if std::env::var("AUDIT_SIMULATE_B31").as_deref() == Ok("1") {
+            None
+        } else {
+            TEST_FORCE_FIRMWARE_SWITCH_ONLY.with(|c| c.set(true));
+            Some(ForceGuard)
+        };
         assert!(firmware_switch_only());
         assert_eq!(supported_modes(), vec!["rndis", "ecm"]);
 

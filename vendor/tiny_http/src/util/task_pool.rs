@@ -79,13 +79,35 @@ impl TaskPool {
         pool
     }
 
-    /// Executes a function in a thread.
+    /// Current number of active worker threads in the pool.
+    pub fn active_count(&self) -> usize {
+        self.sharing.active_tasks.load(Ordering::Acquire)
+    }
+
+    /// Whether the pool can accept another task immediately (free thread, room to grow,
+    /// or room in the bounded backlog queue).
+    pub fn has_capacity(&self) -> bool {
+        if self.sharing.waiting_tasks.load(Ordering::Acquire) > 0
+            || self.sharing.active_tasks.load(Ordering::Acquire) < MAX_THREADS
+        {
+            return true;
+        }
+        self.sharing.todo.lock().unwrap().len() < MAX_QUEUED
+    }
+
+    /// Executes a function in a thread, returning `false` when both the worker pool
+    /// (`MAX_THREADS`) and backlog queue (`MAX_QUEUED`) are saturated.
     /// Atomically reserves a slot up to `MAX_THREADS` before spawning so concurrent
     /// bursts cannot overshoot the thread cap; beyond that, queues up to `MAX_QUEUED`.
-    pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
+    pub fn try_spawn(&self, code: Box<dyn FnMut() + Send>) -> bool {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        let reserved = self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 && {
+        // Spawn a new worker thread whenever all currently sleeping workers already have
+        // pending tasks waiting in `queue` (prevents burst head-of-line blocking where a
+        // sudden burst of idle sockets strands subsequent requests in `queue` while free
+        // slots up to `MAX_THREADS` go unused).
+        let waiting = self.sharing.waiting_tasks.load(Ordering::Acquire);
+        let reserved = queue.len() >= waiting && {
             let mut cur = self.sharing.active_tasks.load(Ordering::Acquire);
             loop {
                 if cur >= MAX_THREADS {
@@ -105,14 +127,17 @@ impl TaskPool {
 
         if reserved {
             drop(queue);
-            self.add_thread(Some(code));
+            self.add_thread(Some(code))
         } else if queue.len() < MAX_QUEUED {
             queue.push_back(code);
             self.sharing.condvar.notify_one();
+            true
+        } else {
+            false
         }
     }
 
-    fn add_thread(&self, initial_fn: Option<Box<dyn FnMut() + Send>>) {
+    fn add_thread(&self, initial_fn: Option<Box<dyn FnMut() + Send>>) -> bool {
         let sharing = self.sharing.clone();
 
         let spawned = thread::Builder::new().spawn(move || {
@@ -162,6 +187,9 @@ impl TaskPool {
         });
         if spawned.is_err() {
             self.sharing.active_tasks.fetch_sub(1, Ordering::AcqRel);
+            false
+        } else {
+            true
         }
     }
 }

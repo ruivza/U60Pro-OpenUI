@@ -25,7 +25,11 @@ const MAX_HEADERS: usize = 100;
 /// Cumulative deadline to finish reading the request line and all headers once the
 /// first byte of a request arrives (idle keep-alive connections still get `IDLE_READ_TIMEOUT`).
 const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
-const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Idle keep-alive timeout between consecutive requests on an open connection.
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum interval between `setsockopt(SO_RCVTIMEO)` refreshes while reading headers,
+/// avoiding a syscall per byte on fast requests while keeping slow-header deadlines bounded.
+const TIMEOUT_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
@@ -118,27 +122,38 @@ impl ClientConnection {
         self.secure
     }
 
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.control.set_read_timeout(timeout);
+    }
+
     /// Reads the next line from self.next_header_source.
     ///
     /// Reads until `CRLF` is reached. The next read will start
     ///  at the first byte of the new line. A line longer than `MAX_LINE` is an error
     ///  (the original grew without bound).
-    fn read_next_line(&mut self, deadline: &mut Option<Instant>) -> IoResult<AsciiString> {
+    fn read_next_line(
+        &mut self,
+        deadline: &mut Option<Instant>,
+        last_timeout_set: &mut Option<Instant>,
+    ) -> IoResult<AsciiString> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
 
         loop {
             if let Some(dl) = *deadline {
-                let now = Instant::now();
-                if now >= dl {
-                    return Err(IoError::new(
-                        ErrorKind::TimedOut,
-                        "Header read deadline exceeded",
-                    ));
+                if last_timeout_set.is_none_or(|t| t.elapsed() >= TIMEOUT_REFRESH_INTERVAL) {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(IoError::new(
+                            ErrorKind::TimedOut,
+                            "Header read deadline exceeded",
+                        ));
+                    }
+                    let _ = self
+                        .control
+                        .set_read_timeout(Some(dl.saturating_duration_since(now)));
+                    *last_timeout_set = Some(now);
                 }
-                let _ = self
-                    .control
-                    .set_read_timeout(Some(dl.saturating_duration_since(now)));
             }
 
             let byte = self.next_header_source.by_ref().bytes().next();
@@ -149,7 +164,10 @@ impl ClientConnection {
             };
 
             if deadline.is_none() {
-                *deadline = Some(Instant::now() + HEADER_READ_DEADLINE);
+                let now = Instant::now();
+                *deadline = Some(now + HEADER_READ_DEADLINE);
+                *last_timeout_set = Some(now);
+                let _ = self.control.set_read_timeout(Some(HEADER_READ_DEADLINE));
             }
 
             if byte == b'\n' {
@@ -186,12 +204,13 @@ impl ClientConnection {
         }
         let _reset = ResetTimeout(self.control.clone());
         let mut header_deadline: Option<Instant> = None;
+        let mut last_timeout_set: Option<Instant> = None;
 
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
                 let line = self
-                    .read_next_line(&mut header_deadline)
+                    .read_next_line(&mut header_deadline, &mut last_timeout_set)
                     .map_err(ReadError::ReadIoError)?;
 
                 parse_request_line(
@@ -204,7 +223,7 @@ impl ClientConnection {
                 let mut headers = Vec::new();
                 loop {
                     let line = self
-                        .read_next_line(&mut header_deadline)
+                        .read_next_line(&mut header_deadline, &mut last_timeout_set)
                         .map_err(ReadError::ReadIoError)?;
 
                     if line.is_empty() {

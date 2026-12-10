@@ -48,7 +48,7 @@
     },
     {
       "path": "tests/config_transaction_tests.c",
-      "sha256": "9cc8a6188da53376db96ab92c6af71d551fed98660687b552f1c39cba204cc6a",
+      "sha256": "b5e0ea26800b04ea9eddcca438925ac492facad5c53d0bf9a49898ba83e0c75c",
       "upstream_path": "MacIMEI/DeviceHelpers/tests/config_transaction_tests.c"
     },
     {
@@ -118,6 +118,16 @@
     }
   ],
   "license": "MIT",
+  "local_patches": [
+    {
+      "file": "src/zte_config.c",
+      "summary": "Allow EFS_SYNC (opcodes 48/49) during interrupted pre-commit cleanup so deleted staging/rollback files persist across reboot."
+    },
+    {
+      "file": "tests/config_transaction_tests.c",
+      "summary": "Add SIGNAL_PRE_COMMIT regression test verifying durable cleanup across simulated reboot."
+    }
+  ],
   "repository": "https://github.com/SadykovIV/ZTE_U60Pro",
   "schema": 1,
   "scope": "Independent native NV550/EFS DeviceHelpers and synthetic tests only; no QMI/eSIM/ES10 modules",

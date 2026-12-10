@@ -651,32 +651,35 @@ impl Controller {
         match action {
             Action::Check { .. } => {
                 s.preview = None;
-                let completed_id = s
-                    .journal
-                    .as_ref()
-                    .filter(|j| j.stage == Stage::Complete)
-                    .map(|j| j.id.clone());
-                let current = match self.inspect_bound(s) {
-                    Ok(c) => c,
-                    Err("identity_changed") if completed_id.is_some() => {
+                let current = self.adapter.inspect()?;
+                current.validate()?;
+                if let Some(j) = &s.journal {
+                    let mode_ok = live_config_mode_matches(j.mode, current.mode);
+                    if current.identity != j.identity {
                         // A completed operation already restored EFS config_flag to 0.
-                        // If firmware/manifest/library updated afterwards, retire the
-                        // completed journal pointer (preserving baseline & backups)
-                        // instead of deadlocking future checks in recovery_required.
-                        let fresh = self.adapter.inspect()?;
-                        fresh.validate()?;
-                        if config_flag(&fresh.config)? != 0 {
+                        // Retire its journal pointer ONLY when this is still the exact same
+                        // device (`cid` unchanged) with a matching config mode (i.e. only
+                        // firmware/manifest/library hashes updated after completion), reusing
+                        // this single inspect() session instead of opening DIAG twice.
+                        if j.stage == Stage::Complete
+                            && current.identity.cid == j.identity.cid
+                            && mode_ok
+                            && config_flag(&current.config)? == 0
+                        {
+                            let completed_id = j.id.clone();
+                            self.store.clear_completed(&completed_id)?;
+                            s.journal = None;
+                            s.plan = None;
+                            s.recovered = false;
+                        } else {
                             return Err("identity_changed");
                         }
-                        self.store
-                            .clear_completed(completed_id.as_deref().unwrap())?;
-                        s.journal = None;
-                        s.plan = None;
-                        s.recovered = false;
-                        fresh
+                    } else if !mode_ok {
+                        return Err("identity_changed");
+                    } else {
+                        s.plan.as_ref().ok_or("backup_invalid")?.known(&current)?;
                     }
-                    Err(e) => return Err(e),
-                };
+                }
                 if s.journal.is_some() {
                     // A changed boot is observed, not caused. CHECK never mutates;
                     // operation_phase() derives the phase from the new snapshot.

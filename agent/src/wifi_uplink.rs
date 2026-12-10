@@ -1934,11 +1934,18 @@ fn flush_uplink_addrs() {
 }
 
 fn drop_lease(rt: &mut Runtime) {
+    let lease_file = format!("{RUN}/lease");
+    let had_state = rt.dhcp.is_some()
+        || rt.view.lease.is_some()
+        || rt.view.online
+        || Path::new(&lease_file).exists();
     go_offline(rt);
     stop(&mut rt.dhcp);
-    let _ = fs::remove_file(format!("{RUN}/lease"));
+    let _ = fs::remove_file(&lease_file);
     rt.view.lease = None;
-    flush_uplink_addrs();
+    if had_state {
+        flush_uplink_addrs();
+    }
     rt.passes = 0;
     rt.fails = 0;
     rt.last_check = None;
@@ -2219,9 +2226,12 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         .iter()
         .any(|lan| overlaps(*lan, lease.network()))
     {
+        let should_flush = rt.view.lease.is_some() || rt.view.state != State::NoInternet;
         go_offline(rt);
         rt.view.lease = None;
-        flush_uplink_addrs();
+        if should_flush {
+            flush_uplink_addrs();
+        }
         rt.view.state = State::NoInternet;
         rt.view.reason = Some(format!(
             "The upstream network {} overlaps the LAN; change the LAN address",

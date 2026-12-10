@@ -606,18 +606,34 @@ function mapSmsList(d: unknown): SmsMessage[] {
 }
 
 function isUcs2PhoneHex(s: string): boolean {
-  // Plain phone numbers / shortcodes ("10086", "9558", "+61412345678") are never UCS-2 hex;
-  // UCS-2 encoded numbers or sender IDs contain at least one 00XX ASCII code unit or non-digit hex.
-  if (/^\+?[0-9]+$/.test(s)) return false
+  if (s.length < 4 || s.length % 4 !== 0 || !/^[0-9A-Fa-f]+$/.test(s)) {
+    return false
+  }
+  // Pure-digit UCS-2 encoded numbers ("10086" -> "00310030003000380036") AND
+  // pure-digit UCS-2 alphanumeric sender IDs ("Test" -> "0054006500730074",
+  // "Visa" -> "0056006900730061", "UPS" -> "005500500053") consist solely of
+  // decimal digits when every character's ASCII hex code is 0x0020-0x007E with
+  // no A-F digits. Detect them explicitly by requiring >= 2 code units and every
+  // 4-hex unit to be printable ASCII (0x0020-0x007E), while keeping plain numbers
+  // ("10086", "9558", "+61412345678", "003161234567", "0041") untouched.
+  if (/^[0-9]+$/.test(s)) {
+    if (s.length < 8) return false
+    for (let i = 0; i < s.length; i += 4) {
+      const unit = parseInt(s.substring(i, i + 4), 16)
+      if (unit < 0x20 || unit > 0x7e) return false
+    }
+    return true
+  }
   return isUcs2Hex(s, true)
 }
 
 function shouldDecodeUcs2Content(s: string, encodeType?: string): boolean {
+  // ZTE WMS stores and returns GSM7_default messages as UCS-2/UTF-16BE hex too
+  // (matching sms.rs sending encode_type="GSM7_default" with UTF-16BE hex body),
+  // so never short-circuit GSM7 to plain text. Only treat explicit UNICODE/UCS2
+  // as an extra positive hint when the string is valid UTF-16BE hex.
   if (encodeType) {
     const upper = encodeType.toUpperCase()
-    if (upper.includes('GSM7') || upper === 'ASCII' || upper === '8BIT') {
-      return false
-    }
     if (upper.includes('UNICODE') || upper.includes('UCS2')) {
       return isValidUtf16BeHex(s)
     }

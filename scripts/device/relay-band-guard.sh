@@ -161,10 +161,15 @@ while :; do
 		if [ -n "$freq" ]; then
 			if [ "$freq" -lt 3000 ]; then want=$AP_2G; band=2.4G; else want=$AP_5G; band=5G; fi
 			# Upstream moved to the other band: give back the AP disabled before.
+			# Only pause the new band after the previous one restored cleanly so
+			# $STATE is never overwritten while the old AP is still disabled.
 			if [ -s "$STATE" ] && [ "$(cat "$STATE")" != "$want" ]; then
-				ap_restore "relay moved to $band"
+				if ap_restore "relay moved to $band"; then
+					ap_disable "$want" "$band ($freq MHz)"
+				fi
+			else
+				ap_disable "$want" "$band ($freq MHz)"
 			fi
-			ap_disable "$want" "$band ($freq MHz)"
 			[ "$(cat "$STATE" 2>/dev/null)" != "$want" ] || pace=$PACE_STEADY
 		fi
 		# Not associated yet / between networks: keep whatever is disabled.
