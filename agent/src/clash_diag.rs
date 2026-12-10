@@ -283,8 +283,8 @@ fn hook_first(rules: &str, prefix: &str, own: &str) -> Option<bool> {
 /// appear after it.
 fn hook_last(rules: &str, prefix: &str, own: &str) -> Option<bool> {
     let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
-    let target = format!("-j {prefix}_{own}");
-    let at = jumps.iter().position(|l| l.ends_with(&target))?;
+    let exact = format!("-A PREROUTING -j {prefix}_{own}");
+    let at = jumps.iter().position(|l| *l == exact)?;
     let ours = format!("-j {prefix}_");
     Some(jumps[at + 1..].iter().all(|l| {
         l.contains(&ours)
@@ -494,6 +494,14 @@ mod tests {
         let overwritten =
             "-P PREROUTING ACCEPT\n-A PREROUTING -j OUCL_MARK\n-A PREROUTING -j mark_not_accel\n";
         assert_eq!(hook_last(overwritten, "OUCL", "MARK"), Some(false));
+        assert_eq!(
+            hook_last(
+                "-P PREROUTING ACCEPT\n-A PREROUTING -i eth0 -j OUCL_MARK\n",
+                "OUCL",
+                "MARK"
+            ),
+            None
+        );
         assert_eq!(
             hook_last(
                 "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n",

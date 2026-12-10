@@ -380,6 +380,24 @@ fi
 [ "$(wc -l < "$BASE/plain53_trap.log")" -eq 0 ] || { echo "FAIL: WG Remote DoH leaked plaintext port-53"; exit 1; }
 echo "PASS: WireGuard Remote DoH survived B31 mark_not_accel and traversed ou-wg0 (10.200.0.1) with 0 WAN leaks"
 
+# Mark-independent kill-switch regression: even if a rogue stock rule is appended AFTER
+# `OUWG_MARK` and wipes the 0x40000000 mark on port 53/443/icmp, LAN client traffic must
+# still be rejected by `OUWG_FWD` / `OUWG_DNS4` instead of leaking out WAN!
+ip netns exec "$R" sh -eu -c '
+  iptables -t mangle -N rogue_wipe
+  iptables -t mangle -A rogue_wipe -p icmp -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A PREROUTING -j rogue_wipe
+'
+if ip netns exec "$C" ping -c 1 -W 1 203.0.113.20 >/dev/null 2>&1; then
+  echo "FAIL: ICMP leaked out WAN after post-OUWG_MARK mark wipe"; exit 1
+fi
+ip netns exec "$R" sh -eu -c '
+  iptables -t mangle -D PREROUTING -j rogue_wipe
+  iptables -t mangle -F rogue_wipe
+  iptables -t mangle -X rogue_wipe
+'
+echo "PASS: Mark-independent MAC kill-switch blocked WAN leak even after rogue mark wipe"
+
 # Kill-switch: delete ou-wg0 and verify fresh query fails closed with 0 WAN leaks
 : > "$BASE/remote_doh.log"
 ip netns exec "$R" ip link del ou-wg0

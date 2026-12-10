@@ -495,6 +495,9 @@ fn apply(s: &Settings) -> Result<(), String> {
     )
     .map_err(|_| "Cannot write private tunnel configuration")?;
     EGRESS.claim()?;
+    // Stop any previously running :6054 SmartDNS before tearing down table 10420 so
+    // background prefetch/bootstrap queries can never leak into `table main`.
+    let _ = dns_doh::sync_wg_remote(None);
     EGRESS.script(&EGRESS.cleanup())?;
     run("ip", &["link", "add", IFACE, "type", "wireguard"])?;
     run(WG, &["setconf", IFACE, &format!("{DIR}/peer.conf")])?;
@@ -509,8 +512,16 @@ fn apply(s: &Settings) -> Result<(), String> {
     // Loose reverse-path checking only on our new interface (main route still uses WAN).
     fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
         .map_err(|_| "Cannot set tunnel reverse-path check")?;
+    // Arm table 10420 (`unreachable default` + `default dev ou-wg0` + `ip rule`) BEFORE
+    // spawning SmartDNS :6054 (`SO_MARK=0x40000000`) so even its earliest bootstrap packet
+    // is strictly confined to the tunnel table.
+    EGRESS.script(&EGRESS.arm_table_killswitch())?;
     let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns)).unwrap_or(false);
-    EGRESS.script(&policy_for(s, use_remote_doh))
+    let res = EGRESS.script(&policy_for(s, use_remote_doh));
+    if res.is_err() && use_remote_doh {
+        let _ = dns_doh::sync_wg_remote(None);
+    }
+    res
 }
 fn response(s: &Settings) -> Value {
     let interface = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
@@ -719,9 +730,12 @@ pub(crate) fn reapply_dns_policy() -> Result<(), String> {
     let Some(t) = s.tunnel.as_ref() else {
         return Ok(());
     };
+    // Ensure table 10420 + ip rule stay armed BEFORE spawning/updating :6054 SmartDNS,
+    // and only replace firewall chains (never deleting ip rule 10420 mid-reload).
+    EGRESS.script(&EGRESS.arm_table_killswitch())?;
     let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns))?;
     EGRESS.script(&EGRESS.hold())?;
-    let res = EGRESS.script(&(EGRESS.cleanup_policy() + &policy_for(&s, use_remote_doh)));
+    let res = EGRESS.script(&(EGRESS.cleanup_firewall_only() + &policy_for(&s, use_remote_doh)));
     match res {
         Ok(()) => {
             EGRESS.script(&EGRESS.release())?;
@@ -733,7 +747,7 @@ pub(crate) fn reapply_dns_policy() -> Result<(), String> {
             if use_remote_doh {
                 let _ = dns_doh::sync_wg_remote(None);
                 if EGRESS
-                    .script(&(EGRESS.cleanup_policy() + &policy_for(&s, false)))
+                    .script(&(EGRESS.cleanup_firewall_only() + &policy_for(&s, false)))
                     .is_ok()
                 {
                     let _ = EGRESS.script(&EGRESS.release());

@@ -103,18 +103,43 @@ impl Egress {
     /// Removes owned firewall hooks, the rule and the table but leaves the device, for
     /// backends whose device belongs to a running process (the Clash TUN).
     pub fn cleanup_policy(&self) -> String {
-        self.cleanup_script(false)
+        self.cleanup_script(false, true)
+    }
+    /// Removes only owned iptables/ip6tables hooks and chains while keeping the routing
+    /// table and `ip rule` kill-switch armed across in-place policy reloads (preventing
+    /// `SO_MARK`-tagged helpers like WireGuard Remote DoH from leaking into `table main`).
+    pub fn cleanup_firewall_only(&self) -> String {
+        self.cleanup_script(false, false)
+    }
+    /// Arms `table {table}` (`unreachable default` + `default dev {iface}`) and its `ip rule`
+    /// before starting any `SO_MARK`-tagged helper process.
+    pub fn arm_table_killswitch(&self) -> String {
+        let (mark, table, iface) = (self.mark, self.table, self.iface);
+        format!(
+            "set -eu\n\
+             ip -4 route replace unreachable default metric 32760 table {table}\n\
+             ip -4 route replace default dev {iface} metric 10 table {table}\n\
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
+        )
     }
     // Literal script is never combined with unvalidated configuration or arbitrary shell hooks.
     pub fn cleanup(&self) -> String {
-        self.cleanup_script(true)
+        self.cleanup_script(true, true)
     }
-    fn cleanup_script(&self, with_link: bool) -> String {
+    fn cleanup_script(&self, with_link: bool, with_routing: bool) -> String {
         let (specs, mark, table) = (
             self.specs(true, &[0, 1, 2, 3, 4, 5, 6, 7]),
             self.mark,
             self.table,
         );
+        let routing = if with_routing {
+            format!(
+                "while ip -4 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done\n\
+                 ip -4 route flush table {table} 2>/dev/null || true\n"
+            )
+        } else {
+            String::new()
+        };
         let link = if with_link {
             format!("ip link del {} 2>/dev/null || true\n", self.iface)
         } else {
@@ -128,9 +153,7 @@ for spec in {specs}; do
  "$1" -w 2 -t "$2" -F "$4" 2>/dev/null || true
  "$1" -w 2 -t "$2" -X "$4" 2>/dev/null || true
 done
-while ip -4 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done
-ip -4 route flush table {table} 2>/dev/null || true
-{link}"#
+{routing}{link}"#
         )
     }
     fn selection(
@@ -164,7 +187,11 @@ ip -4 route flush table {table} 2>/dev/null || true
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         let mut out = String::from("set -eu\n");
         // Create unreachable fallback first: marked packets must never fall through to WAN.
-        out.push_str(&format!("ip -4 route replace unreachable default metric 32760 table {table}\nip -4 route replace default dev {iface} metric 10 table {table}\nip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"));
+        out.push_str(&format!(
+            "ip -4 route replace unreachable default metric 32760 table {table}\n\
+             ip -4 route replace default dev {iface} metric 10 table {table}\n\
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
+        ));
         out.push_str(&format!(
             "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -N \"$3\"; done\n",
             self.specs(false, &[0, 1, 2, 3, 4, 5, 6, 7])
@@ -197,6 +224,25 @@ ip -4 route flush table {table} 2>/dev/null || true
         // device the backend routes cannot reach the tailnet while Tailscale runs
         // beside it. Nothing matches while Tailscale is off or holds no route.
         out.push_str(&format!("iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\niptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"));
+        // Mark-independent MAC kill-switch: if a stock mangle rule wipes our fwmark (e.g. B31
+        // re-appending `mark_not_accel` after `{p}_MARK`) or short-circuits PREROUTING with
+        // ACCEPT, selected LAN clients still fail closed instead of leaking out WAN.
+        out.push_str(&format!(
+            "iptables -w 2 -A {p}_FWD ! -i br-lan -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o br-lan -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o {iface} -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o {TAILNET} -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -d 224.0.0.0/4 -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -d 255.255.255.255/32 -j RETURN\n"
+        ));
+        out.push_str(&self.selection(
+            mode,
+            macs,
+            "iptables",
+            "filter",
+            &format!("{p}_FWD"),
+            "REJECT",
+        ));
         out.push_str(&format!("ip6tables -w 2 -A {p}_V6 ! -i br-lan -j RETURN\nip6tables -w 2 -A {p}_V6 -o br-lan -j RETURN\nip6tables -w 2 -A {p}_DNS6 ! -i br-lan -j RETURN\n"));
         out.push_str(&self.selection(
             mode,
@@ -235,6 +281,31 @@ ip -4 route flush table {table} 2>/dev/null || true
         }
         for proto in ["tcp", "udp"] {
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REJECT\n"));
+        }
+        // Mark-independent IPv4 port-53 guard: selected LAN clients whose fwmark was wiped
+        // must not fall through to stock router dnsmasq either.
+        out.push_str(&format!(
+            "iptables -w 2 -A {p}_DNS4 ! -i br-lan -j RETURN\n"
+        ));
+        if mode == "all" {
+            for m in macs {
+                out.push_str(&format!(
+                    "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -j RETURN\n"
+                ));
+            }
+            for proto in ["tcp", "udp"] {
+                out.push_str(&format!(
+                    "iptables -w 2 -A {p}_DNS4 -p {proto} --dport 53 -j REJECT\n"
+                ));
+            }
+        } else {
+            for m in macs {
+                for proto in ["tcp", "udp"] {
+                    out.push_str(&format!(
+                        "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -p {proto} --dport 53 -j REJECT\n"
+                    ));
+                }
+            }
         }
         // Attach marking last, after all forwarding and DNS protection is ready.
         // Append `{p}_MARK` to the end of `mangle PREROUTING` so stock B31 rules like
@@ -352,7 +423,7 @@ for spec in {}; do
  set -- $spec
  "$1" -w 2 -t "$2" -C "$3" -j "$4" 2>/dev/null
 done
-iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ /-j OU(WG|CL|DNS|UP)_/) {{ bad = 1; exit }} if ($NF == c) seen = 1 }} END {{ exit (bad || !seen) }}'
+iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" -v p="{p}_" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ ("-j (" p "|OUDNS_|OUUP_)")) {{ bad = 1; exit }} if ($0 == "-A PREROUTING -j " c) seen = 1 }} END {{ exit (bad || !seen) }}'
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
 ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}'
 ip -4 route show table {table} | grep -q 'default dev {iface}'
@@ -439,10 +510,57 @@ mod tests {
              -A PREROUTING -j OUWG_MARK\n\
              -A PREROUTING -j mark_not_accel\n"
         ));
+        // Foreign backend mark chain after OUWG_MARK -> unhealthy (consistent with clash_diag).
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -j OUCL_MARK\n"
+        ));
+        // Conditional stray jump does not satisfy exact unconditional hook check.
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -i eth0 -j OUWG_MARK\n"
+        ));
         // Missing OUWG_MARK -> unhealthy.
         assert!(!check(
             "-P PREROUTING ACCEPT\n\
              -A PREROUTING -j mark_not_accel\n"
         ));
+    }
+
+    #[test]
+    fn policy_includes_mark_independent_mac_killswitch_and_dns4_guard() {
+        let all_script = SAMPLE.policy_with_dns(
+            "all",
+            &["aa:bb:cc:dd:ee:ff".into()],
+            DnsTarget::RedirectPort(6054),
+        );
+        assert!(all_script.contains("iptables -w 2 -A OUWG_FWD -o ou-wg0 -j RETURN"));
+        assert!(all_script.contains(
+            "iptables -w 2 -t filter -A OUWG_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
+        ));
+        assert!(all_script.contains("iptables -w 2 -t filter -A OUWG_FWD -j REJECT"));
+        assert!(all_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
+        ));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 53 -j REJECT"));
+
+        let sel_script = SAMPLE.policy_with_dns(
+            "selected",
+            &["aa:bb:cc:dd:ee:ff".into()],
+            DnsTarget::Dnat("10.0.0.1"),
+        );
+        assert!(sel_script.contains(
+            "iptables -w 2 -t filter -A OUWG_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j REJECT"
+        ));
+        assert!(sel_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -p udp --dport 53 -j REJECT"
+        ));
+        assert!(!sel_script.contains("iptables -w 2 -t filter -A OUWG_FWD -j REJECT\n"));
+
+        // `cleanup_firewall_only` preserves the routing table kill-switch across reloads.
+        let fw_only = SAMPLE.cleanup_firewall_only();
+        assert!(!fw_only.contains("ip -4 rule del"));
+        assert!(!fw_only.contains("ip -4 route flush"));
     }
 }

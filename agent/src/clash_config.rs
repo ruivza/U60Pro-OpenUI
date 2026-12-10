@@ -65,9 +65,9 @@ const DNS_SERVER_LISTS: &[&str] = &[
 const DNS_SERVER_POLICIES: &[&str] = &["nameserver-policy", "proxy-server-nameserver-policy"];
 const DEFAULT_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
 const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
-    "*.lan",
-    "*.local",
-    "*.home.arpa",
+    "+.lan",
+    "+.local",
+    "+.home.arpa",
     "+.ts.net",
     "+.tailscale.com",
     "+.ztedevice.com",

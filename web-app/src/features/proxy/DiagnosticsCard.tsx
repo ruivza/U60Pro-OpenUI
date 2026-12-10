@@ -111,7 +111,7 @@ function summary(c: ClashCheck, ctx: Context): string {
       const { missing = [], displaced = [], held, rejected, ipa_acceleration: ipa, rp_filter: rp } = c.data
       const facts: string[] = []
       if (missing.length) facts.push(t('Missing hooks: {chains}', { chains: missing.join(', ') }))
-      if (displaced.length) facts.push(t('Below firmware rules: {chains}', { chains: displaced.join(', ') }))
+      if (displaced.length) facts.push(t('Out of order with firmware rules: {chains}', { chains: displaced.join(', ') }))
       if (held) facts.push(t('Transition guard left in place'))
       if (rejected) facts.push(t('Kill switch rejected {n} packets', { n: rejected }))
       if (!facts.length) facts.push(t('All hooks in place'))
@@ -155,7 +155,7 @@ function hints(verdict: ClashVerdict, checks: ClashCheck[]): string[] {
   if (verdict === 'not_routed') {
     if (fw?.held) out.push(t('A switch was interrupted and left LAN forwarding blocked; turning Clash off and on again clears it.'))
     if (fw?.missing?.length) out.push(t('Clash firewall hooks are missing ({chains}); turning Clash off and on again reinstalls them.', { chains: fw.missing.join(', ') }))
-    if (fw?.displaced?.length) out.push(t('Firmware rules sit above the Clash hooks ({chains}); turning Clash off and on again puts the hooks first.', { chains: fw.displaced.join(', ') }))
+    if (fw?.displaced?.length) out.push(t('Firmware rules conflict with the Clash hook order ({chains}); turning Clash off and on again restores the hook positions.', { chains: fw.displaced.join(', ') }))
     if (route?.status === 'fail') out.push(t('Marked traffic from {client} is not routed into the TUN; check the ip rules below for one that matches first.', { client: route.data.client ?? '—' }))
     if (fw?.rejected) out.push(t('The kill switch rejected {n} packets: marked traffic that was not routed into the TUN.', { n: fw.rejected }))
   }

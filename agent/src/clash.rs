@@ -743,6 +743,15 @@ fn rejection(output: &str) -> String {
         .unwrap_or("");
     log_message(line).chars().take(300).collect()
 }
+/// Last `(lan_ip, tailscale_magicdns_routed)` snapshot written into `PROFILE` while managed
+/// Clash DNS is active, so the supervisor recomposes automatically on `br-lan` IP or
+/// Tailscale MagicDNS route changes.
+static COMPOSED_PRIVATE_DNS: Mutex<Option<(Option<String>, bool)>> = Mutex::new(None);
+
+fn current_private_dns_env() -> (Option<String>, bool) {
+    (dns_doh::lan_ip(), dns_doh::tailscale_magicdns_routed())
+}
+
 /// Composes `map` with the settings' options into `candidate` and checks it with
 /// `<core> -t`; a rejected candidate is removed.
 fn test_composed(
@@ -752,26 +761,32 @@ fn test_composed(
     map: &Mapping,
     s: &Settings,
 ) -> Result<(), String> {
+    let env = dns_doh::clash_managed().then(current_private_dns_env);
+    test_composed_with_env(core, home, candidate, map, s, env.as_ref())
+}
+
+fn test_composed_with_env(
+    core: &Path,
+    home: &Path,
+    candidate: &Path,
+    map: &Mapping,
+    s: &Settings,
+    env: Option<&(Option<String>, bool)>,
+) -> Result<(), String> {
     let managed = dns_doh::managed_clash_dns();
     let has_geosite =
         Path::new(GEODATA).join("GeoSite.dat").is_file() || home.join("GeoSite.dat").is_file();
-    let lan_dns = managed.as_ref().and_then(|_| dns_doh::lan_ip());
-    let tailscale_dns = managed.as_ref().and_then(|_| {
-        Path::new("/sys/class/net/tailscale0")
-            .exists()
-            .then_some("100.100.100.100")
-    });
+    let lan_dns = managed
+        .as_ref()
+        .and_then(|_| env.and_then(|(ip, _)| ip.as_deref()));
+    let tailscale_dns = managed
+        .as_ref()
+        .and_then(|_| env.and_then(|(_, ts)| ts.then_some("100.100.100.100")));
     storage::atomic_write(
         candidate,
         clash_config::compose(
             map,
-            &options(
-                s,
-                managed.as_ref(),
-                has_geosite,
-                lan_dns.as_deref(),
-                tailscale_dns,
-            ),
+            &options(s, managed.as_ref(), has_geosite, lan_dns, tailscale_dns),
         )
         .as_bytes(),
     )
@@ -796,11 +811,23 @@ fn write_profile(s: &Settings) -> Result<(), String> {
     let text = active_text(s)?;
     let mut map = clash_config::parse(&text)?;
     let candidate = Path::new(HOME).join(".config.candidate.yaml");
+    let env = dns_doh::clash_managed().then(current_private_dns_env);
     if clash_cfopt::rewrite(&mut map) {
-        match test_composed(Path::new(MIHOMO), Path::new(HOME), &candidate, &map, s) {
+        match test_composed_with_env(
+            Path::new(MIHOMO),
+            Path::new(HOME),
+            &candidate,
+            &map,
+            s,
+            env.as_ref(),
+        ) {
             Ok(()) => {
-                return fs::rename(&candidate, PROFILE)
-                    .map_err(|_| "Cannot install Clash profile".into())
+                fs::rename(&candidate, PROFILE)
+                    .map_err(|_| "Cannot install Clash profile".to_string())?;
+                *COMPOSED_PRIVATE_DNS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = env;
+                return Ok(());
             }
             Err(e) => {
                 clash_cfopt::rejected(&e);
@@ -808,8 +835,19 @@ fn write_profile(s: &Settings) -> Result<(), String> {
             }
         }
     }
-    test_composed(Path::new(MIHOMO), Path::new(HOME), &candidate, &map, s)?;
-    fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".into())
+    test_composed_with_env(
+        Path::new(MIHOMO),
+        Path::new(HOME),
+        &candidate,
+        &map,
+        s,
+        env.as_ref(),
+    )?;
+    fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".to_string())?;
+    *COMPOSED_PRIVATE_DNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = env;
+    Ok(())
 }
 /// Rewrites the running profile from saved settings and reloads the core, as a refresh
 /// of the active subscription does; for the Cloudflare optimizer.
@@ -1586,6 +1624,29 @@ pub fn start() {
                         } else {
                             retry_at = Instant::now() + backoff;
                             backoff = (backoff * 2).min(Duration::from_secs(300));
+                        }
+                    } else if s.enabled && core_running() && dns_doh::clash_managed() {
+                        // Automatically recompose & hot-reload managed Clash DNS if `br-lan` IP
+                        // or Tailscale MagicDNS routing changed after startup.
+                        let now_env = current_private_dns_env();
+                        let stale = COMPOSED_PRIVATE_DNS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            != Some(&now_env);
+                        if stale && Instant::now() >= retry_at {
+                            if let Err(e) = write_profile(&s).and_then(|()| {
+                                ctl(
+                                    "PUT",
+                                    "/configs?force=true",
+                                    Some(&json!({"path":"","payload":""})),
+                                    60,
+                                )
+                                .map(|_| ())
+                            }) {
+                                log_line(&format!("openui: managed DNS env reload failed: {e}"));
+                                retry_at = Instant::now() + Duration::from_secs(15);
+                            }
                         }
                     } else if !s.enabled
                         && ((first && EGRESS.owned()) || (tick.is_multiple_of(6) && EGRESS.held()))

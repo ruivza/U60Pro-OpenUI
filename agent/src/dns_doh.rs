@@ -552,6 +552,23 @@ pub(crate) fn wake() {
     WAKE.1.notify_all();
 }
 
+fn wake_pending() -> bool {
+    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sleeps up to `dur`, returning `true` immediately when `wake()` has been signaled.
+fn wait_for_wake(dur: Duration) -> bool {
+    let (lock, cvar) = &WAKE;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cvar
+        .wait_timeout(guard, dur)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
 // ---------- SmartDNS config rendering ----------
 
 fn smartdns_server_line(url: &str, group: &str, mark: u32) -> Result<String, String> {
@@ -692,6 +709,7 @@ pub(crate) struct FirewallPlan<'a> {
     pub ipv6_block: bool,
     pub intercept_all_lan: bool,
     pub lan_ip: Option<&'a str>,
+    pub tailscale_magicdns: bool,
 }
 
 /// Builds a pure runtime iptables/ip6tables script that only touches `OUDNS_*` chains.
@@ -739,9 +757,23 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
         out.push_str(&format!(
             "iptables -w 2 -t nat -A {p}_OUT -m mark --mark {BYPASS_MARK}/{BYPASS_MARK} -j RETURN\n\
              iptables -w 2 -t nat -A {p}_OUT -m mark --mark {WG_MARK}/{WG_MARK} -j RETURN\n\
-             iptables -w 2 -t nat -A {p}_OUT -m mark --mark {TS_MARK} -j RETURN\n\
-             iptables -w 2 -t nat -A {p}_OUT -d 100.100.100.100/32 -j RETURN\n"
+             iptables -w 2 -t nat -A {p}_OUT -m mark --mark {TS_MARK} -j RETURN\n"
         ));
+        // Only exempt Tailscale MagicDNS (100.100.100.100) when the kernel actually routes
+        // it into `tailscale0`; otherwise 100.64/10 falls into carrier CGNAT WAN unencrypted.
+        if plan.tailscale_magicdns {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_OUT -d 100.100.100.100/32 -j RETURN\n"
+            ));
+        }
+        // Let router-originated queries aimed explicitly at the router's `br-lan` dnsmasq
+        // listener (e.g. Clash managed private domains `<lan_ip>#DIRECT`) reach stock dnsmasq;
+        // any upstream WAN query dnsmasq forwards still hits `OUDNS_OUT` and is encrypted.
+        if let Some(ip) = plan.lan_ip {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_OUT -d {ip}/32 -j RETURN\n"
+            ));
+        }
         for proto in ["udp", "tcp"] {
             out.push_str(&format!(
                 "iptables -w 2 -t nat -A {p}_OUT -p {proto} --dport 53 -j REDIRECT --to-ports {LOCAL_PORT}\n"
@@ -928,9 +960,15 @@ fn udp_probe(port: u16, domain: &str, timeout: Duration) -> Result<(u64, Vec<Ipv
     Ok((started.elapsed().as_millis() as u64, ips))
 }
 
-fn probe_local_port(timeout: Duration) -> Result<(u64, Vec<Ipv4Addr>), String> {
+fn probe_local_port(
+    timeout: Duration,
+    abort_on_wake: bool,
+) -> Result<(u64, Vec<Ipv4Addr>), String> {
     let mut last_err = String::from("Local DoH probe failed");
     for domain in PROBE_DOMAINS {
+        if abort_on_wake && wake_pending() {
+            return Err("Probe interrupted by configuration update".into());
+        }
         match udp_probe(LOCAL_PROBE_PORT, domain, timeout) {
             Ok(res) => return Ok(res),
             Err(e) => last_err = e,
@@ -956,20 +994,60 @@ fn url_host_is_ip(url: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok()
 }
 
-fn has_ip_upstream(servers: &[String]) -> bool {
-    servers.iter().any(|u| url_host_is_ip(u))
+fn has_domain_upstream(servers: &[String]) -> bool {
+    servers.iter().any(|u| !url_host_is_ip(u))
 }
 
 fn probe_local_with_warmup(
     timeout: Duration,
-    domain_only_cold_start: bool,
+    enable_warmup: bool,
+    abort_on_wake: bool,
 ) -> Result<(u64, Vec<Ipv4Addr>), String> {
-    if !domain_only_cold_start {
-        return probe_local_port(timeout);
+    if !enable_warmup {
+        return probe_local_port(timeout, abort_on_wake);
     }
     let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
     loop {
-        match probe_local_port(timeout) {
+        let now = Instant::now();
+        if abort_on_wake && wake_pending() {
+            return Err("Probe interrupted by configuration update".into());
+        }
+        let step_timeout = deadline
+            .saturating_duration_since(now)
+            .min(timeout)
+            .max(Duration::from_millis(500));
+        match probe_local_port(step_timeout, abort_on_wake) {
+            Ok(res) => return Ok(res),
+            Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
+                if abort_on_wake {
+                    if wait_for_wake(DOMAIN_COLD_START_POLL) {
+                        return Err("Probe interrupted by configuration update".into());
+                    }
+                } else {
+                    std::thread::sleep(DOMAIN_COLD_START_POLL);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn udp_probe_with_warmup(
+    port: u16,
+    domain: &str,
+    timeout: Duration,
+    enable_warmup: bool,
+) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    if !enable_warmup {
+        return udp_probe(port, domain, timeout);
+    }
+    let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
+    loop {
+        let step_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(timeout)
+            .max(Duration::from_millis(500));
+        match udp_probe(port, domain, step_timeout) {
             Ok(res) => return Ok(res),
             Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
                 std::thread::sleep(DOMAIN_COLD_START_POLL);
@@ -979,8 +1057,8 @@ fn probe_local_with_warmup(
     }
 }
 
-/// Installs a minimal seccomp-BPF filter on the SmartDNS child process that rejects
-/// `setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, ...)` with `ENOPROTOOPT`.
+/// Installs a minimal 10-instruction seccomp-BPF filter on the SmartDNS child process that
+/// rejects `setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, ...)` with `ENOPROTOOPT`.
 ///
 /// SmartDNS Release48.5 unconditionally enables client-side TCP Fast Open on every
 /// TCP/TLS/HTTPS upstream socket, and ZTE B31 ships with `tcp_fastopen=1` and
@@ -988,11 +1066,13 @@ fn probe_local_with_warmup(
 /// TFO SYN packets for ~6 s, colliding with SmartDNS's 6 s connect timeout and causing
 /// intermittent `RCODE 2` failures. Rejecting `TCP_FASTOPEN_CONNECT` per-process makes
 /// SmartDNS fall back cleanly to standard TCP handshakes without mutating global sysctl.
+/// Only the low 32 bits of `args[1]` (`level`) and `args[2]` (`optname`) are checked to
+/// match the Linux kernel's `SYSCALL_DEFINE5(setsockopt, int, int, int, ...)` truncation.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-fn install_disable_tfo_seccomp() -> bool {
+fn install_disable_tfo_seccomp() -> Result<(), i32> {
     #[repr(C)]
     struct SockFilter {
         code: u16,
@@ -1021,11 +1101,9 @@ fn install_disable_tfo_seccomp() -> bool {
 
     const OFF_NR: u32 = 0;
     const OFF_ARCH: u32 = 4;
-    // `struct seccomp_data`: args[1] (level) at +24, args[2] (optname) at +32 (little-endian).
+    // `struct seccomp_data`: low 32 bits of `args[1]` (level) at +24, `args[2]` (optname) at +32.
     const OFF_ARG1_LO: u32 = 24;
-    const OFF_ARG1_HI: u32 = 28;
     const OFF_ARG2_LO: u32 = 32;
-    const OFF_ARG2_HI: u32 = 36;
 
     let nr_setsockopt = libc::SYS_setsockopt as u32;
     let sol_tcp = libc::IPPROTO_TCP as u32;
@@ -1041,7 +1119,7 @@ fn install_disable_tfo_seccomp() -> bool {
         SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
-            jf: 11,
+            jf: 7,
             k: AUDIT_ARCH,
         },
         SockFilter {
@@ -1053,7 +1131,7 @@ fn install_disable_tfo_seccomp() -> bool {
         SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
-            jf: 9,
+            jf: 5,
             k: nr_setsockopt,
         },
         SockFilter {
@@ -1065,20 +1143,8 @@ fn install_disable_tfo_seccomp() -> bool {
         SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
-            jf: 7,
+            jf: 3,
             k: sol_tcp,
-        },
-        SockFilter {
-            code: BPF_LD_W_ABS,
-            jt: 0,
-            jf: 0,
-            k: OFF_ARG1_HI,
-        },
-        SockFilter {
-            code: BPF_JMP_JEQ_K,
-            jt: 0,
-            jf: 5,
-            k: 0,
         },
         SockFilter {
             code: BPF_LD_W_ABS,
@@ -1089,20 +1155,8 @@ fn install_disable_tfo_seccomp() -> bool {
         SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: 0,
-            jf: 3,
-            k: TCP_FASTOPEN_CONNECT,
-        },
-        SockFilter {
-            code: BPF_LD_W_ABS,
-            jt: 0,
-            jf: 0,
-            k: OFF_ARG2_HI,
-        },
-        SockFilter {
-            code: BPF_JMP_JEQ_K,
-            jt: 0,
             jf: 1,
-            k: 0,
+            k: TCP_FASTOPEN_CONNECT,
         },
         SockFilter {
             code: BPF_RET_K,
@@ -1121,7 +1175,6 @@ fn install_disable_tfo_seccomp() -> bool {
         len: filter.len() as u16,
         filter: filter.as_ptr(),
     };
-    // Best-effort: kernels without CONFIG_SECCOMP_FILTER return EINVAL and continue normally.
     unsafe {
         if libc::prctl(
             libc::PR_SET_NO_NEW_PRIVS,
@@ -1129,26 +1182,30 @@ fn install_disable_tfo_seccomp() -> bool {
             0 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
-        ) == 0
+        ) != 0
         {
-            return libc::prctl(
-                libc::PR_SET_SECCOMP,
-                SECCOMP_MODE_FILTER,
-                (&prog as *const SockFprog) as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            ) == 0;
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+        }
+        if libc::prctl(
+            libc::PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            (&prog as *const SockFprog) as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
         }
     }
-    false
+    Ok(())
 }
 
 #[cfg(not(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 )))]
-fn install_disable_tfo_seccomp() -> bool {
-    false
+fn install_disable_tfo_seccomp() -> Result<(), i32> {
+    Err(libc::ENOSYS)
 }
 
 // ---------- Process management ----------
@@ -1244,12 +1301,19 @@ fn start_smartdns(
     // with stack-allocated structs before `execve`.
     unsafe {
         cmd.pre_exec(|| {
-            install_disable_tfo_seccomp();
+            let _ = install_disable_tfo_seccomp();
             Ok(())
         });
     }
     let child = cmd.spawn().map_err(|_| "Cannot start SmartDNS")?;
-    let _ = storage::atomic_write(Path::new(pidfile), child.id().to_string().as_bytes());
+    let pid = child.id();
+    if !fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
+        s.lines()
+            .any(|l| l.starts_with("Seccomp:") && l.trim_end().ends_with('2'))
+    }) {
+        eprintln!("[dns_doh] warning: SmartDNS (pid {pid}) started without seccomp TFO filter");
+    }
+    let _ = storage::atomic_write(Path::new(pidfile), pid.to_string().as_bytes());
     *slot = Some(Proc {
         child,
         conf_text,
@@ -1320,6 +1384,13 @@ pub(crate) fn lan_ip() -> Option<String> {
     })
 }
 
+/// True only when the kernel actually routes Tailscale MagicDNS (`100.100.100.100`) into
+/// `tailscale0` (not merely when an idle `tailscale0` interface exists with empty table 52).
+pub(crate) fn tailscale_magicdns_routed() -> bool {
+    egress::run("ip", &["-4", "route", "get", "100.100.100.100"])
+        .is_ok_and(|out| out.contains("dev tailscale0"))
+}
+
 /// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 6054).
 /// Called by `wireguard.rs` BEFORE attaching `OUWG_DNS` and on WireGuard disable.
 /// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 6054`.
@@ -1349,7 +1420,24 @@ pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String
     let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
     let res = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT);
     match res {
-        Ok(_) => {
+        Ok(restarted) => {
+            // If `:6054` just started with domain-based remote upstreams, wait out SmartDNS's
+            // brief immediate `RCODE 2` (`pending_server`) window without stalling offline peers.
+            if restarted && has_domain_upstream(&s.remote_servers) {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    match udp_probe(
+                        WG_REMOTE_PORT,
+                        REMOTE_PROBE_DOMAIN,
+                        Duration::from_millis(300),
+                    ) {
+                        Err(e) if e.contains("RCODE 2") => {
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        _ => break,
+                    }
+                }
+            }
             RUNTIME_STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1385,6 +1473,7 @@ struct PlanKey {
     ipv6_block: bool,
     intercept_all_lan: bool,
     lan_ip: Option<String>,
+    tailscale_magicdns: bool,
 }
 
 struct SupervisorState {
@@ -1481,14 +1570,14 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             s
         }
         Err(e) => {
-            // Fail-open on corrupt persisted config: withdraw rules & stop Local SmartDNS once,
-            // then avoid re-running cleanup shells on every 5 s tick while surfacing the error.
+            // Fail-open on corrupt persisted config: withdraw interception rules FIRST, then
+            // stop Local SmartDNS once so DNS never blackholes against a dead `:6053`.
             if !sup.config_error_cleaned || sup.last_plan.is_some() {
+                let _ = egress::script("DNS DoH", &firewall_cleanup_script());
                 {
                     let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
                     stop_proc(&mut slot, LOCAL_PID);
                 }
-                let _ = egress::script("DNS DoH", &firewall_cleanup_script());
                 sup.config_error_cleaned = true;
             }
             sup.last_plan = None;
@@ -1530,6 +1619,31 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             Err(e) => local_error = Some(e),
         }
     } else {
+        // Detach Local DoH interception hooks BEFORE killing SmartDNS `:6053` so host/LAN
+        // DNS never blackholes against a dead port during disable or recovery.
+        if sup
+            .last_plan
+            .as_ref()
+            .is_some_and(|p| p.lan_active || p.host_active || p.ipv6_block)
+        {
+            let wg_still_up = wg_remote_running();
+            let withdraw = if wg_still_up {
+                firewall_apply_script(FirewallPlan {
+                    local_port_open: false,
+                    wg_port_open: true,
+                    lan_active: false,
+                    host_active: false,
+                    ipv6_block: false,
+                    intercept_all_lan: s.intercept_all_lan_dns,
+                    lan_ip: None,
+                    tailscale_magicdns: false,
+                })
+            } else {
+                firewall_cleanup_script()
+            };
+            let _ = egress::script("DNS DoH", &withdraw);
+            sup.last_plan = None;
+        }
         let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
         stop_proc(&mut slot, LOCAL_PID);
         if s.enabled && !installed {
@@ -1552,10 +1666,6 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     }
     let wg_up = wg_remote_running();
 
-    let clock_ok = clock_sync::clock_plausible();
-    let ts_exit = tailscale::exit_node_active();
-    let portal = wifi_uplink::portal_active();
-
     let now = Instant::now();
     let local_healthy = if local_up {
         if should_run_probe(
@@ -1567,11 +1677,16 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             HEALTHY_PROBE_EVERY,
         ) {
             sup.last_probe = Some(now);
-            let domain_only_cold_start = local_restarted && !has_ip_upstream(&s.local_servers);
-            if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, domain_only_cold_start).is_ok() {
+            let warmup = local_restarted && has_domain_upstream(&s.local_servers);
+            if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, true).is_ok() {
                 sup.consecutive_fails = 0;
                 true
             } else {
+                if wake_pending() {
+                    // Interrupted by a newer settings update; skip stale firewall apply and
+                    // immediately reconcile the latest state on the next loop pass.
+                    return;
+                }
                 sup.consecutive_fails = sup.consecutive_fails.saturating_add(1);
                 // Fail-open after 2 consecutive probe failures (~5–10 s), or never attach initially.
                 sup.consecutive_fails < 2 && LOCAL_ACTIVE.load(Ordering::SeqCst)
@@ -1584,7 +1699,17 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         sup.last_probe = None;
         false
     };
+    // Abort before applying hooks if a settings/state update arrived while probing,
+    // so an older snapshot can never re-attach `OUDNS_*` after the user disabled Local DoH.
+    if wake_pending() || load().is_ok_and(|cur| cur.revision != s.revision) {
+        return;
+    }
     sup.last_healthy = local_healthy;
+
+    // Re-sample dynamic gates after the probe so transitions during warmup take effect immediately.
+    let clock_ok = clock_sync::clock_plausible();
+    let ts_exit = tailscale::exit_node_active();
+    let portal = wifi_uplink::portal_active();
 
     let suppressed_reason = if !s.enabled {
         None
@@ -1603,7 +1728,9 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     };
 
     let base_active = s.enabled && local_up && local_healthy && !ts_exit && !portal && clock_ok;
-    let current_lan_ip = if base_active && !s.intercept_all_lan_dns {
+    // Discover `br-lan` IP whenever router-only LAN mode OR host interception needs it
+    // (host `OUDNS_OUT` exempts `-d <lan_ip>/32` so Clash managed private DNS reaches dnsmasq).
+    let current_lan_ip = if base_active && (!s.intercept_all_lan_dns || s.intercept_host_dns) {
         lan_ip()
     } else {
         None
@@ -1619,6 +1746,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     };
     let host_active = base_active && s.intercept_host_dns;
     let ipv6_block = lan_active && s.block_lan_ipv6_dns;
+    let tailscale_magicdns = host_active && tailscale_magicdns_routed();
 
     let key = PlanKey {
         local_up,
@@ -1628,6 +1756,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         ipv6_block,
         intercept_all_lan: s.intercept_all_lan_dns,
         lan_ip: current_lan_ip.clone(),
+        tailscale_magicdns,
     };
     let plan = FirewallPlan {
         local_port_open: local_up,
@@ -1637,6 +1766,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         ipv6_block,
         intercept_all_lan: s.intercept_all_lan_dns,
         lan_ip: current_lan_ip.as_deref(),
+        tailscale_magicdns,
     };
 
     let mut need_apply = sup.last_plan.as_ref() != Some(&key);
@@ -1866,12 +1996,14 @@ pub fn test() -> (u16, Value) {
         Err(e) => return (500, json!({"ok": false, "error": e})),
     };
     let local = {
-        let running = {
+        let running_uptime = {
             let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
-            proc_alive(&mut slot).is_some()
+            proc_alive(&mut slot).map(|(_, up)| up)
         };
-        if running {
-            match probe_local_port(LOCAL_PROBE_TIMEOUT) {
+        if let Some(uptime) = running_uptime {
+            let warmup =
+                uptime < DOMAIN_COLD_START_GRACE.as_secs() && has_domain_upstream(&s.local_servers);
+            match probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, false) {
                 Ok((ms, ips)) => json!({
                     "ok": true,
                     "via": "smartdns-local",
@@ -1929,8 +2061,19 @@ pub fn test() -> (u16, Value) {
         }
     };
 
-    let remote = if wg_remote_running() {
-        match udp_probe(WG_REMOTE_PORT, REMOTE_PROBE_DOMAIN, Duration::from_secs(5)) {
+    let wg_uptime = {
+        let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        proc_alive(&mut slot).map(|(_, up)| up)
+    };
+    let remote = if let Some(uptime) = wg_uptime {
+        let warmup =
+            uptime < DOMAIN_COLD_START_GRACE.as_secs() && has_domain_upstream(&s.remote_servers);
+        match udp_probe_with_warmup(
+            WG_REMOTE_PORT,
+            REMOTE_PROBE_DOMAIN,
+            Duration::from_secs(5),
+            warmup,
+        ) {
             Ok((ms, ips)) => json!({
                 "ok": true,
                 "via": "smartdns-wireguard",
@@ -2126,6 +2269,7 @@ mod tests {
             ipv6_block: true,
             intercept_all_lan: true,
             lan_ip: Some("192.168.0.1"),
+            tailscale_magicdns: true,
         });
         assert!(script.contains("OUDNS_IN ! -i br-lan -p udp --dport 6053 -j DROP"));
         assert!(script.contains(
@@ -2136,8 +2280,24 @@ mod tests {
         assert!(script.contains("OUDNS_OUT -m mark --mark 0x40000000/0x40000000 -j RETURN"));
         assert!(script.contains("OUDNS_OUT -m mark --mark 0x80000/0xff0000 -j RETURN"));
         assert!(script.contains("OUDNS_OUT -d 100.100.100.100/32 -j RETURN"));
+        assert!(script.contains("OUDNS_OUT -d 192.168.0.1/32 -j RETURN"));
         assert!(script.contains("OUDNS_DNS6 -i br-lan -p udp --dport 53 -j REJECT"));
         assert!(script.contains("OUDNS_V6DNS -i br-lan ! -o br-lan -p tcp --dport 53 -j REJECT"));
+
+        // When Tailscale MagicDNS is NOT routed into tailscale0, 100.100.100.100 must NOT
+        // be exempted from OUDNS_OUT (avoids plaintext carrier CGNAT leaks).
+        let no_ts = firewall_apply_script(FirewallPlan {
+            local_port_open: true,
+            wg_port_open: false,
+            lan_active: true,
+            host_active: true,
+            ipv6_block: false,
+            intercept_all_lan: true,
+            lan_ip: Some("192.168.0.1"),
+            tailscale_magicdns: false,
+        });
+        assert!(!no_ts.contains("100.100.100.100"));
+        assert!(no_ts.contains("OUDNS_OUT -d 192.168.0.1/32 -j RETURN"));
 
         // Router-only LAN interception mode restricts destination to LAN IP.
         let router_only = firewall_apply_script(FirewallPlan {
@@ -2148,6 +2308,7 @@ mod tests {
             ipv6_block: false,
             intercept_all_lan: false,
             lan_ip: Some("192.168.0.1"),
+            tailscale_magicdns: false,
         });
         assert!(
             router_only.contains("-d 192.168.0.1/32 -p udp --dport 53 -j REDIRECT --to-ports 6053")
@@ -2163,6 +2324,7 @@ mod tests {
             ipv6_block: false,
             intercept_all_lan: false,
             lan_ip: None,
+            tailscale_magicdns: false,
         });
         assert!(!missing_ip.contains("OUDNS_LAN -i br-lan"));
         assert!(!missing_ip.contains("-I PREROUTING 1 -j OUDNS_LAN"));
@@ -2345,11 +2507,16 @@ mod tests {
         assert!(url_host_is_ip("https://[2606:4700:4700::1111]/dns-query"));
         assert!(!url_host_is_ip("https://cloudflare-dns.com/dns-query"));
         assert!(!url_host_is_ip("tls://dns.quad9.net:853"));
-        assert!(!has_ip_upstream(&[
+        assert!(!has_domain_upstream(&[
+            "https://1.1.1.1/dns-query".into(),
+            "https://223.5.5.5/dns-query".into(),
+        ]));
+        assert!(has_domain_upstream(&[
             "https://cloudflare-dns.com/dns-query".into(),
             "https://dns.alidns.com/dns-query".into(),
         ]));
-        assert!(has_ip_upstream(&[
+        // Mixed IP + domain list still enables warmup so a failing IP upstream doesn't break startup.
+        assert!(has_domain_upstream(&[
             "https://cloudflare-dns.com/dns-query".into(),
             "https://1.1.1.1/dns-query".into(),
         ]));
@@ -2360,73 +2527,119 @@ mod tests {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[test]
-    fn seccomp_filter_blocks_only_tcp_fastopen_connect() {
+    fn seccomp_child_probe() {
+        if std::env::var_os("OPENUI_SECCOMP_TEST_CHILD").is_none() {
+            return;
+        }
         const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
-        // SAFETY: child only calls async-signal-safe POSIX syscalls and `_exit`.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            if !install_disable_tfo_seccomp() {
-                // Skip assertion gracefully only if kernel/container disallows seccomp.
-                unsafe { libc::_exit(77) };
-            }
-            unsafe {
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-                if fd < 0 {
-                    libc::_exit(10);
-                }
-                let one: libc::c_int = 1;
-                let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                let r_tfo = libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    TCP_FASTOPEN_CONNECT,
-                    (&one as *const libc::c_int).cast(),
-                    sz,
-                );
-                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if r_tfo != -1 {
-                    libc::_exit(11);
-                }
-                if err != libc::ENOPROTOOPT {
-                    libc::_exit(12);
-                }
-                if libc::setsockopt(
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "socket failed");
+            let one: libc::c_int = 1;
+            let sz = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // Standard call must fail with ENOPROTOOPT.
+            let r_tfo = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_FASTOPEN_CONNECT,
+                (&one as *const libc::c_int).cast(),
+                sz,
+            );
+            assert_eq!(r_tfo, -1, "TCP_FASTOPEN_CONNECT should be rejected");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOPROTOOPT)
+            );
+            // Dirty upper 32 bits in level/optname must ALSO be rejected (matches kernel int truncation).
+            let dirty_level: libc::c_ulong = (1u64 << 32) | (libc::IPPROTO_TCP as u64);
+            let dirty_opt: libc::c_ulong = (1u64 << 32) | (TCP_FASTOPEN_CONNECT as u64);
+            let r_dirty = libc::syscall(
+                libc::SYS_setsockopt,
+                fd as libc::c_ulong,
+                dirty_level,
+                dirty_opt,
+                (&one as *const libc::c_int) as libc::c_ulong,
+                sz as libc::c_ulong,
+            );
+            assert_eq!(
+                r_dirty, -1,
+                "dirty-upper-32-bit TFO should also be rejected"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOPROTOOPT)
+            );
+            // Unrelated TCP and socket options must continue succeeding.
+            assert_eq!(
+                libc::setsockopt(
                     fd,
                     libc::IPPROTO_TCP,
                     libc::TCP_NODELAY,
                     (&one as *const libc::c_int).cast(),
                     sz,
-                ) != 0
-                {
-                    libc::_exit(13);
-                }
-                if libc::setsockopt(
+                ),
+                0
+            );
+            assert_eq!(
+                libc::setsockopt(
                     fd,
                     libc::SOL_SOCKET,
                     libc::SO_REUSEADDR,
                     (&one as *const libc::c_int).cast(),
                     sz,
-                ) != 0
-                {
-                    libc::_exit(14);
-                }
-                libc::close(fd);
-                libc::_exit(0);
-            }
+                ),
+                0
+            );
+            libc::close(fd);
         }
-        let mut status: libc::c_int = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-        assert_eq!(waited, pid);
-        assert!(
-            libc::WIFEXITED(status),
-            "child terminated abnormally: {status}"
-        );
-        let code = libc::WEXITSTATUS(status);
-        assert!(
-            code == 0 || code == 77,
-            "seccomp TFO filter child failed with exit code {code}"
-        );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn seccomp_filter_blocks_only_tcp_fastopen_connect() {
+        // Only skip if this kernel has no CONFIG_SECCOMP at all (PR_GET_SECCOMP == -1/EINVAL).
+        let seccomp_supported = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } >= 0;
+        if !seccomp_supported {
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "dns_doh::tests::seccomp_child_probe",
+            "--nocapture",
+        ])
+        .env("OPENUI_SECCOMP_TEST_CHILD", "1");
+        // Exercise the exact `Command::pre_exec` path used by `start_smartdns()` without raw fork()
+        // or heap allocation in the child. Fails loudly on EINVAL/EFAULT from a broken BPF filter;
+        // only EACCES/EPERM is treated as container sandbox refusal.
+        unsafe {
+            cmd.pre_exec(|| {
+                install_disable_tfo_seccomp().map_err(std::io::Error::from_raw_os_error)
+            });
+        }
+        match cmd.output() {
+            Ok(out) => {
+                assert!(
+                    out.status.success(),
+                    "seccomp child probe failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(code) if code == libc::EACCES || code == libc::EPERM
+                ) =>
+            {
+                // Container policy disallows nested seccomp; do not mask BPF EINVAL errors.
+            }
+            Err(e) => panic!("seccomp filter installation failed: {e}"),
+        }
     }
 
     #[test]
@@ -2442,6 +2655,7 @@ mod tests {
                 ipv6_block: true,
                 intercept_all_lan: true,
                 lan_ip: Some("192.0.2.1"),
+                tailscale_magicdns: true,
             });
             let apply_router_only = firewall_apply_script(FirewallPlan {
                 local_port_open: true,
@@ -2451,6 +2665,7 @@ mod tests {
                 ipv6_block: true,
                 intercept_all_lan: false,
                 lan_ip: Some("192.0.2.1"),
+                tailscale_magicdns: true,
             });
             fs::write(p.join("apply-full.sh"), apply_full).unwrap();
             fs::write(p.join("apply-router-only.sh"), apply_router_only).unwrap();
@@ -2465,6 +2680,7 @@ mod tests {
                     ipv6_block: true,
                     intercept_all_lan: true,
                     lan_ip: Some("192.0.2.1"),
+                    tailscale_magicdns: true,
                 }),
             )
             .unwrap();

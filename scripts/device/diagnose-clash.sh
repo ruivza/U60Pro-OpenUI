@@ -84,7 +84,7 @@ fi
 
 section hooks
 for spec in mangle:PREROUTING nat:PREROUTING filter:FORWARD filter:INPUT nat:POSTROUTING; do
- echo "${spec}:"; iptables -w 2 -t "${spec%%:*}" -S "${spec#*:}" 2>&1 | head -6 | mask
+ echo "${spec}:"; iptables -w 2 -t "${spec%%:*}" -S "${spec#*:}" 2>&1 | head -20 | mask
 done
 echo "transition guard: $(iptables -w 2 -S FORWARD 2>/dev/null | grep -c '_HOLD')"
 echo "other mark writers in mangle:"
