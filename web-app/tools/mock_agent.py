@@ -1130,7 +1130,108 @@ def usb_lan_set(body):
     return usb_lan()
 
 
+DNS_DOH = {
+    "revision": 0,
+    "enabled": False,
+    "local_servers": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"],
+    "remote_servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+    "bootstrap_servers": ["223.5.5.5", "119.29.29.29"],
+    "clash_dns_policy": "profile",
+    "intercept_all_lan_dns": True,
+    "intercept_host_dns": True,
+    "block_lan_ipv6_dns": True,
+    "wireguard_remote_doh": False,
+    "extra_fake_ip_filter": [],
+}
+
+
+def dns_doh_status():
+    s = DNS_DOH
+    clash_on = bool(STATE["clash"]["enabled"] and STATE["clash"]["running"])
+    wg_on = bool(STATE["wireguard"]["enabled"])
+    ts_exit = bool(TS["enabled"] and TS.get("exit_node"))
+    local_on = bool(s["enabled"])
+    wg_doh_on = bool(s["wireguard_remote_doh"] and wg_on)
+    return {
+        **s,
+        "installed": True,
+        "version": "smartdns 1.2026.11.20-0147",
+        "local_port": 6053,
+        "wg_remote_port": 6054,
+        "local_running": local_on,
+        "local_pid": 4120 if local_on else None,
+        "local_uptime": 3600 if local_on else 0,
+        "local_memory_kib": 6540 if local_on else 0,
+        "local_healthy": local_on,
+        "local_active": local_on and not ts_exit,
+        "host_active": local_on and not ts_exit and bool(s["intercept_host_dns"]),
+        "ipv6_blocked": local_on and not ts_exit and bool(s["block_lan_ipv6_dns"]),
+        "suppressed_reason": "tailscale_exit_node" if (local_on and ts_exit) else None,
+        "wg_remote_running": wg_doh_on,
+        "wg_remote_pid": 4121 if wg_doh_on else None,
+        "wg_remote_memory_kib": 5200 if wg_doh_on else 0,
+        "wg_remote_active": wg_doh_on,
+        "wg_remote_error": None,
+        "clash_managed_active": s["clash_dns_policy"] == "managed" and clash_on,
+        "clash_proxy_mode": STATE["clash"].get("proxy_mode", "rule"),
+        "active_backend": "tailscale" if ts_exit else ("wireguard" if wg_on else ("clash" if clash_on else "off")),
+        "clock_plausible": True,
+        "error": None,
+    }
+
+
+def dns_doh_set(body):
+    if body.get("expected_revision") != DNS_DOH["revision"]:
+        raise Stale("Configuration changed; refresh before saving")
+    for k in ("local_servers", "remote_servers"):
+        if k in body:
+            vals = body[k]
+            if not isinstance(vals, list) or not (1 <= len(vals) <= 6) or any(
+                not isinstance(u, str) or not u.startswith(("https://", "h3://", "tls://", "quic://")) for u in vals
+            ):
+                raise ValueError("Encrypted DNS server must start with https://, h3://, tls://, or quic://")
+            DNS_DOH[k] = vals
+    if "bootstrap_servers" in body:
+        vals = body["bootstrap_servers"]
+        if not isinstance(vals, list) or not (1 <= len(vals) <= 4):
+            raise ValueError("Bootstrap DNS requires 1–4 IPv4 addresses")
+        DNS_DOH["bootstrap_servers"] = vals
+    if "clash_dns_policy" in body:
+        if body["clash_dns_policy"] not in ("profile", "managed"):
+            raise ValueError("Clash DNS policy must be 'profile' or 'managed'")
+        DNS_DOH["clash_dns_policy"] = body["clash_dns_policy"]
+    for k in ("enabled", "intercept_all_lan_dns", "intercept_host_dns", "block_lan_ipv6_dns", "wireguard_remote_doh"):
+        if k in body:
+            if not isinstance(body[k], bool):
+                raise ValueError("Invalid DNS DoH request")
+            DNS_DOH[k] = body[k]
+    if "extra_fake_ip_filter" in body:
+        if not isinstance(body["extra_fake_ip_filter"], list) or len(body["extra_fake_ip_filter"]) > 64:
+            raise ValueError("Too many custom Fake-IP filter entries (maximum 64)")
+        DNS_DOH["extra_fake_ip_filter"] = body["extra_fake_ip_filter"]
+    DNS_DOH["revision"] += 1
+    return dns_doh_status()
+
+
+def dns_doh_test(_body):
+    st = dns_doh_status()
+    local = (
+        {"ok": True, "via": "smartdns-local", "latency_ms": 24, "ips": ["223.5.5.5"], "error": None}
+        if st["local_running"]
+        else {"ok": False, "via": "none", "latency_ms": None, "ips": [], "error": "Local DoH is not running"}
+    )
+    if st["wg_remote_active"]:
+        remote = {"ok": True, "via": "smartdns-wireguard", "latency_ms": 88, "ips": ["1.1.1.1"], "error": None}
+    elif STATE["clash"]["enabled"] and STATE["clash"]["running"]:
+        via = "clash-managed" if st["clash_dns_policy"] == "managed" else "clash-profile"
+        remote = {"ok": True, "via": via, "latency_ms": 96, "ips": ["104.16.132.229"], "error": None}
+    else:
+        remote = {"ok": False, "via": "none", "latency_ms": None, "ips": [], "error": "No active proxy backend for Remote DoH"}
+    return {"local": local, "remote": remote}
+
+
 ROUTES_PUT = {
+    "/api/dns/doh": dns_doh_set,
     "/api/admin/services": admin_services_set,
     "/api/firmware/lock": firmware_lock_set,
     "/api/usb/lan": usb_lan_set,
@@ -1416,6 +1517,7 @@ ROUTES_GET = {
         "available": True, "ready": True, "object": "mock_wms", "storage": "native",
     },
     "/api/router/dns": lambda: STATE["dns"],
+    "/api/dns/doh": dns_doh_status,
     "/api/router/lan": lambda: STATE["lan"],
     "/api/router/apn/mode": lambda: STATE["apn_mode"],
     "/api/router/apn/profiles": apn_profiles,
@@ -1438,6 +1540,7 @@ ROUTES_GET = {
 }
 
 ROUTES_POST = {
+    "/api/dns/doh/test": dns_doh_test,
     "/api/clash/subscription/refresh": lambda body: clash_status(),
     "/api/clash/delay": lambda body: (
         {n: STATE["clash_proxies"]["nodes"][n]["delay"] or 0 for g in STATE["clash_proxies"]["groups"] if g["name"] == body.get("name") for n in g["all"]}

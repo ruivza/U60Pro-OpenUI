@@ -1326,9 +1326,19 @@ fn hook_script() -> String {
     let mut out = String::new();
     for (bin, table, hook, chain) in HOOKS {
         let c = format!("{PREFIX}_{chain}");
-        out.push_str(&format!(
-            "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
-        ));
+        if bin == "iptables" && table == "filter" && hook == "FORWARD" && chain == "FWD" {
+            // Place `OUUP_FWD` AFTER any active tunnel kill-switch (`OUWG_FWD`/`OUCL_FWD`
+            // and `_HOLD`) so `OUUP_FWD -i br-lan -o ou-sta0 -j ACCEPT` can never bypass a
+            // selected client's fail-closed tunnel guard when Wi-Fi uplink starts after it.
+            out.push_str(&format!(
+                "while iptables -w 2 -t filter -C FORWARD -j {c} 2>/dev/null; do iptables -w 2 -t filter -D FORWARD -j {c} || break; done\n\
+                 iptables -w 2 -t filter -I FORWARD \"$(iptables -w 2 -t filter -S FORWARD | awk '$1 == \"-A\" && $2 == \"FORWARD\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(FWD|HOLD)($| )/) last = n }} END {{ print last + 1 }}')\" -j {c}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
+            ));
+        }
     }
     out
 }
@@ -1392,7 +1402,15 @@ ip -4 rule add priority {PRIO_SOURCE} from {ip} table {TABLE}
 
 /// Everything onto the uplink: rules, DNS redirect and IPv6 hold for LAN devices.
 /// Devices routed by WireGuard or Clash keep their own DNS.
+#[cfg(test)]
 fn online_script(l: &Lease) -> String {
+    online_script_with_doh(l, &crate::dns_doh::UplinkCoverage::none())
+}
+
+/// Like `online_script`; yields `OUUP_DNS` and `OUUP_OUT` ONLY for the exact traffic scope
+/// that Local DoH is actively intercepting (so router-only LAN mode or disabled host DoH
+/// never loses Wi-Fi uplink DNS fallback).
+fn online_script_with_doh(l: &Lease, cov: &crate::dns_doh::UplinkCoverage) -> String {
     let (p, dns) = (PREFIX, l.resolver());
     let mut out = format!(
         "set -eu
@@ -1412,12 +1430,27 @@ iptables -w 2 -t nat -F {p}_OUT
 ip6tables -w 2 -F {p}_V6
 "
     );
+    let doh_mark = crate::dns_doh::BYPASS_MARK;
     for proto in ["udp", "tcp"] {
-        out.push_str(&format!(
-            "iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark 0/{TUNNEL_MARKS} -p {proto} --dport 53 -j DNAT --to-destination {dns}
-iptables -w 2 -t nat -A {p}_OUT -o {IFACE} ! -d {dns} -p {proto} --dport 53 -j DNAT --to-destination {dns}
-"
-        ));
+        if !cov.lan_all {
+            let exclude_router = cov
+                .lan_router_ip
+                .as_deref()
+                .map(|ip| format!(" ! -d {ip}/32"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark 0/{TUNNEL_MARKS}{exclude_router} -p {proto} --dport 53 -j DNAT --to-destination {dns}\n"
+            ));
+        }
+        if cov.host {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_OUT -o {IFACE} -m mark --mark {doh_mark}/{doh_mark} ! -d {dns} -p {proto} --dport 53 -j DNAT --to-destination {dns}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -A {p}_OUT -o {IFACE} ! -d {dns} -p {proto} --dport 53 -j DNAT --to-destination {dns}\n"
+            ));
+        }
     }
     out.push_str(&format!(
         "ip6tables -w 2 -A {p}_V6 -i br-lan -o br-lan -j RETURN\nip6tables -w 2 -A {p}_V6 -i br-lan -j REJECT\n"
@@ -1427,20 +1460,40 @@ iptables -w 2 -t nat -A {p}_OUT -o {IFACE} ! -d {dns} -p {proto} --dport 53 -j D
 
 /// Mark cleanup necessary *before* invoking a fallible script: it can install policy
 /// and then fail while adding DNS or V6. The error handler must not trust old flags.
+#[cfg(test)]
 fn install_online(
     routing: &mut bool,
     lease: &Lease,
     run: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    *routing = true;
-    run(&online_script(lease))
+    install_online_with_doh(routing, lease, &crate::dns_doh::UplinkCoverage::none(), run)
 }
 
+fn install_online_with_doh(
+    routing: &mut bool,
+    lease: &Lease,
+    cov: &crate::dns_doh::UplinkCoverage,
+    run: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    *routing = true;
+    run(&online_script_with_doh(lease, cov))
+}
+
+#[cfg(test)]
 fn firewall_restore_script(lease: Option<&Lease>, routing: bool) -> Result<String, String> {
+    firewall_restore_script_with_doh(lease, routing, &crate::dns_doh::UplinkCoverage::none())
+}
+
+fn firewall_restore_script_with_doh(
+    lease: Option<&Lease>,
+    routing: bool,
+    cov: &crate::dns_doh::UplinkCoverage,
+) -> Result<String, String> {
     let mut script = firewall_script();
     if routing {
-        script.push_str(&online_script(
+        script.push_str(&online_script_with_doh(
             lease.ok_or("Missing Wi-Fi lease during firewall recovery")?,
+            cov,
         ));
     }
     Ok(script)
@@ -1874,6 +1927,8 @@ struct Runtime {
     losses: VecDeque<Instant>,
     /// The saved revision the relay was paused at.
     paused: Option<u64>,
+    /// Last Local DoH interception coverage applied into `OUUP_DNS`/`OUUP_OUT`.
+    doh_coverage: crate::dns_doh::UplinkCoverage,
 }
 
 fn now_secs() -> u64 {
@@ -2172,9 +2227,10 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         if egress::run("sh", &["-c", &hooks_check()]).is_err() {
             // Rebuilding flushes DNS/OUT/V6. Restore dynamic rules in the same checked
             // script, rather than trusting routing=true and leaving those chains empty.
-            sh(&firewall_restore_script(
+            sh(&firewall_restore_script_with_doh(
                 rt.view.lease.as_ref(),
                 rt.routing,
+                &rt.doh_coverage,
             )?)?;
         }
     }
@@ -2286,14 +2342,25 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         }
     }
     let route = rt.view.online || login_active();
-    if route && (!rt.routing || !rules_present(&rules.take().unwrap_or_else(ip_rules), true)) {
+    let doh_coverage = if rt.view.online && !login_active() {
+        crate::dns_doh::uplink_coverage()
+    } else {
+        crate::dns_doh::UplinkCoverage::none()
+    };
+    if route
+        && (!rt.routing
+            || rt.doh_coverage != doh_coverage
+            || !rules_present(&rules.take().unwrap_or_else(ip_rules), true))
+    {
         let was_routing = rt.routing;
-        install_online(&mut rt.routing, &lease, sh)?;
+        install_online_with_doh(&mut rt.routing, &lease, &doh_coverage, sh)?;
+        rt.doh_coverage = doh_coverage;
         if !was_routing && !rt.view.online {
             log_line("uplink: login mode, traffic on Wi-Fi until the login is done");
         }
     } else if !route && rt.routing {
         go_offline(rt);
+        rt.doh_coverage = crate::dns_doh::UplinkCoverage::none();
     }
     rt.view.state = if rt.view.online {
         State::Online
@@ -2319,23 +2386,42 @@ pub(crate) fn online() -> bool {
     SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).online
 }
 
+/// True while the relay is in captive-portal web login mode (`logging_in`), so Local DoH
+/// temporarily yields to the upstream network's DHCP DNS to reach portal login pages.
+pub(crate) fn portal_active() -> bool {
+    SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).state == State::LoggingIn
+}
+
+/// Wakes the uplink supervisor when Local DoH active state changes so `OUUP_DNS`/`OUUP_OUT`
+/// reconcile immediately.
+pub(crate) fn wake_from_dns() {
+    wake();
+}
+
 fn publish(view: &Snapshot) {
-    let mut last = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-    // Each change of state goes to the agent log: when the relay dropped, and why.
-    if last.state != view.state {
-        let ssid = view
-            .link
-            .as_ref()
-            .map(|l| format!(" {}", l.ssid))
-            .unwrap_or_default();
-        let reason = view
-            .reason
-            .as_deref()
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        eprintln!("[relay] {:?} -> {:?}{ssid}{reason}", last.state, view.state);
+    let portal_changed = {
+        let mut last = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = (last.state == State::LoggingIn) != (view.state == State::LoggingIn);
+        // Each change of state goes to the agent log: when the relay dropped, and why.
+        if last.state != view.state {
+            let ssid = view
+                .link
+                .as_ref()
+                .map(|l| format!(" {}", l.ssid))
+                .unwrap_or_default();
+            let reason = view
+                .reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            eprintln!("[relay] {:?} -> {:?}{ssid}{reason}", last.state, view.state);
+        }
+        *last = view.clone();
+        changed
+    };
+    if portal_changed {
+        crate::dns_doh::wake();
     }
-    *last = view.clone();
 }
 
 fn wake() {
@@ -2372,6 +2458,7 @@ pub fn start() {
             created: false,
             losses: VecDeque::new(),
             paused: None,
+            doh_coverage: crate::dns_doh::UplinkCoverage::none(),
         };
         let mut first = true;
         let mut reconnect_seen = 0;
@@ -3071,6 +3158,7 @@ mod tests {
             created: false,
             losses: VecDeque::new(),
             paused: None,
+            doh_coverage: crate::dns_doh::UplinkCoverage::none(),
         }
     }
     #[test]
@@ -3400,6 +3488,55 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
             u32::from_str_radix(&crate::clash::EGRESS.mark[2..], 16).unwrap()
                 | u32::from_str_radix(&crate::wireguard::EGRESS.mark[2..], 16).unwrap()
         );
+    }
+
+    #[test]
+    fn online_script_yields_dns_to_local_doh_only_where_covered() {
+        let lease = parse_lease("ip=10.9.0.2\nmask=24\nrouter=10.9.0.1\ndns=10.9.0.1\n").unwrap();
+        let none = crate::dns_doh::UplinkCoverage::none();
+        let plain = online_script_with_doh(&lease, &none);
+        assert!(plain.contains("OUUP_DNS -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"));
+        assert!(plain.contains(&format!(
+            "OUUP_OUT -o {IFACE} ! -d 10.9.0.1 -p udp --dport 53 -j DNAT"
+        )));
+
+        // Full Local DoH (all LAN + host): OUUP_DNS skipped, OUUP_OUT scoped to BYPASS_MARK.
+        let full = crate::dns_doh::UplinkCoverage {
+            lan_all: true,
+            lan_router_ip: None,
+            host: true,
+        };
+        let with_full = online_script_with_doh(&lease, &full);
+        assert!(!with_full.contains("-A OUUP_DNS "));
+        assert!(with_full.contains(&format!(
+            "OUUP_OUT -o {IFACE} -m mark --mark 0x10000000/0x10000000 ! -d 10.9.0.1 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"
+        )));
+        assert!(!with_full.contains(&format!("OUUP_OUT -o {IFACE} ! -d 10.9.0.1")));
+
+        // LAN DoH on, host DoH OFF: router host keeps full OUUP_OUT fallback so it never breaks on Wi-Fi relay.
+        let lan_only_no_host = crate::dns_doh::UplinkCoverage {
+            lan_all: true,
+            lan_router_ip: None,
+            host: false,
+        };
+        let no_host = online_script_with_doh(&lease, &lan_only_no_host);
+        assert!(!no_host.contains("-A OUUP_DNS "));
+        assert!(no_host.contains(&format!(
+            "OUUP_OUT -o {IFACE} ! -d 10.9.0.1 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"
+        )));
+
+        // Router-only LAN DoH + host DoH ON: OUUP_DNS excludes router IP (! -d 192.168.0.1/32)
+        // so hardcoded external DNS clients still get Wi-Fi uplink fallback.
+        let router_only = crate::dns_doh::UplinkCoverage {
+            lan_all: false,
+            lan_router_ip: Some("192.168.0.1".into()),
+            host: true,
+        };
+        let partial = online_script_with_doh(&lease, &router_only);
+        assert!(partial.contains("OUUP_DNS -i br-lan -m mark --mark 0/0x60000000 ! -d 192.168.0.1/32 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"));
+        assert!(partial.contains(&format!(
+            "OUUP_OUT -o {IFACE} -m mark --mark 0x10000000/0x10000000 ! -d 10.9.0.1 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"
+        )));
     }
 }
 

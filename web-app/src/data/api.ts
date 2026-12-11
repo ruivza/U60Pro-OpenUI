@@ -39,6 +39,9 @@ import type {
   DataUsage,
   DeviceInfo,
   DnsConfig,
+  DnsDohStatus,
+  DnsDohTestResult,
+  DnsDohUpdate,
   HomeData,
   KillBloatResult,
   LanConfig,
@@ -829,6 +832,11 @@ export const api = {
   // Router
   dnsGet: () => get('/api/router/dns').then(mapDns),
   dnsSet: (body: Record<string, unknown>) => put('/api/router/dns', body),
+  dnsDoh: () => get('/api/dns/doh').then((d) => d as unknown as DnsDohStatus),
+  dnsDohSet: (body: DnsDohUpdate) =>
+    req('PUT', '/api/dns/doh', body, undefined, 60_000).then((d) => d as unknown as DnsDohStatus),
+  dnsDohTest: () =>
+    req('POST', '/api/dns/doh/test', undefined, undefined, 20_000).then((d) => d as unknown as DnsDohTestResult),
   lanGet: () => get('/api/router/lan').then(mapLan),
   lanSet: (body: Record<string, unknown>) => put('/api/router/lan', body),
 

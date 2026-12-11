@@ -17,6 +17,7 @@ mod clock_sync;
 mod connection_logger;
 mod csv_utils;
 mod device_ext;
+mod dns_doh;
 mod egress;
 mod esim;
 mod event_bus;
@@ -133,6 +134,7 @@ fn main() {
     clash::start();
     clash_cfopt::start();
     wifi_uplink::start();
+    dns_doh::start();
     admin_services::start();
     firmware_lock::start();
     screen::start(state.clone());

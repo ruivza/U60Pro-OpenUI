@@ -31,6 +31,7 @@ data/dropbear
 etc/config/uhttpd'
 targets="$legacy_targets
 data/bin/wg
+data/bin/smartdns
 data/bin/mihomo
 data/share/mihomo
 data/bin/openui-screen

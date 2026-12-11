@@ -263,13 +263,39 @@ fn route(client: &str) -> Value {
     check("route", status, data, detail)
 }
 /// Where `-S <chain>` output jumps to the owned chain: `None` when missing, `Some(false)`
-/// when a rule that is not one of ours comes first.
+/// when a conflicting rule comes first. For `nat PREROUTING` (`DNS`), OpenUI's sibling
+/// chains (`OUDNS_LAN`, `OUUP_DNS`) are allowed ahead because they explicitly match
+/// `0/0x60000000` (unmarked traffic). For `filter INPUT` (`DNS4`), `OUUP_IN` is also
+/// allowed ahead because it only matches `-i ou-sta0` (never `br-lan`), whereas `OUDNS_IN`
+/// must sit below `OUCL_DNS4`. For `filter FORWARD` (`FWD`), only Clash's own guards
+/// (`OUCL_HOLD`) may sit ahead so `OUUP_FWD` cannot accept traffic before `OUCL_FWD` runs.
 fn hook_first(rules: &str, prefix: &str, own: &str) -> Option<bool> {
     let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
     let target = format!("-j {prefix}_{own}");
     let at = jumps.iter().position(|l| l.ends_with(&target))?;
     let ours = format!("-j {prefix}_");
-    Some(jumps[..at].iter().all(|l| l.contains(&ours)))
+    Some(jumps[..at].iter().all(|l| {
+        l.contains(&ours)
+            || (own == "DNS" && (l.contains("-j OUDNS_") || l.contains("-j OUUP_")))
+            || (own == "DNS4" && (l.ends_with("-j OUUP_IN") || l.contains("-j OUUP_IN ")))
+    }))
+}
+/// Where `-S PREROUTING` jumps to `{prefix}_MARK` in `mangle`: must be present and after
+/// any stock mark writers (such as B31's `mark_not_accel`, which overwrites the full 32-bit
+/// mark with `0x100/0xffffffff`). Only OpenUI sibling chains and non-marking `TTL` rules may
+/// appear after it.
+fn hook_last(rules: &str, prefix: &str, own: &str) -> Option<bool> {
+    let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
+    let exact = format!("-A PREROUTING -j {prefix}_{own}");
+    let at = jumps.iter().position(|l| *l == exact)?;
+    let ours = format!("-j {prefix}_");
+    Some(jumps[at + 1..].iter().all(|l| {
+        l.contains(&ours)
+            || l.contains("-j OUDNS_")
+            || l.contains("-j OUUP_")
+            || l.contains("-j TTL ")
+            || l.ends_with("-j TTL")
+    }))
 }
 /// Packets the kill-switch rejected: marked traffic that was not routed into the TUN.
 fn rejected(counters: &str) -> u64 {
@@ -284,7 +310,12 @@ fn firewall() -> Value {
     let (mut missing, mut displaced) = (vec![], vec![]);
     for (table, chain, own) in HOOKS {
         let rules = output("iptables", &["-w", "2", "-t", table, "-S", chain], 5);
-        match hook_first(&rules, p, own) {
+        let placed = if table == "mangle" && chain == "PREROUTING" && own == "MARK" {
+            hook_last(&rules, p, own)
+        } else {
+            hook_first(&rules, p, own)
+        };
+        match placed {
             None => missing.push(format!("{p}_{own}")),
             Some(false) => displaced.push(format!("{p}_{own}")),
             Some(true) => {}
@@ -453,9 +484,41 @@ mod tests {
     fn hooks_must_come_first_except_for_our_guards() {
         let first = "-P FORWARD DROP\n-A FORWARD -j OUCL_HOLD\n-A FORWARD -j OUCL_FWD\n-A FORWARD -j forwarding_rule\n";
         assert_eq!(hook_first(first, "OUCL", "FWD"), Some(true));
+        let with_doh = "-P PREROUTING ACCEPT\n-A PREROUTING -j OUDNS_LAN\n-A PREROUTING -j OUUP_DNS\n-A PREROUTING -j OUCL_DNS\n";
+        assert_eq!(hook_first(with_doh, "OUCL", "DNS"), Some(true));
         let pushed = "-P FORWARD DROP\n-A FORWARD -j QCMAP_FWD\n-A FORWARD -j OUCL_FWD\n";
         assert_eq!(hook_first(pushed, "OUCL", "FWD"), Some(false));
+        let ouup_ahead = "-P FORWARD DROP\n-A FORWARD -j OUUP_FWD\n-A FORWARD -j OUCL_FWD\n";
+        assert_eq!(hook_first(ouup_ahead, "OUCL", "FWD"), Some(false));
+        let oudns_ahead = "-P INPUT DROP\n-A INPUT -j OUDNS_IN\n-A INPUT -j OUCL_DNS4\n";
+        assert_eq!(hook_first(oudns_ahead, "OUCL", "DNS4"), Some(false));
+        let ouup_in_ahead = "-P INPUT DROP\n-A INPUT -j OUUP_IN\n-A INPUT -j OUCL_DNS4\n";
+        assert_eq!(hook_first(ouup_in_ahead, "OUCL", "DNS4"), Some(true));
         assert_eq!(hook_first("-A INPUT -j OUCL_DNS4\n", "OUCL", "DNS"), None);
+        // `mangle PREROUTING` MARK must come AFTER stock mark writers like B31's `mark_not_accel`.
+        let b31_mangle = "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n-A PREROUTING -j remote_mark\n-A PREROUTING -j OUCL_MARK\n";
+        assert_eq!(hook_last(b31_mangle, "OUCL", "MARK"), Some(true));
+        let with_ttl = "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n-A PREROUTING -j OUCL_MARK\n-A PREROUTING -i br-lan -j TTL --ttl-set 65\n";
+        assert_eq!(hook_last(with_ttl, "OUCL", "MARK"), Some(true));
+        let overwritten =
+            "-P PREROUTING ACCEPT\n-A PREROUTING -j OUCL_MARK\n-A PREROUTING -j mark_not_accel\n";
+        assert_eq!(hook_last(overwritten, "OUCL", "MARK"), Some(false));
+        assert_eq!(
+            hook_last(
+                "-P PREROUTING ACCEPT\n-A PREROUTING -i eth0 -j OUCL_MARK\n",
+                "OUCL",
+                "MARK"
+            ),
+            None
+        );
+        assert_eq!(
+            hook_last(
+                "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n",
+                "OUCL",
+                "MARK"
+            ),
+            None
+        );
         let counters = "Chain OUCL_FWD (1 references)\n    pkts      bytes target     prot opt in     out     source               destination\n       5      300 ACCEPT     all  --  ou-clash0 br-lan  0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED\n      42     2520 REJECT     all  --  br-lan !br-lan  0.0.0.0/0            0.0.0.0/0            mark match 0x20000000/0x20000000 reject-with icmp-port-unreachable\n";
         assert_eq!(rejected(counters), 42);
     }

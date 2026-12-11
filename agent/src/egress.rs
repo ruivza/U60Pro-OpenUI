@@ -60,6 +60,17 @@ pub fn script(label: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How marked clients' UDP/TCP port-53 traffic is redirected in `{prefix}_DNS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsTarget<'a> {
+    /// Destination-NAT to an IPv4 address routed through the backend tunnel (e.g. `198.19.0.53`
+    /// for Clash TUN or the WireGuard profile's resolver IP).
+    Dnat(&'a str),
+    /// Redirect locally to a router port (e.g. SmartDNS WireGuard Remote DoH on `:5354`, whose
+    /// outbound sockets carry `SO_MARK` back into the tunnel table).
+    RedirectPort(u16),
+}
+
 impl Egress {
     fn hooks(&self) -> [(&'static str, &'static str, &'static str, String); 8] {
         let p = self.prefix;
@@ -92,18 +103,43 @@ impl Egress {
     /// Removes owned firewall hooks, the rule and the table but leaves the device, for
     /// backends whose device belongs to a running process (the Clash TUN).
     pub fn cleanup_policy(&self) -> String {
-        self.cleanup_script(false)
+        self.cleanup_script(false, true)
+    }
+    /// Removes only owned iptables/ip6tables hooks and chains while keeping the routing
+    /// table and `ip rule` kill-switch armed across in-place policy reloads (preventing
+    /// `SO_MARK`-tagged helpers like WireGuard Remote DoH from leaking into `table main`).
+    pub fn cleanup_firewall_only(&self) -> String {
+        self.cleanup_script(false, false)
+    }
+    /// Arms `table {table}` (`unreachable default` + `default dev {iface}`) and its `ip rule`
+    /// before starting any `SO_MARK`-tagged helper process.
+    pub fn arm_table_killswitch(&self) -> String {
+        let (mark, table, iface) = (self.mark, self.table, self.iface);
+        format!(
+            "set -eu\n\
+             ip -4 route replace unreachable default metric 32760 table {table}\n\
+             ip -4 route replace default dev {iface} metric 10 table {table}\n\
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
+        )
     }
     // Literal script is never combined with unvalidated configuration or arbitrary shell hooks.
     pub fn cleanup(&self) -> String {
-        self.cleanup_script(true)
+        self.cleanup_script(true, true)
     }
-    fn cleanup_script(&self, with_link: bool) -> String {
+    fn cleanup_script(&self, with_link: bool, with_routing: bool) -> String {
         let (specs, mark, table) = (
             self.specs(true, &[0, 1, 2, 3, 4, 5, 6, 7]),
             self.mark,
             self.table,
         );
+        let routing = if with_routing {
+            format!(
+                "while ip -4 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done\n\
+                 ip -4 route flush table {table} 2>/dev/null || true\n"
+            )
+        } else {
+            String::new()
+        };
         let link = if with_link {
             format!("ip link del {} 2>/dev/null || true\n", self.iface)
         } else {
@@ -117,9 +153,7 @@ for spec in {specs}; do
  "$1" -w 2 -t "$2" -F "$4" 2>/dev/null || true
  "$1" -w 2 -t "$2" -X "$4" 2>/dev/null || true
 done
-while ip -4 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done
-ip -4 route flush table {table} 2>/dev/null || true
-{link}"#
+{routing}{link}"#
         )
     }
     fn selection(
@@ -146,10 +180,18 @@ ip -4 route flush table {table} 2>/dev/null || true
     /// `mode` is `all` (macs are exclusions) or `selected`; `dns` is the IPv4 resolver that
     /// marked clients' port-53 traffic is redirected to. Inputs must already be validated.
     pub fn policy(&self, mode: &str, macs: &[String], dns: &str) -> String {
+        self.policy_with_dns(mode, macs, DnsTarget::Dnat(dns))
+    }
+    /// Like `policy`, allowing either a tunnel-routed DNAT IPv4 target or a local `REDIRECT` port.
+    pub fn policy_with_dns(&self, mode: &str, macs: &[String], dns: DnsTarget<'_>) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         let mut out = String::from("set -eu\n");
         // Create unreachable fallback first: marked packets must never fall through to WAN.
-        out.push_str(&format!("ip -4 route replace unreachable default metric 32760 table {table}\nip -4 route replace default dev {iface} metric 10 table {table}\nip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"));
+        out.push_str(&format!(
+            "ip -4 route replace unreachable default metric 32760 table {table}\n\
+             ip -4 route replace default dev {iface} metric 10 table {table}\n\
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
+        ));
         out.push_str(&format!(
             "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -N \"$3\"; done\n",
             self.specs(false, &[0, 1, 2, 3, 4, 5, 6, 7])
@@ -168,7 +210,10 @@ ip -4 route flush table {table} 2>/dev/null || true
             &format!("MARK --set-xmark {mark}/{mark}"),
         ));
         for proto in ["udp", "tcp"] {
-            out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j DNAT --to-destination {dns}\n"));
+            match dns {
+                DnsTarget::Dnat(ip) => out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j DNAT --to-destination {ip}\n")),
+                DnsTarget::RedirectPort(port) => out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REDIRECT --to-ports {port}\n")),
+            }
         }
         if self.masquerade {
             out.push_str(&format!("iptables -w 2 -t nat -A {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE\n"));
@@ -179,6 +224,25 @@ ip -4 route flush table {table} 2>/dev/null || true
         // device the backend routes cannot reach the tailnet while Tailscale runs
         // beside it. Nothing matches while Tailscale is off or holds no route.
         out.push_str(&format!("iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\niptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"));
+        // Mark-independent MAC kill-switch: if a stock mangle rule wipes our fwmark (e.g. B31
+        // re-appending `mark_not_accel` after `{p}_MARK`) or short-circuits PREROUTING with
+        // ACCEPT, selected LAN clients still fail closed instead of leaking out WAN.
+        out.push_str(&format!(
+            "iptables -w 2 -A {p}_FWD ! -i br-lan -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o br-lan -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o {iface} -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -o {TAILNET} -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -d 224.0.0.0/4 -j RETURN\n\
+             iptables -w 2 -A {p}_FWD -d 255.255.255.255/32 -j RETURN\n"
+        ));
+        out.push_str(&self.selection(
+            mode,
+            macs,
+            "iptables",
+            "filter",
+            &format!("{p}_FWD"),
+            "REJECT",
+        ));
         out.push_str(&format!("ip6tables -w 2 -A {p}_V6 ! -i br-lan -j RETURN\nip6tables -w 2 -A {p}_V6 -o br-lan -j RETURN\nip6tables -w 2 -A {p}_DNS6 ! -i br-lan -j RETURN\n"));
         out.push_str(&self.selection(
             mode,
@@ -210,13 +274,57 @@ ip -4 route flush table {table} 2>/dev/null || true
         if self.accept_input {
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i {iface} -j ACCEPT\n"));
         }
+        if let DnsTarget::RedirectPort(port) = dns {
+            for proto in ["tcp", "udp"] {
+                out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport {port} -j ACCEPT\n"));
+            }
+        }
+        let local_doh_port = crate::dns_doh::LOCAL_PORT;
         for proto in ["tcp", "udp"] {
-            out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REJECT\n"));
+            for port in [53u16, local_doh_port] {
+                out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport {port} -j REJECT\n"));
+            }
+        }
+        // Mark-independent IPv4 DNS guard: selected LAN clients whose fwmark was wiped (or
+        // that dial `<lan_ip>:6053` directly while the tunnel is down) must not fall through
+        // to stock router dnsmasq OR Local DoH `:6053`.
+        out.push_str(&format!(
+            "iptables -w 2 -A {p}_DNS4 ! -i br-lan -j RETURN\n"
+        ));
+        if mode == "all" {
+            for m in macs {
+                out.push_str(&format!(
+                    "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -j RETURN\n"
+                ));
+            }
+            for proto in ["tcp", "udp"] {
+                for port in [53u16, local_doh_port] {
+                    out.push_str(&format!(
+                        "iptables -w 2 -A {p}_DNS4 -p {proto} --dport {port} -j REJECT\n"
+                    ));
+                }
+            }
+        } else {
+            for m in macs {
+                for proto in ["tcp", "udp"] {
+                    for port in [53u16, local_doh_port] {
+                        out.push_str(&format!(
+                            "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -p {proto} --dport {port} -j REJECT\n"
+                        ));
+                    }
+                }
+            }
         }
         // Attach marking last, after all forwarding and DNS protection is ready.
+        // Append `{p}_MARK` to the end of `mangle PREROUTING` so stock B31 rules like
+        // `mark_not_accel` (`--set-xmark 0x100/0xffffffff`) execute first and cannot wipe
+        // our tunnel bit (`--set-xmark {mark}/{mark}` preserves lower stock bits).
         out.push_str(&format!(
             "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -I \"$3\" 1 -j \"$4\"; done\n",
-            self.specs(true, &[5, 6, 7, 3, 4, 2, 1, 0])
+            self.specs(true, &[5, 6, 7, 3, 4, 2, 1])
+        ));
+        out.push_str(&format!(
+            "iptables -w 2 -t mangle -A PREROUTING -j {p}_MARK\n"
         ));
         out
     }
@@ -225,6 +333,7 @@ ip -4 route flush table {table} 2>/dev/null || true
     // and the router's own WAN connection remain available for recovery.
     pub fn hold(&self) -> String {
         let p = self.prefix;
+        let local_doh_port = crate::dns_doh::LOCAL_PORT;
         format!(
             r#"
 set -eu
@@ -234,7 +343,9 @@ for bin in iptables ip6tables; do
  $bin -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null || $bin -w 2 -I FORWARD 1 -j {p}_HOLD
  $bin -w 2 -N {p}_HD 2>/dev/null || true
  for proto in udp tcp; do
- $bin -w 2 -C {p}_HD -i br-lan -p $proto --dport 53 -j REJECT 2>/dev/null || $bin -w 2 -A {p}_HD -i br-lan -p $proto --dport 53 -j REJECT
+  for port in 53 {local_doh_port}; do
+   $bin -w 2 -C {p}_HD -i br-lan -p $proto --dport $port -j REJECT 2>/dev/null || $bin -w 2 -A {p}_HD -i br-lan -p $proto --dport $port -j REJECT
+  done
  done
  $bin -w 2 -C INPUT -j {p}_HD 2>/dev/null || $bin -w 2 -I INPUT 1 -j {p}_HD
 done
@@ -298,7 +409,8 @@ done
         let prefix = format!("{}_", self.prefix);
         for bin in ["iptables", "ip6tables"] {
             for t in ["filter", "nat", "mangle"] {
-                if run(bin, &["-t", t, "-S"]).is_ok_and(|s| s.contains(&prefix) || s.contains(mark))
+                if run(bin, &["-t", t, "-S"])
+                    .is_ok_and(|s| has_foreign_firewall_conflict(&s, &prefix, mark))
                 {
                     return Err(format!(
                         "Reserved {label} firewall resources are already in use"
@@ -312,7 +424,8 @@ done
         )
         .map_err(|_| format!("Cannot record {label} resource ownership"))
     }
-    /// Exits non-zero unless every hook, the rule and both table routes are present.
+    /// Exits non-zero unless every hook, the rule and both table routes are present,
+    /// and `{prefix}_MARK` remains after any stock `mangle PREROUTING` mark writers.
     pub fn health_check(&self) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         format!(
@@ -322,6 +435,9 @@ for spec in {}; do
  set -- $spec
  "$1" -w 2 -t "$2" -C "$3" -j "$4" 2>/dev/null
 done
+iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" -v p="{p}_" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ ("-j (" p "|OUDNS_|OUUP_)")) {{ bad = 1; exit }} if ($0 == "-A PREROUTING -j " c) seen = 1 }} END {{ exit (bad || !seen) }}'
+iptables -w 2 -t filter -S FORWARD | awk -v c="{p}_FWD" '$1 == "-A" && $2 == "FORWARD" {{ if ($0 == "-A FORWARD -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUUP_FWD($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
+iptables -w 2 -t filter -S INPUT | awk -v c="{p}_DNS4" '$1 == "-A" && $2 == "INPUT" {{ if ($0 == "-A INPUT -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUDNS_IN($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
 ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}'
 ip -4 route show table {table} | grep -q 'default dev {iface}'
@@ -332,5 +448,185 @@ ip -4 route show table {table} | grep -q 'unreachable default'
     }
     pub fn healthy(&self) -> bool {
         run("sh", &["-c", &self.health_check()]).is_ok()
+    }
+}
+
+/// Checks `iptables -S` output for pre-existing ownership of `prefix` or foreign usage of
+/// `mark`, while ignoring OpenUI's own sibling bypass/yield chains (`OUDNS_*` and `OUUP_*`)
+/// that intentionally reference tunnel marks to avoid looping or hijacking tunnel traffic.
+fn has_foreign_firewall_conflict(rules: &str, prefix: &str, mark: &str) -> bool {
+    rules.lines().any(|line| {
+        if line.contains(prefix) {
+            return true;
+        }
+        if !line.contains(mark) {
+            return false;
+        }
+        let is_openui_sibling = line.starts_with("-A OUDNS_")
+            || line.starts_with("-N OUDNS_")
+            || line.starts_with("-A OUUP_")
+            || line.starts_with("-N OUUP_");
+        !is_openui_sibling
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: Egress = Egress {
+        label: "Test",
+        prefix: "OUWG",
+        mark: "0x40000000",
+        table: "10420",
+        iface: "ou-wg0",
+        dir: "/tmp/test-egress",
+        owner: "test",
+        masquerade: true,
+        accept_input: false,
+    };
+
+    #[test]
+    fn policy_appends_mangle_mark_at_end_of_prerouting() {
+        let script = SAMPLE.policy_with_dns("all", &[], DnsTarget::RedirectPort(6054));
+        assert!(
+            script.contains("iptables -w 2 -t mangle -A PREROUTING -j OUWG_MARK\n"),
+            "mangle PREROUTING hook must be appended after stock mark writers"
+        );
+        assert!(
+            !script.contains("'iptables mangle PREROUTING OUWG_MARK'"),
+            "OUWG_MARK must not be inserted at position 1 ahead of mark_not_accel"
+        );
+        assert!(script.contains("'iptables nat PREROUTING OUWG_DNS'"));
+        assert!(script.contains("'iptables filter FORWARD OUWG_FWD'"));
+    }
+
+    #[test]
+    fn health_check_verifies_mark_chain_is_after_stock_mark_writers() {
+        let hc = SAMPLE.health_check();
+        let awk_line = hc
+            .lines()
+            .find(|l| l.contains("iptables -w 2 -t mangle -S PREROUTING"))
+            .expect("missing mangle PREROUTING ordering check");
+        let awk_cmd = awk_line.split_once('|').unwrap().1.trim();
+
+        let check = |rules: &str| {
+            process_runner::output(
+                Command::new("sh").args(["-c", awk_cmd]),
+                Some(rules.as_bytes()),
+                Duration::from_secs(5),
+                4096,
+            )
+            .unwrap()
+            .status
+            .success()
+        };
+
+        // B31 stock chains before OUWG_MARK -> healthy.
+        assert!(check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n\
+             -A PREROUTING -j mark_ptmap_3wan\n\
+             -A PREROUTING -j remote_mark\n\
+             -A PREROUTING -j OUWG_MARK\n"
+        ));
+        // Non-marking TTL spoofing rule after OUWG_MARK -> still healthy.
+        assert!(check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -i br-lan -j TTL --ttl-set 65\n"
+        ));
+        // Stock mark writer appended after OUWG_MARK -> unhealthy (triggers re-apply).
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -j mark_not_accel\n"
+        ));
+        // Foreign backend mark chain after OUWG_MARK -> unhealthy (consistent with clash_diag).
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j OUWG_MARK\n\
+             -A PREROUTING -j OUCL_MARK\n"
+        ));
+        // Conditional stray jump does not satisfy exact unconditional hook check.
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -i eth0 -j OUWG_MARK\n"
+        ));
+        // Missing OUWG_MARK -> unhealthy.
+        assert!(!check(
+            "-P PREROUTING ACCEPT\n\
+             -A PREROUTING -j mark_not_accel\n"
+        ));
+    }
+
+    #[test]
+    fn policy_includes_mark_independent_mac_killswitch_and_dns4_guard() {
+        let all_script = SAMPLE.policy_with_dns(
+            "all",
+            &["aa:bb:cc:dd:ee:ff".into()],
+            DnsTarget::RedirectPort(6054),
+        );
+        assert!(all_script.contains("iptables -w 2 -A OUWG_FWD -o ou-wg0 -j RETURN"));
+        assert!(all_script.contains(
+            "iptables -w 2 -t filter -A OUWG_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
+        ));
+        assert!(all_script.contains("iptables -w 2 -t filter -A OUWG_FWD -j REJECT"));
+        assert!(all_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
+        ));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 53 -j REJECT"));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 6053 -j REJECT"));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p tcp --dport 6053 -j REJECT"));
+
+        let sel_script = SAMPLE.policy_with_dns(
+            "selected",
+            &["aa:bb:cc:dd:ee:ff".into()],
+            DnsTarget::Dnat("10.0.0.1"),
+        );
+        assert!(sel_script.contains(
+            "iptables -w 2 -t filter -A OUWG_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j REJECT"
+        ));
+        assert!(sel_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -p udp --dport 53 -j REJECT"
+        ));
+        assert!(sel_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -p udp --dport 6053 -j REJECT"
+        ));
+        assert!(!sel_script.contains("iptables -w 2 -t filter -A OUWG_FWD -j REJECT\n"));
+
+        // `cleanup_firewall_only` preserves the routing table kill-switch across reloads.
+        let fw_only = SAMPLE.cleanup_firewall_only();
+        assert!(!fw_only.contains("ip -4 rule del"));
+        assert!(!fw_only.contains("ip -4 route flush"));
+
+        // `hold()` blocks both port 53 and Local DoH port 6053 while a transition is in progress.
+        let hold_script = SAMPLE.hold();
+        assert!(hold_script.contains("for port in 53 6053; do"));
+    }
+
+    #[test]
+    fn claim_conflict_ignores_openui_sibling_bypass_marks_but_catches_foreign_use() {
+        let with_local_doh = "-N OUDNS_OUT\n\
+            -A OUDNS_OUT -m mark --mark 0x40000000/0x40000000 -j RETURN\n\
+            -A OUUP_DNS -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j DNAT\n";
+        assert!(!has_foreign_firewall_conflict(
+            with_local_doh,
+            "OUWG_",
+            "0x40000000"
+        ));
+        let with_foreign_mark = "-A CUSTOM_CHAIN -m mark --mark 0x40000000/0x40000000 -j ACCEPT\n";
+        assert!(has_foreign_firewall_conflict(
+            with_foreign_mark,
+            "OUWG_",
+            "0x40000000"
+        ));
+        let with_own_prefix = "-N OUWG_MARK\n";
+        assert!(has_foreign_firewall_conflict(
+            with_own_prefix,
+            "OUWG_",
+            "0x40000000"
+        ));
     }
 }

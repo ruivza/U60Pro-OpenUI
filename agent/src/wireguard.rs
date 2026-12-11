@@ -1,8 +1,8 @@
 //! One managed kernel tunnel, with MAC-based LAN policy. Never changes main routes,
 //! stock firewall chains, init.d, or UCI. Private keys are never returned by the API.
 use crate::{
-    clash,
-    egress::{run, Egress},
+    clash, dns_doh,
+    egress::{run, DnsTarget, Egress},
     storage,
 };
 use serde::{Deserialize, Serialize};
@@ -459,14 +459,27 @@ fn config_text(t: &Tunnel) -> String {
     }
     s
 }
+fn policy_for(s: &Settings, use_remote_doh: bool) -> String {
+    let target = if use_remote_doh {
+        DnsTarget::RedirectPort(dns_doh::WG_REMOTE_PORT)
+    } else {
+        DnsTarget::Dnat(&s.tunnel.as_ref().unwrap().dns)
+    };
+    EGRESS.policy_with_dns(&s.mode, &s.macs, target)
+}
+#[cfg(test)]
 fn policy(s: &Settings) -> String {
-    EGRESS.policy(&s.mode, &s.macs, &s.tunnel.as_ref().unwrap().dns)
+    policy_for(s, false)
 }
 fn apply(s: &Settings) -> Result<(), String> {
     if !s.enabled {
+        // Stop :6054 quietly BEFORE tearing down table 10420 so the DNS supervisor is not
+        // woken mid-teardown while persisted `s.enabled` may still be `true`.
+        let _ = dns_doh::sync_wg_remote_quiet(None);
         if EGRESS.owned() {
             EGRESS.script(&EGRESS.cleanup())?;
         }
+        dns_doh::wake();
         return Ok(());
     }
     crate::tailscale::require_native_allowed()?;
@@ -485,6 +498,9 @@ fn apply(s: &Settings) -> Result<(), String> {
     )
     .map_err(|_| "Cannot write private tunnel configuration")?;
     EGRESS.claim()?;
+    // Stop any previously running :6054 SmartDNS quietly before tearing down table 10420 so
+    // background prefetch/bootstrap queries or a woken DNS supervisor can never leak into WAN.
+    let _ = dns_doh::sync_wg_remote_quiet(None);
     EGRESS.script(&EGRESS.cleanup())?;
     run("ip", &["link", "add", IFACE, "type", "wireguard"])?;
     run(WG, &["setconf", IFACE, &format!("{DIR}/peer.conf")])?;
@@ -499,7 +515,16 @@ fn apply(s: &Settings) -> Result<(), String> {
     // Loose reverse-path checking only on our new interface (main route still uses WAN).
     fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
         .map_err(|_| "Cannot set tunnel reverse-path check")?;
-    EGRESS.script(&policy(s))
+    // Arm table 10420 (`unreachable default` + `default dev ou-wg0` + `ip rule`) BEFORE
+    // spawning SmartDNS :6054 (`SO_MARK=0x40000000`) so even its earliest bootstrap packet
+    // is strictly confined to the tunnel table.
+    EGRESS.script(&EGRESS.arm_table_killswitch())?;
+    let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns)).unwrap_or(false);
+    let res = EGRESS.script(&policy_for(s, use_remote_doh));
+    if res.is_err() && use_remote_doh {
+        let _ = dns_doh::sync_wg_remote(None);
+    }
+    res
 }
 fn response(s: &Settings) -> Value {
     let interface = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
@@ -686,6 +711,90 @@ pub(crate) fn lock() -> MutexGuard<'static, ()> {
 /// Whether WireGuard is saved as on. Read without the lock (atomic file replacement).
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
+}
+/// Kernel arming state of WireGuard's `table 10420` kill-switch for `dns_doh`:
+/// - `Busy`: a WireGuard transition currently holds `LOCK` (leave `:6054` untouched).
+/// - `Armed(dns_ip)`: `s.enabled`, `ou-wg0`, and `ip rule 10420` are all live in the kernel.
+/// - `Disarmed`: no transition in flight and WireGuard is off or its kill-switch is missing.
+pub(crate) enum WgArmState {
+    Armed(String),
+    Disarmed,
+    Busy,
+}
+/// Inspects WireGuard's live kernel kill-switch state without blocking on `LOCK`.
+pub(crate) fn try_arm_state() -> WgArmState {
+    let Ok(_guard) = LOCK.try_lock() else {
+        return WgArmState::Busy;
+    };
+    let Ok(s) = load() else {
+        return WgArmState::Disarmed;
+    };
+    if !s.enabled || !Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
+        return WgArmState::Disarmed;
+    }
+    let armed = run("ip", &["-4", "rule", "show"]).is_ok_and(|out| {
+        out.lines().any(|l| {
+            l.starts_with(&format!("{}:", EGRESS.table))
+                && l.contains(&format!("fwmark {0}/{0}", EGRESS.mark))
+                && l.contains(&format!("lookup {}", EGRESS.table))
+        })
+    });
+    if !armed {
+        return WgArmState::Disarmed;
+    }
+    match s.tunnel {
+        Some(t) => WgArmState::Armed(t.dns),
+        None => WgArmState::Disarmed,
+    }
+}
+/// Re-applies WireGuard's `OUWG_DNS` rule (switching between tunnel DNAT and `:6054`
+/// Remote DoH REDIRECT) under the standard transition + WireGuard lock order.
+pub(crate) fn reapply_dns_policy() -> Result<(), String> {
+    let _transition = crate::transition::lock();
+    let _guard = LOCK.lock().unwrap();
+    let s = load()?;
+    if !s.enabled || !Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
+        let _ = dns_doh::sync_wg_remote(None);
+        return Ok(());
+    }
+    let Some(t) = s.tunnel.as_ref() else {
+        return Ok(());
+    };
+    // Ensure table 10420 + ip rule stay armed BEFORE spawning/updating :6054 SmartDNS,
+    // and only replace firewall chains (never deleting ip rule 10420 mid-reload).
+    // If :6054 fails to start, fall back to plaintext tunnel DNS (`use_remote_doh = false`)
+    // inside `ou-wg0` so `OUWG_DNS` never points at a dead `:6054` listener, while still
+    // returning the sync error as a warning to the caller.
+    EGRESS.script(&EGRESS.arm_table_killswitch())?;
+    let (use_remote_doh, sync_err) = match dns_doh::sync_wg_remote(Some(&t.dns)) {
+        Ok(on) => (on, None),
+        Err(e) => (false, Some(e)),
+    };
+    EGRESS.script(&EGRESS.hold())?;
+    let res = EGRESS.script(&(EGRESS.cleanup_firewall_only() + &policy_for(&s, use_remote_doh)));
+    match res {
+        Ok(()) => {
+            EGRESS.script(&EGRESS.release())?;
+            match sync_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+        Err(err) => {
+            // Fail-closed: restore plaintext tunnel DNS if Remote DoH rules failed, and only
+            // release the transition guard once a valid tunnel policy is back in place.
+            if use_remote_doh {
+                let _ = dns_doh::sync_wg_remote(None);
+                if EGRESS
+                    .script(&(EGRESS.cleanup_firewall_only() + &policy_for(&s, false)))
+                    .is_ok()
+                {
+                    let _ = EGRESS.script(&EGRESS.release());
+                }
+            }
+            Err(err)
+        }
+    }
 }
 /// Saved state and readiness for the backend selector, read like `stored_enabled`: a
 /// running Clash switch holds the lock for minutes.
@@ -1108,5 +1217,21 @@ mod tests {
         assert!(!endpoint("a\n:80"));
         assert!(!address("0.0.0.0/0"));
         assert!(!key(&("A".repeat(43) + "=")));
+    }
+    #[test]
+    fn remote_doh_switches_tunnel_dns_to_local_redirect_port() {
+        let s = Settings {
+            enabled: true,
+            tunnel: Some(parse(&sample()).unwrap()),
+            ..Default::default()
+        };
+        let plain = policy_for(&s, false);
+        assert!(plain.contains("DNAT --to-destination 1.1.1.1"));
+        assert!(!plain.contains("REDIRECT --to-ports 6054"));
+
+        let doh = policy_for(&s, true);
+        assert!(doh.contains("REDIRECT --to-ports 6054"));
+        assert!(!doh.contains("DNAT --to-destination 1.1.1.1"));
+        assert!(doh.contains("--dport 6054 -j ACCEPT"));
     }
 }

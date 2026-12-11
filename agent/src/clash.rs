@@ -4,9 +4,10 @@
 //! on loopback and a Unix socket inside the root-only state directory.
 use crate::{
     clash_cfopt,
-    clash_config::{self, Options},
+    clash_config::{self, ManagedDns, Options},
     clash_ctl,
     clash_sub::{self, Usage},
+    dns_doh,
     egress::Egress,
     storage, wireguard,
 };
@@ -683,7 +684,13 @@ fn start_core() -> Result<(), String> {
 
 // ---------- Profile and policy ----------
 
-fn options(s: &Settings) -> Options<'_> {
+fn options<'a>(
+    s: &'a Settings,
+    managed: Option<&'a dns_doh::ManagedClashDns>,
+    has_geosite: bool,
+    lan_dns: Option<&'a str>,
+    tailscale_dns: Option<&'a str>,
+) -> Options<'a> {
     Options {
         proxy_mode: &s.proxy_mode,
         log_level: &s.log_level,
@@ -691,6 +698,15 @@ fn options(s: &Settings) -> Options<'_> {
         dns_mode: &s.dns_mode,
         iface: IFACE,
         controller: SOCKET,
+        managed_dns: managed.map(|m| ManagedDns {
+            local_servers: &m.local_servers,
+            remote_servers: &m.remote_servers,
+            bootstrap_servers: &m.bootstrap_servers,
+            extra_fake_ip_filter: &m.extra_fake_ip_filter,
+            has_geosite,
+            lan_dns,
+            tailscale_dns,
+        }),
     }
 }
 /// `<binary> -d <home> -t` against a candidate profile; the error is the core's own
@@ -727,6 +743,15 @@ fn rejection(output: &str) -> String {
         .unwrap_or("");
     log_message(line).chars().take(300).collect()
 }
+/// Last `(lan_ip, tailscale_magicdns_routed)` snapshot written into `PROFILE` while managed
+/// Clash DNS is active, so the supervisor recomposes automatically on `br-lan` IP or
+/// Tailscale MagicDNS route changes.
+static COMPOSED_PRIVATE_DNS: Mutex<Option<(Option<String>, bool)>> = Mutex::new(None);
+
+fn current_private_dns_env() -> (Option<String>, bool) {
+    (dns_doh::lan_ip(), dns_doh::tailscale_magicdns_routed())
+}
+
 /// Composes `map` with the settings' options into `candidate` and checks it with
 /// `<core> -t`; a rejected candidate is removed.
 fn test_composed(
@@ -736,9 +761,34 @@ fn test_composed(
     map: &Mapping,
     s: &Settings,
 ) -> Result<(), String> {
+    let env = dns_doh::clash_managed().then(current_private_dns_env);
+    test_composed_with_env(core, home, candidate, map, s, env.as_ref())
+}
+
+fn test_composed_with_env(
+    core: &Path,
+    home: &Path,
+    candidate: &Path,
+    map: &Mapping,
+    s: &Settings,
+    env: Option<&(Option<String>, bool)>,
+) -> Result<(), String> {
+    let managed = dns_doh::managed_clash_dns();
+    let has_geosite =
+        Path::new(GEODATA).join("GeoSite.dat").is_file() || home.join("GeoSite.dat").is_file();
+    let lan_dns = managed
+        .as_ref()
+        .and_then(|_| env.and_then(|(ip, _)| ip.as_deref()));
+    let tailscale_dns = managed
+        .as_ref()
+        .and_then(|_| env.and_then(|(_, ts)| ts.then_some("100.100.100.100")));
     storage::atomic_write(
         candidate,
-        clash_config::compose(map, &options(s)).as_bytes(),
+        clash_config::compose(
+            map,
+            &options(s, managed.as_ref(), has_geosite, lan_dns, tailscale_dns),
+        )
+        .as_bytes(),
     )
     .map_err(|_| "Cannot write Clash profile")?;
     test_profile(core, home, candidate).inspect_err(|_| {
@@ -754,18 +804,35 @@ fn active_text(s: &Settings) -> Result<String, String> {
 pub(crate) fn active_source() -> Result<Mapping, String> {
     clash_config::parse(&active_text(&load()?)?)
 }
+fn commit_composed_private_dns(env: Option<(Option<String>, bool)>) {
+    *COMPOSED_PRIVATE_DNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = env;
+}
+
 /// Composes the running profile from the active subscription and checks it. With a
 /// Cloudflare address picked, its rewrite goes in first; a profile the core refuses with
 /// it is written without it, so the optimization can never keep Clash down.
-fn write_profile(s: &Settings) -> Result<(), String> {
+/// Returns the managed private-DNS snapshot written into `PROFILE` so callers record it
+/// ONLY after `mihomo` has actually started or reloaded the new file.
+fn write_profile(s: &Settings) -> Result<Option<(Option<String>, bool)>, String> {
     let text = active_text(s)?;
     let mut map = clash_config::parse(&text)?;
     let candidate = Path::new(HOME).join(".config.candidate.yaml");
+    let env = dns_doh::clash_managed().then(current_private_dns_env);
     if clash_cfopt::rewrite(&mut map) {
-        match test_composed(Path::new(MIHOMO), Path::new(HOME), &candidate, &map, s) {
+        match test_composed_with_env(
+            Path::new(MIHOMO),
+            Path::new(HOME),
+            &candidate,
+            &map,
+            s,
+            env.as_ref(),
+        ) {
             Ok(()) => {
-                return fs::rename(&candidate, PROFILE)
-                    .map_err(|_| "Cannot install Clash profile".into())
+                fs::rename(&candidate, PROFILE)
+                    .map_err(|_| "Cannot install Clash profile".to_string())?;
+                return Ok(env);
             }
             Err(e) => {
                 clash_cfopt::rejected(&e);
@@ -773,8 +840,27 @@ fn write_profile(s: &Settings) -> Result<(), String> {
             }
         }
     }
-    test_composed(Path::new(MIHOMO), Path::new(HOME), &candidate, &map, s)?;
-    fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".into())
+    test_composed_with_env(
+        Path::new(MIHOMO),
+        Path::new(HOME),
+        &candidate,
+        &map,
+        s,
+        env.as_ref(),
+    )?;
+    fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".to_string())?;
+    Ok(env)
+}
+fn reload_profile_locked(s: &Settings) -> Result<(), String> {
+    let env = write_profile(s)?;
+    ctl(
+        "PUT",
+        "/configs?force=true",
+        Some(&json!({"path":"","payload":""})),
+        60,
+    )?;
+    commit_composed_private_dns(env);
+    Ok(())
 }
 /// Rewrites the running profile from saved settings and reloads the core, as a refresh
 /// of the active subscription does; for the Cloudflare optimizer.
@@ -785,14 +871,17 @@ pub(crate) fn reload_profile() -> Result<(), String> {
     if !s.enabled || !core_running() {
         return Err("Clash is not running".into());
     }
-    write_profile(&s)?;
-    ctl(
-        "PUT",
-        "/configs?force=true",
-        Some(&json!({"path":"","payload":""})),
-        60,
-    )
-    .map(|_| ())
+    reload_profile_locked(&s)
+}
+/// Like `reload_profile`, but a no-op when Clash is off or not running (used by `dns_doh`).
+pub(crate) fn reload_profile_if_running() -> Result<(), String> {
+    let _transition = crate::transition::lock();
+    let _guard = LOCK.lock().unwrap();
+    let s = load()?;
+    if !s.enabled || !core_running() {
+        return Ok(());
+    }
+    reload_profile_locked(&s)
 }
 /// Checks a downloaded profile before it may replace a stored one, whether or not Clash
 /// is on and the subscription active: composed with `s`'s options like `write_profile`
@@ -823,7 +912,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     validate(s)?;
     prerequisites()?;
     ensure_dirs()?;
-    write_profile(s)?;
+    let env = write_profile(s)?;
     EGRESS.claim()?;
     if core_running() {
         ctl(
@@ -835,6 +924,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     } else {
         start_core()?;
     }
+    commit_composed_private_dns(env);
     // A stack change recreates the device; wait for it before routing to it.
     for _ in 0..50 {
         if Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
@@ -930,6 +1020,12 @@ pub(crate) struct Suspended(Settings);
 /// Whether Clash is saved as on. Read without the lock (atomic file replacement).
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
+}
+/// Saved proxy mode (`rule`, `global`, `direct`). Read without the lock.
+pub(crate) fn stored_proxy_mode() -> String {
+    load()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_else(|_| "rule".into())
 }
 /// Saved state and readiness for the backend selector, read like `stored_enabled`.
 pub(crate) fn summary() -> Result<Value, String> {
@@ -1240,6 +1336,16 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
             persist(&next)
         } else if active_changed(&old, &next) || profile_changed {
             transact(&old, &next, wg_on, &undo)
+        } else if old.proxy_mode != next.proxy_mode && dns_doh::clash_managed() {
+            // Managed DoH changes the generated `dns:` block per mode (Rule / Global / Direct),
+            // so hot-reload the full composed profile instead of a mode-only PATCH.
+            match reload_profile_locked(&next) {
+                Ok(()) => persist(&next),
+                Err(e) => {
+                    let _ = write_profile(&old);
+                    Err(e)
+                }
+            }
         } else if old.proxy_mode != next.proxy_mode || old.log_level != next.log_level {
             // Runtime-only: patch the live core, then keep the profile consistent for restarts.
             ctl(
@@ -1300,15 +1406,7 @@ fn refresh_subscription(id: u64) -> Result<(), String> {
     let previous_meta = meta(id);
     store(id, &fetched)?;
     if s.enabled && s.active_subscription == Some(id) && core_running() {
-        let reload = write_profile(&s).and_then(|_| {
-            ctl(
-                "PUT",
-                "/configs?force=true",
-                Some(&json!({"path":"","payload":""})),
-                60,
-            )
-        });
-        if let Err(e) = reload {
+        if let Err(e) = reload_profile_locked(&s) {
             // The core keeps its running config; put the files it restarts from back too.
             if let Some(bytes) = previous {
                 let _ = storage::atomic_write(&sub_path(id, "yaml"), &bytes);
@@ -1479,6 +1577,7 @@ pub fn start() {
     std::thread::spawn(|| {
         let mut tick: u64 = 0;
         let mut retry_at = Instant::now();
+        let mut dns_retry_at = Instant::now();
         let mut backoff = Duration::from_secs(5);
         loop {
             let first = tick == 0;
@@ -1510,6 +1609,22 @@ pub fn start() {
                         } else {
                             retry_at = Instant::now() + backoff;
                             backoff = (backoff * 2).min(Duration::from_secs(300));
+                        }
+                    } else if s.enabled && core_running() {
+                        // Automatically recompose & hot-reload when managed Clash DNS env
+                        // (`br-lan` IP or Tailscale MagicDNS route) drifts OR when a prior
+                        // `managed <-> profile` reload failed transiently. Uses a dedicated
+                        // `dns_retry_at` so transient DNS reload errors never delay crash recovery.
+                        let desired = dns_doh::clash_managed().then(current_private_dns_env);
+                        let applied = COMPOSED_PRIVATE_DNS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if desired != applied && Instant::now() >= dns_retry_at {
+                            if let Err(e) = reload_profile_locked(&s) {
+                                log_line(&format!("openui: managed DNS env reload failed: {e}"));
+                                dns_retry_at = Instant::now() + Duration::from_secs(15);
+                            }
                         }
                     } else if !s.enabled
                         && ((first && EGRESS.owned()) || (tick.is_multiple_of(6) && EGRESS.held()))
@@ -1877,7 +1992,10 @@ echo "configuration file $5 test is successful"
         let tested = fs::read_to_string(root.join("tested.yaml")).unwrap();
         assert_eq!(
             tested,
-            clash_config::compose(&profile("aes-128-gcm"), &options(&s))
+            clash_config::compose(
+                &profile("aes-128-gcm"),
+                &options(&s, None, false, None, None),
+            )
         );
         assert!(tested.contains("stack: gvisor") && tested.contains("mode: global"));
         assert_eq!(left_in_home(), 0);
@@ -1917,7 +2035,7 @@ echo "configuration file $5 test is successful"
             let o = Options {
                 log_level: "info",
                 controller: socket.to_str().unwrap(),
-                ..options(&s)
+                ..options(&s, None, false, None, None)
             };
             let text = clash_config::compose(&clash_config::parse(profile).unwrap(), &o);
             fs::write(p.join("config.yaml"), text).unwrap();
