@@ -263,19 +263,20 @@ fn route(client: &str) -> Value {
     check("route", status, data, detail)
 }
 /// Where `-S <chain>` output jumps to the owned chain: `None` when missing, `Some(false)`
-/// when a rule that is not one of ours comes first. OpenUI's non-conflicting sibling chains
-/// (`OUDNS_*` for Local DoH, `OUUP_*` for Wi-Fi relay) are allowed ahead of Clash hooks because
-/// they match `0/0x60000000` (unmarked traffic) or non-53 ports and never intercept Clash flows.
+/// when a conflicting rule comes first. For `nat PREROUTING` (`DNS`), OpenUI's sibling
+/// chains (`OUDNS_LAN`, `OUUP_DNS`) are allowed ahead because they explicitly match
+/// `0/0x60000000` (unmarked traffic). For `filter FORWARD` (`FWD`) and `filter INPUT`
+/// (`DNS4`), only Clash's own guards (`OUCL_HOLD`, `OUCL_HD`) may sit ahead so `OUUP_FWD`
+/// or `OUDNS_IN` cannot accept traffic before Clash's fail-closed kill-switches run.
 fn hook_first(rules: &str, prefix: &str, own: &str) -> Option<bool> {
     let jumps: Vec<&str> = rules.lines().filter(|l| l.starts_with("-A ")).collect();
     let target = format!("-j {prefix}_{own}");
     let at = jumps.iter().position(|l| l.ends_with(&target))?;
     let ours = format!("-j {prefix}_");
-    Some(
-        jumps[..at]
-            .iter()
-            .all(|l| l.contains(&ours) || l.contains("-j OUDNS_") || l.contains("-j OUUP_")),
-    )
+    let allow_sibling = own == "DNS";
+    Some(jumps[..at].iter().all(|l| {
+        l.contains(&ours) || (allow_sibling && (l.contains("-j OUDNS_") || l.contains("-j OUUP_")))
+    }))
 }
 /// Where `-S PREROUTING` jumps to `{prefix}_MARK` in `mangle`: must be present and after
 /// any stock mark writers (such as B31's `mark_not_accel`, which overwrites the full 32-bit
@@ -485,6 +486,10 @@ mod tests {
         assert_eq!(hook_first(with_doh, "OUCL", "DNS"), Some(true));
         let pushed = "-P FORWARD DROP\n-A FORWARD -j QCMAP_FWD\n-A FORWARD -j OUCL_FWD\n";
         assert_eq!(hook_first(pushed, "OUCL", "FWD"), Some(false));
+        let ouup_ahead = "-P FORWARD DROP\n-A FORWARD -j OUUP_FWD\n-A FORWARD -j OUCL_FWD\n";
+        assert_eq!(hook_first(ouup_ahead, "OUCL", "FWD"), Some(false));
+        let oudns_ahead = "-P INPUT DROP\n-A INPUT -j OUDNS_IN\n-A INPUT -j OUCL_DNS4\n";
+        assert_eq!(hook_first(oudns_ahead, "OUCL", "DNS4"), Some(false));
         assert_eq!(hook_first("-A INPUT -j OUCL_DNS4\n", "OUCL", "DNS"), None);
         // `mangle PREROUTING` MARK must come AFTER stock mark writers like B31's `mark_not_accel`.
         let b31_mangle = "-P PREROUTING ACCEPT\n-A PREROUTING -j mark_not_accel\n-A PREROUTING -j remote_mark\n-A PREROUTING -j OUCL_MARK\n";

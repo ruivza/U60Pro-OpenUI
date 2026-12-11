@@ -15,6 +15,7 @@ use crate::{clash, clock_sync, egress, storage, tailscale, wifi_uplink, wireguar
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -799,9 +800,20 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
     for ((bin, table, hook, chain), active) in HOOKS.iter().zip(active_flags) {
         let c = format!("{p}_{chain}");
         if active {
-            out.push_str(&format!(
-                "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
-            ));
+            if *bin == "iptables" && *table == "filter" && *hook == "INPUT" && *chain == "IN" {
+                // Keep `OUDNS_IN` AFTER any active tunnel DNS guard (`OUWG_DNS4`/`OUCL_DNS4`
+                // and `_HD`) so tunnel-protected clients cannot bypass fail-closed DNS via
+                // `:6053` before `{p}_DNS4` rejects them, while remaining ahead of stock DROP.
+                out.push_str(&format!(
+                    "while iptables -w 2 -t filter -C INPUT -j {c} 2>/dev/null; do iptables -w 2 -t filter -D INPUT -j {c} || break; done\n\
+                     pos=$(iptables -w 2 -t filter -S INPUT | awk '$1 == \"-A\" && $2 == \"INPUT\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(DNS4|HD)($| )/) last = n }} END {{ print last + 1 }}')\n\
+                     iptables -w 2 -t filter -I INPUT \"$pos\" -j {c}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
+                ));
+            }
         } else {
             out.push_str(&format!(
                 "while {bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null; do {bin} -w 2 -t {table} -D {hook} -j {c} || break; done\n"
@@ -828,6 +840,11 @@ fn firewall_hooks_check(plan: FirewallPlan<'_>) -> String {
                 "{bin} -w 2 -t {table} -C {hook} -j {p}_{chain} 2>/dev/null\n"
             ));
         }
+    }
+    if plan.local_port_open || plan.wg_port_open {
+        out.push_str(&format!(
+            "iptables -w 2 -t filter -S INPUT | awk -v c=\"{p}_IN\" '$1 == \"-A\" && $2 == \"INPUT\" {{ if ($0 == \"-A INPUT -j \" c) seen = 1; else if (seen && $0 ~ /-j OU(WG|CL)_(DNS4|HD)($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'\n"
+        ));
     }
     out
 }
@@ -1275,12 +1292,78 @@ fn proc_alive(slot: &mut Option<Proc>) -> Option<(u32, u64)> {
     }
 }
 
+fn parse_proc_net_line(line: &str) -> Option<(u16, &str, u64)> {
+    let mut cols = line.split_ascii_whitespace();
+    let local = cols.nth(1)?;
+    let state = cols.nth(1)?;
+    let inode = cols.nth(5)?.parse::<u64>().ok()?;
+    let port_hex = local.rsplit_once(':')?.1;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    Some((port, state, inode))
+}
+
+fn proc_socket_inodes(pid: u32) -> HashSet<u64> {
+    let mut inodes = HashSet::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return inodes;
+    };
+    for entry in entries.flatten() {
+        if let Ok(target) = fs::read_link(entry.path()) {
+            let s = target.to_string_lossy();
+            if let Some(id) = s
+                .strip_prefix("socket:[")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                inodes.insert(id);
+            }
+        }
+    }
+    inodes
+}
+
+fn net_table_has_socket(
+    pid: u32,
+    table: &str,
+    port: u16,
+    required_state: Option<&str>,
+    inodes: &HashSet<u64>,
+) -> bool {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+        return false;
+    };
+    text.lines().skip(1).any(|line| {
+        parse_proc_net_line(line).is_some_and(|(p, st, inode)| {
+            p == port
+                && required_state.is_none_or(|req| st.eq_ignore_ascii_case(req))
+                && inodes.contains(&inode)
+        })
+    })
+}
+
+fn pid_owns_listeners(pid: u32, port: u16, extra_udp_port: Option<u16>) -> bool {
+    let inodes = proc_socket_inodes(pid);
+    if inodes.is_empty() {
+        return false;
+    }
+    let has_tcp = net_table_has_socket(pid, "tcp", port, Some("0A"), &inodes)
+        || net_table_has_socket(pid, "tcp6", port, Some("0A"), &inodes);
+    let has_udp = net_table_has_socket(pid, "udp", port, None, &inodes)
+        || net_table_has_socket(pid, "udp6", port, None, &inodes);
+    let has_extra = extra_udp_port.is_none_or(|ep| {
+        net_table_has_socket(pid, "udp", ep, None, &inodes)
+            || net_table_has_socket(pid, "udp6", ep, None, &inodes)
+    });
+    has_tcp && has_udp && has_extra
+}
+
 fn start_smartdns(
     slot: &mut Option<Proc>,
     conf_path: &str,
     pidfile: &str,
     conf_text: String,
     port: u16,
+    extra_udp_port: Option<u16>,
 ) -> Result<bool, String> {
     if !Path::new(SMARTDNS).is_file() {
         return Err("SmartDNS binary missing: install /data/bin/smartdns".into());
@@ -1319,26 +1402,26 @@ fn start_smartdns(
         conf_text,
         started: Instant::now(),
     });
-    // Wait up to 3s for listener socket readiness (non-fatal if upstream WAN isn't up yet).
+    // Wait up to 3s for THIS SmartDNS process to bind its TCP and UDP listener sockets.
+    // Checking `/proc/{pid}/fd` + `/proc/{pid}/net/{tcp,udp}` avoids false positives when an
+    // unrelated process already occupies `port`.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if proc_alive(slot).is_none() {
             return Err("SmartDNS exited immediately after startup".into());
         }
-        if std::net::TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(150),
-        )
-        .is_ok()
-        {
+        if pid_owns_listeners(pid, port, extra_udp_port) {
             return Ok(true);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     if proc_alive(slot).is_none() {
         return Err("SmartDNS exited immediately after startup".into());
     }
-    Ok(true)
+    stop_proc(slot, pidfile);
+    Err(format!(
+        "SmartDNS did not bind listener port {port} within startup timeout"
+    ))
 }
 
 fn rss_kib(pid: u32) -> u64 {
@@ -1392,69 +1475,93 @@ pub(crate) fn tailscale_magicdns_routed() -> bool {
 }
 
 /// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 6054).
-/// Called by `wireguard.rs` BEFORE attaching `OUWG_DNS` and on WireGuard disable.
+/// Called by `wireguard.rs` AFTER arming `table 10420` and BEFORE attaching `OUWG_DNS`.
 /// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 6054`.
 pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
-    let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(tunnel_dns) = wg_tunnel_dns else {
-        stop_proc(&mut slot, WG_PID);
-        RUNTIME_STATUS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wg_remote_error = None;
-        wake();
-        return Ok(false);
-    };
-    let s = load()?;
-    if !s.wireguard_remote_doh {
-        stop_proc(&mut slot, WG_PID);
-        RUNTIME_STATUS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wg_remote_error = None;
-        wake();
-        return Ok(false);
-    }
-    let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
-    let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
-    let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
-    let res = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT);
-    match res {
-        Ok(restarted) => {
-            // If `:6054` just started with domain-based remote upstreams, wait out SmartDNS's
-            // brief immediate `RCODE 2` (`pending_server`) window without stalling offline peers.
-            if restarted && has_domain_upstream(&s.remote_servers) {
-                let deadline = Instant::now() + Duration::from_secs(6);
-                while Instant::now() < deadline {
-                    match udp_probe(
-                        WG_REMOTE_PORT,
-                        REMOTE_PROBE_DOMAIN,
-                        Duration::from_millis(300),
-                    ) {
-                        Err(e) if e.contains("RCODE 2") => {
-                            std::thread::sleep(Duration::from_millis(300));
-                        }
-                        _ => break,
-                    }
-                }
-            }
-            RUNTIME_STATUS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .wg_remote_error = None;
-            wake();
-            Ok(true)
-        }
-        Err(e) => {
+    sync_wg_remote_inner(wg_tunnel_dns, true)
+}
+
+/// Like `sync_wg_remote`, but does not wake the DNS supervisor (used by `wireguard::apply()`
+/// right before tearing down `table 10420` so the supervisor cannot race to respawn `:6054`).
+pub(crate) fn sync_wg_remote_quiet(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
+    sync_wg_remote_inner(wg_tunnel_dns, false)
+}
+
+fn sync_wg_remote_inner(
+    wg_tunnel_dns: Option<&str>,
+    notify_supervisor: bool,
+) -> Result<bool, String> {
+    let (restarted, has_domain) = {
+        let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tunnel_dns) = wg_tunnel_dns else {
             stop_proc(&mut slot, WG_PID);
             RUNTIME_STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .wg_remote_error = Some(e.clone());
-            wake();
-            Err(e)
+                .wg_remote_error = None;
+            drop(slot);
+            if notify_supervisor {
+                wake();
+            }
+            return Ok(false);
+        };
+        let s = load()?;
+        if !s.wireguard_remote_doh {
+            stop_proc(&mut slot, WG_PID);
+            RUNTIME_STATUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wg_remote_error = None;
+            drop(slot);
+            if notify_supervisor {
+                wake();
+            }
+            return Ok(false);
+        }
+        let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
+        let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
+        let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
+        match start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT, None) {
+            Ok(restarted) => (restarted, has_domain_upstream(&s.remote_servers)),
+            Err(e) => {
+                stop_proc(&mut slot, WG_PID);
+                RUNTIME_STATUS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wg_remote_error = Some(e.clone());
+                drop(slot);
+                if notify_supervisor {
+                    wake();
+                }
+                return Err(e);
+            }
+        }
+    };
+    // Run the brief `RCODE 2` (`pending_server`) warmup AFTER dropping `WG_PROC_LOCK` so
+    // `GET /api/dns/doh` never blocks while SmartDNS promotes domain-based remote upstreams.
+    if restarted && has_domain {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            match udp_probe(
+                WG_REMOTE_PORT,
+                REMOTE_PROBE_DOMAIN,
+                Duration::from_millis(300),
+            ) {
+                Err(e) if e.contains("RCODE 2") => {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                _ => break,
+            }
         }
     }
+    RUNTIME_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .wg_remote_error = None;
+    if notify_supervisor {
+        wake();
+    }
+    Ok(true)
 }
 
 pub(crate) fn wg_remote_running() -> bool {
@@ -1483,6 +1590,8 @@ struct SupervisorState {
     last_healthy: bool,
     consecutive_fails: u32,
     config_error_cleaned: bool,
+    wg_retry_at: Instant,
+    wg_backoff: Duration,
 }
 
 impl SupervisorState {
@@ -1494,6 +1603,8 @@ impl SupervisorState {
             last_healthy: false,
             consecutive_fails: 0,
             config_error_cleaned: false,
+            wg_retry_at: Instant::now(),
+            wg_backoff: LOOP_TICK,
         }
     }
 }
@@ -1599,6 +1710,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     let installed = Path::new(SMARTDNS).is_file();
     let mut local_up = false;
     let mut local_restarted = false;
+    let mut local_uptime: u64 = 0;
     let mut local_error: Option<String> = None;
 
     if s.enabled && installed {
@@ -1608,10 +1720,18 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         match render_local_conf(&s, LOCAL_PORT, ca, hosts, leases) {
             Ok(conf) => {
                 let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
-                match start_smartdns(&mut slot, LOCAL_CONF, LOCAL_PID, conf, LOCAL_PORT) {
+                match start_smartdns(
+                    &mut slot,
+                    LOCAL_CONF,
+                    LOCAL_PID,
+                    conf,
+                    LOCAL_PORT,
+                    Some(LOCAL_PROBE_PORT),
+                ) {
                     Ok(restarted) => {
                         local_up = true;
                         local_restarted = restarted;
+                        local_uptime = proc_alive(&mut slot).map_or(0, |(_, up)| up);
                     }
                     Err(e) => local_error = Some(e),
                 }
@@ -1651,23 +1771,55 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         }
     }
 
-    // Keep WG Remote SmartDNS alive if WireGuard is enabled + option enabled.
-    let wg_dns = wireguard::active_dns();
+    // Supervise WG Remote SmartDNS (:6054) ONLY when WireGuard is not mid-transition AND
+    // `ou-wg0` + `table 10420` kill-switch rule are verified armed in the kernel. Never call
+    // `wake()` from inside the supervisor (prevents self-wake storms if :6054 cannot bind).
     if s.wireguard_remote_doh && installed {
-        if let Some(ref dns_ip) = wg_dns {
-            if !wg_remote_running() {
-                let _ = sync_wg_remote(Some(dns_ip));
+        if wg_remote_running() {
+            sup.wg_backoff = LOOP_TICK;
+            // Stop orphaned :6054 only when WireGuard is definitely off (both saved off and
+            // `ou-wg0` absent); mid-transition stops are handled by `wireguard::apply()`.
+            if !wireguard::stored_enabled() && !Path::new("/sys/class/net/ou-wg0").exists() {
+                let _ = sync_wg_remote_inner(None, false);
             }
-        } else if wg_remote_running() {
-            let _ = sync_wg_remote(None);
+        } else if Instant::now() >= sup.wg_retry_at {
+            if let Some(dns_ip) = wireguard::try_armed_dns() {
+                match sync_wg_remote_inner(Some(&dns_ip), false) {
+                    Ok(_) => {
+                        sup.wg_backoff = LOOP_TICK;
+                    }
+                    Err(_) => {
+                        sup.wg_retry_at = Instant::now() + sup.wg_backoff;
+                        sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+                    }
+                }
+            } else if !wireguard::stored_enabled() {
+                sup.wg_backoff = LOOP_TICK;
+                sup.wg_retry_at = Instant::now();
+            }
         }
-    } else if wg_remote_running() {
-        let _ = sync_wg_remote(None);
+    } else {
+        if wg_remote_running() {
+            let _ = sync_wg_remote_inner(None, false);
+        } else {
+            RUNTIME_STATUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wg_remote_error = None;
+        }
+        sup.wg_backoff = LOOP_TICK;
+        sup.wg_retry_at = Instant::now();
     }
     let wg_up = wg_remote_running();
 
+    // Check dynamic suppression gates BEFORE spending up to 5–10 s on external DoH probes so
+    // entering Wi-Fi captive-portal login or Tailscale Exit Node detaches OUDNS_* immediately.
+    let pre_gated = !clock_sync::clock_plausible()
+        || tailscale::exit_node_active()
+        || wifi_uplink::portal_active();
+
     let now = Instant::now();
-    let local_healthy = if local_up {
+    let local_healthy = if local_up && !pre_gated {
         if should_run_probe(
             woken || local_restarted,
             sup.last_healthy,
@@ -1677,7 +1829,8 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             HEALTHY_PROBE_EVERY,
         ) {
             sup.last_probe = Some(now);
-            let warmup = local_restarted && has_domain_upstream(&s.local_servers);
+            let warmup = (local_restarted || local_uptime < DOMAIN_COLD_START_GRACE.as_secs())
+                && has_domain_upstream(&s.local_servers);
             if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, true).is_ok() {
                 sup.consecutive_fails = 0;
                 true
@@ -2640,6 +2793,28 @@ mod tests {
             }
             Err(e) => panic!("seccomp filter installation failed: {e}"),
         }
+    }
+
+    #[test]
+    fn parse_proc_net_line_matches_tcp_listen_and_udp_bound() {
+        let tcp_line = "   0: 00000000:17A6 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 663308 1 0000000000000000 100 0 0 10 1";
+        let udp_line = "  71: 00000000:17A6 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 663307 2 0000000000000000 0";
+        assert_eq!(parse_proc_net_line(tcp_line), Some((6054, "0A", 663308)));
+        assert_eq!(parse_proc_net_line(udp_line), Some((6054, "07", 663307)));
+        assert_eq!(parse_proc_net_line("malformed"), None);
+    }
+
+    #[test]
+    fn pid_owns_listeners_matches_self_and_rejects_foreign_pid() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let extra = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let extra_port = extra.local_addr().unwrap().port();
+        let me = std::process::id();
+        assert!(pid_owns_listeners(me, port, Some(extra_port)));
+        assert!(!pid_owns_listeners(1, port, Some(extra_port)));
+        drop((tcp, udp, extra));
     }
 
     #[test]

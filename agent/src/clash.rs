@@ -804,10 +804,18 @@ fn active_text(s: &Settings) -> Result<String, String> {
 pub(crate) fn active_source() -> Result<Mapping, String> {
     clash_config::parse(&active_text(&load()?)?)
 }
+fn commit_composed_private_dns(env: Option<(Option<String>, bool)>) {
+    *COMPOSED_PRIVATE_DNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = env;
+}
+
 /// Composes the running profile from the active subscription and checks it. With a
 /// Cloudflare address picked, its rewrite goes in first; a profile the core refuses with
 /// it is written without it, so the optimization can never keep Clash down.
-fn write_profile(s: &Settings) -> Result<(), String> {
+/// Returns the managed private-DNS snapshot written into `PROFILE` so callers record it
+/// ONLY after `mihomo` has actually started or reloaded the new file.
+fn write_profile(s: &Settings) -> Result<Option<(Option<String>, bool)>, String> {
     let text = active_text(s)?;
     let mut map = clash_config::parse(&text)?;
     let candidate = Path::new(HOME).join(".config.candidate.yaml");
@@ -824,10 +832,7 @@ fn write_profile(s: &Settings) -> Result<(), String> {
             Ok(()) => {
                 fs::rename(&candidate, PROFILE)
                     .map_err(|_| "Cannot install Clash profile".to_string())?;
-                *COMPOSED_PRIVATE_DNS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = env;
-                return Ok(());
+                return Ok(env);
             }
             Err(e) => {
                 clash_cfopt::rejected(&e);
@@ -844,9 +849,17 @@ fn write_profile(s: &Settings) -> Result<(), String> {
         env.as_ref(),
     )?;
     fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".to_string())?;
-    *COMPOSED_PRIVATE_DNS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = env;
+    Ok(env)
+}
+fn reload_profile_locked(s: &Settings) -> Result<(), String> {
+    let env = write_profile(s)?;
+    ctl(
+        "PUT",
+        "/configs?force=true",
+        Some(&json!({"path":"","payload":""})),
+        60,
+    )?;
+    commit_composed_private_dns(env);
     Ok(())
 }
 /// Rewrites the running profile from saved settings and reloads the core, as a refresh
@@ -858,14 +871,7 @@ pub(crate) fn reload_profile() -> Result<(), String> {
     if !s.enabled || !core_running() {
         return Err("Clash is not running".into());
     }
-    write_profile(&s)?;
-    ctl(
-        "PUT",
-        "/configs?force=true",
-        Some(&json!({"path":"","payload":""})),
-        60,
-    )
-    .map(|_| ())
+    reload_profile_locked(&s)
 }
 /// Like `reload_profile`, but a no-op when Clash is off or not running (used by `dns_doh`).
 pub(crate) fn reload_profile_if_running() -> Result<(), String> {
@@ -875,14 +881,7 @@ pub(crate) fn reload_profile_if_running() -> Result<(), String> {
     if !s.enabled || !core_running() {
         return Ok(());
     }
-    write_profile(&s)?;
-    ctl(
-        "PUT",
-        "/configs?force=true",
-        Some(&json!({"path":"","payload":""})),
-        60,
-    )
-    .map(|_| ())
+    reload_profile_locked(&s)
 }
 /// Checks a downloaded profile before it may replace a stored one, whether or not Clash
 /// is on and the subscription active: composed with `s`'s options like `write_profile`
@@ -913,7 +912,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     validate(s)?;
     prerequisites()?;
     ensure_dirs()?;
-    write_profile(s)?;
+    let env = write_profile(s)?;
     EGRESS.claim()?;
     if core_running() {
         ctl(
@@ -925,6 +924,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     } else {
         start_core()?;
     }
+    commit_composed_private_dns(env);
     // A stack change recreates the device; wait for it before routing to it.
     for _ in 0..50 {
         if Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
@@ -1593,6 +1593,7 @@ pub fn start() {
     std::thread::spawn(|| {
         let mut tick: u64 = 0;
         let mut retry_at = Instant::now();
+        let mut dns_retry_at = Instant::now();
         let mut backoff = Duration::from_secs(5);
         loop {
             let first = tick == 0;
@@ -1625,27 +1626,20 @@ pub fn start() {
                             retry_at = Instant::now() + backoff;
                             backoff = (backoff * 2).min(Duration::from_secs(300));
                         }
-                    } else if s.enabled && core_running() && dns_doh::clash_managed() {
-                        // Automatically recompose & hot-reload managed Clash DNS if `br-lan` IP
-                        // or Tailscale MagicDNS routing changed after startup.
-                        let now_env = current_private_dns_env();
-                        let stale = COMPOSED_PRIVATE_DNS
+                    } else if s.enabled && core_running() {
+                        // Automatically recompose & hot-reload when managed Clash DNS env
+                        // (`br-lan` IP or Tailscale MagicDNS route) drifts OR when a prior
+                        // `managed <-> profile` reload failed transiently. Uses a dedicated
+                        // `dns_retry_at` so transient DNS reload errors never delay crash recovery.
+                        let desired = dns_doh::clash_managed().then(current_private_dns_env);
+                        let applied = COMPOSED_PRIVATE_DNS
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            != Some(&now_env);
-                        if stale && Instant::now() >= retry_at {
-                            if let Err(e) = write_profile(&s).and_then(|()| {
-                                ctl(
-                                    "PUT",
-                                    "/configs?force=true",
-                                    Some(&json!({"path":"","payload":""})),
-                                    60,
-                                )
-                                .map(|_| ())
-                            }) {
+                            .clone();
+                        if desired != applied && Instant::now() >= dns_retry_at {
+                            if let Err(e) = reload_profile_locked(&s) {
                                 log_line(&format!("openui: managed DNS env reload failed: {e}"));
-                                retry_at = Instant::now() + Duration::from_secs(15);
+                                dns_retry_at = Instant::now() + Duration::from_secs(15);
                             }
                         }
                     } else if !s.enabled

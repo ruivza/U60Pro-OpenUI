@@ -1326,9 +1326,19 @@ fn hook_script() -> String {
     let mut out = String::new();
     for (bin, table, hook, chain) in HOOKS {
         let c = format!("{PREFIX}_{chain}");
-        out.push_str(&format!(
-            "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
-        ));
+        if bin == "iptables" && table == "filter" && hook == "FORWARD" && chain == "FWD" {
+            // Place `OUUP_FWD` AFTER any active tunnel kill-switch (`OUWG_FWD`/`OUCL_FWD`
+            // and `_HOLD`) so `OUUP_FWD -i br-lan -o ou-sta0 -j ACCEPT` can never bypass a
+            // selected client's fail-closed tunnel guard when Wi-Fi uplink starts after it.
+            out.push_str(&format!(
+                "while iptables -w 2 -t filter -C FORWARD -j {c} 2>/dev/null; do iptables -w 2 -t filter -D FORWARD -j {c} || break; done\n\
+                 iptables -w 2 -t filter -I FORWARD \"$(iptables -w 2 -t filter -S FORWARD | awk '$1 == \"-A\" && $2 == \"FORWARD\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(FWD|HOLD)($| )/) last = n }} END {{ print last + 1 }}')\" -j {c}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "{bin} -w 2 -t {table} -C {hook} -j {c} 2>/dev/null || {bin} -w 2 -t {table} -I {hook} 1 -j {c}\n"
+            ));
+        }
     }
     out
 }

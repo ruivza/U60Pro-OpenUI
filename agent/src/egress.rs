@@ -279,11 +279,15 @@ done
                 out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport {port} -j ACCEPT\n"));
             }
         }
+        let local_doh_port = crate::dns_doh::LOCAL_PORT;
         for proto in ["tcp", "udp"] {
-            out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REJECT\n"));
+            for port in [53u16, local_doh_port] {
+                out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport {port} -j REJECT\n"));
+            }
         }
-        // Mark-independent IPv4 port-53 guard: selected LAN clients whose fwmark was wiped
-        // must not fall through to stock router dnsmasq either.
+        // Mark-independent IPv4 DNS guard: selected LAN clients whose fwmark was wiped (or
+        // that dial `<lan_ip>:6053` directly while the tunnel is down) must not fall through
+        // to stock router dnsmasq OR Local DoH `:6053`.
         out.push_str(&format!(
             "iptables -w 2 -A {p}_DNS4 ! -i br-lan -j RETURN\n"
         ));
@@ -294,16 +298,20 @@ done
                 ));
             }
             for proto in ["tcp", "udp"] {
-                out.push_str(&format!(
-                    "iptables -w 2 -A {p}_DNS4 -p {proto} --dport 53 -j REJECT\n"
-                ));
+                for port in [53u16, local_doh_port] {
+                    out.push_str(&format!(
+                        "iptables -w 2 -A {p}_DNS4 -p {proto} --dport {port} -j REJECT\n"
+                    ));
+                }
             }
         } else {
             for m in macs {
                 for proto in ["tcp", "udp"] {
-                    out.push_str(&format!(
-                        "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -p {proto} --dport 53 -j REJECT\n"
-                    ));
+                    for port in [53u16, local_doh_port] {
+                        out.push_str(&format!(
+                            "iptables -w 2 -A {p}_DNS4 -m mac --mac-source {m} -p {proto} --dport {port} -j REJECT\n"
+                        ));
+                    }
                 }
             }
         }
@@ -325,6 +333,7 @@ done
     // and the router's own WAN connection remain available for recovery.
     pub fn hold(&self) -> String {
         let p = self.prefix;
+        let local_doh_port = crate::dns_doh::LOCAL_PORT;
         format!(
             r#"
 set -eu
@@ -334,7 +343,9 @@ for bin in iptables ip6tables; do
  $bin -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null || $bin -w 2 -I FORWARD 1 -j {p}_HOLD
  $bin -w 2 -N {p}_HD 2>/dev/null || true
  for proto in udp tcp; do
- $bin -w 2 -C {p}_HD -i br-lan -p $proto --dport 53 -j REJECT 2>/dev/null || $bin -w 2 -A {p}_HD -i br-lan -p $proto --dport 53 -j REJECT
+  for port in 53 {local_doh_port}; do
+   $bin -w 2 -C {p}_HD -i br-lan -p $proto --dport $port -j REJECT 2>/dev/null || $bin -w 2 -A {p}_HD -i br-lan -p $proto --dport $port -j REJECT
+  done
  done
  $bin -w 2 -C INPUT -j {p}_HD 2>/dev/null || $bin -w 2 -I INPUT 1 -j {p}_HD
 done
@@ -398,7 +409,8 @@ done
         let prefix = format!("{}_", self.prefix);
         for bin in ["iptables", "ip6tables"] {
             for t in ["filter", "nat", "mangle"] {
-                if run(bin, &["-t", t, "-S"]).is_ok_and(|s| s.contains(&prefix) || s.contains(mark))
+                if run(bin, &["-t", t, "-S"])
+                    .is_ok_and(|s| has_foreign_firewall_conflict(&s, &prefix, mark))
                 {
                     return Err(format!(
                         "Reserved {label} firewall resources are already in use"
@@ -424,6 +436,8 @@ for spec in {}; do
  "$1" -w 2 -t "$2" -C "$3" -j "$4" 2>/dev/null
 done
 iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" -v p="{p}_" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ ("-j (" p "|OUDNS_|OUUP_)")) {{ bad = 1; exit }} if ($0 == "-A PREROUTING -j " c) seen = 1 }} END {{ exit (bad || !seen) }}'
+iptables -w 2 -t filter -S FORWARD | awk -v c="{p}_FWD" '$1 == "-A" && $2 == "FORWARD" {{ if ($0 == "-A FORWARD -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUUP_FWD($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
+iptables -w 2 -t filter -S INPUT | awk -v c="{p}_DNS4" '$1 == "-A" && $2 == "INPUT" {{ if ($0 == "-A INPUT -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUDNS_IN($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
 ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}'
 ip -4 route show table {table} | grep -q 'default dev {iface}'
@@ -435,6 +449,25 @@ ip -4 route show table {table} | grep -q 'unreachable default'
     pub fn healthy(&self) -> bool {
         run("sh", &["-c", &self.health_check()]).is_ok()
     }
+}
+
+/// Checks `iptables -S` output for pre-existing ownership of `prefix` or foreign usage of
+/// `mark`, while ignoring OpenUI's own sibling bypass/yield chains (`OUDNS_*` and `OUUP_*`)
+/// that intentionally reference tunnel marks to avoid looping or hijacking tunnel traffic.
+fn has_foreign_firewall_conflict(rules: &str, prefix: &str, mark: &str) -> bool {
+    rules.lines().any(|line| {
+        if line.contains(prefix) {
+            return true;
+        }
+        if !line.contains(mark) {
+            return false;
+        }
+        let is_openui_sibling = line.starts_with("-A OUDNS_")
+            || line.starts_with("-N OUDNS_")
+            || line.starts_with("-A OUUP_")
+            || line.starts_with("-N OUUP_");
+        !is_openui_sibling
+    })
 }
 
 #[cfg(test)]
@@ -544,6 +577,8 @@ mod tests {
             "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN"
         ));
         assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 53 -j REJECT"));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 6053 -j REJECT"));
+        assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p tcp --dport 6053 -j REJECT"));
 
         let sel_script = SAMPLE.policy_with_dns(
             "selected",
@@ -556,11 +591,42 @@ mod tests {
         assert!(sel_script.contains(
             "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -p udp --dport 53 -j REJECT"
         ));
+        assert!(sel_script.contains(
+            "iptables -w 2 -A OUWG_DNS4 -m mac --mac-source aa:bb:cc:dd:ee:ff -p udp --dport 6053 -j REJECT"
+        ));
         assert!(!sel_script.contains("iptables -w 2 -t filter -A OUWG_FWD -j REJECT\n"));
 
         // `cleanup_firewall_only` preserves the routing table kill-switch across reloads.
         let fw_only = SAMPLE.cleanup_firewall_only();
         assert!(!fw_only.contains("ip -4 rule del"));
         assert!(!fw_only.contains("ip -4 route flush"));
+
+        // `hold()` blocks both port 53 and Local DoH port 6053 while a transition is in progress.
+        let hold_script = SAMPLE.hold();
+        assert!(hold_script.contains("for port in 53 6053; do"));
+    }
+
+    #[test]
+    fn claim_conflict_ignores_openui_sibling_bypass_marks_but_catches_foreign_use() {
+        let with_local_doh = "-N OUDNS_OUT\n\
+            -A OUDNS_OUT -m mark --mark 0x40000000/0x40000000 -j RETURN\n\
+            -A OUUP_DNS -i br-lan -m mark --mark 0/0x60000000 -p udp --dport 53 -j DNAT\n";
+        assert!(!has_foreign_firewall_conflict(
+            with_local_doh,
+            "OUWG_",
+            "0x40000000"
+        ));
+        let with_foreign_mark = "-A CUSTOM_CHAIN -m mark --mark 0x40000000/0x40000000 -j ACCEPT\n";
+        assert!(has_foreign_firewall_conflict(
+            with_foreign_mark,
+            "OUWG_",
+            "0x40000000"
+        ));
+        let with_own_prefix = "-N OUWG_MARK\n";
+        assert!(has_foreign_firewall_conflict(
+            with_own_prefix,
+            "OUWG_",
+            "0x40000000"
+        ));
     }
 }

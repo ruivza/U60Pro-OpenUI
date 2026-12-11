@@ -473,10 +473,13 @@ fn policy(s: &Settings) -> String {
 }
 fn apply(s: &Settings) -> Result<(), String> {
     if !s.enabled {
-        let _ = dns_doh::sync_wg_remote(None);
+        // Stop :6054 quietly BEFORE tearing down table 10420 so the DNS supervisor is not
+        // woken mid-teardown while persisted `s.enabled` may still be `true`.
+        let _ = dns_doh::sync_wg_remote_quiet(None);
         if EGRESS.owned() {
             EGRESS.script(&EGRESS.cleanup())?;
         }
+        dns_doh::wake();
         return Ok(());
     }
     crate::tailscale::require_native_allowed()?;
@@ -495,9 +498,9 @@ fn apply(s: &Settings) -> Result<(), String> {
     )
     .map_err(|_| "Cannot write private tunnel configuration")?;
     EGRESS.claim()?;
-    // Stop any previously running :6054 SmartDNS before tearing down table 10420 so
-    // background prefetch/bootstrap queries can never leak into `table main`.
-    let _ = dns_doh::sync_wg_remote(None);
+    // Stop any previously running :6054 SmartDNS quietly before tearing down table 10420 so
+    // background prefetch/bootstrap queries or a woken DNS supervisor can never leak into WAN.
+    let _ = dns_doh::sync_wg_remote_quiet(None);
     EGRESS.script(&EGRESS.cleanup())?;
     run("ip", &["link", "add", IFACE, "type", "wireguard"])?;
     run(WG, &["setconf", IFACE, &format!("{DIR}/peer.conf")])?;
@@ -709,10 +712,23 @@ pub(crate) fn lock() -> MutexGuard<'static, ()> {
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
 }
-/// Active WireGuard profile's DNS IPv4 when WireGuard is saved as enabled.
-pub(crate) fn active_dns() -> Option<String> {
+/// Returns the WireGuard tunnel DNS IPv4 ONLY when WireGuard is not mid-transition,
+/// `s.enabled` is true, `ou-wg0` is present, and the `table 10420` kill-switch `ip rule`
+/// is actively armed in the kernel (so `dns_doh` can never spawn `:6054` into `table main`).
+pub(crate) fn try_armed_dns() -> Option<String> {
+    let _guard = LOCK.try_lock().ok()?;
     let s = load().ok()?;
-    if !s.enabled {
+    if !s.enabled || !Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
+        return None;
+    }
+    let armed = run("ip", &["-4", "rule", "show"]).is_ok_and(|out| {
+        out.lines().any(|l| {
+            l.starts_with(&format!("{}:", EGRESS.table))
+                && l.contains(&format!("fwmark {0}/{0}", EGRESS.mark))
+                && l.contains(&format!("lookup {}", EGRESS.table))
+        })
+    });
+    if !armed {
         return None;
     }
     s.tunnel.map(|t| t.dns)
@@ -732,14 +748,23 @@ pub(crate) fn reapply_dns_policy() -> Result<(), String> {
     };
     // Ensure table 10420 + ip rule stay armed BEFORE spawning/updating :6054 SmartDNS,
     // and only replace firewall chains (never deleting ip rule 10420 mid-reload).
+    // If :6054 fails to start, fall back to plaintext tunnel DNS (`use_remote_doh = false`)
+    // inside `ou-wg0` so `OUWG_DNS` never points at a dead `:6054` listener, while still
+    // returning the sync error as a warning to the caller.
     EGRESS.script(&EGRESS.arm_table_killswitch())?;
-    let use_remote_doh = dns_doh::sync_wg_remote(Some(&t.dns))?;
+    let (use_remote_doh, sync_err) = match dns_doh::sync_wg_remote(Some(&t.dns)) {
+        Ok(on) => (on, None),
+        Err(e) => (false, Some(e)),
+    };
     EGRESS.script(&EGRESS.hold())?;
     let res = EGRESS.script(&(EGRESS.cleanup_firewall_only() + &policy_for(&s, use_remote_doh)));
     match res {
         Ok(()) => {
             EGRESS.script(&EGRESS.release())?;
-            Ok(())
+            match sync_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         }
         Err(err) => {
             // Fail-closed: restore plaintext tunnel DNS if Remote DoH rules failed, and only

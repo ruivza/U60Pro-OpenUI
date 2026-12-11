@@ -370,6 +370,9 @@ ip netns exec "$R" sh -eu -c '
 '
 ip netns exec "$R" sh "$BASE/apply-full.sh"
 ip netns exec "$R" sh "$BASE/wg-doh.sh"
+# Re-applying OUDNS_* AFTER OUWG_* must keep OUDNS_IN below OUWG_DNS4 in INPUT!
+ip netns exec "$R" sh "$BASE/apply-full.sh"
+ip netns exec "$R" sh "$BASE/hooks-full.sh"
 : > "$BASE/remote_doh.log"
 ans=$(ip netns exec "$C" dig +short +time=4 +tries=1 @192.0.2.1 wg-remote.test A)
 [ "$ans" = "198.51.100.20" ] || { echo "FAIL: WG Remote DoH query got '$ans'"; exit 1; }
@@ -381,28 +384,42 @@ fi
 echo "PASS: WireGuard Remote DoH survived B31 mark_not_accel and traversed ou-wg0 (10.200.0.1) with 0 WAN leaks"
 
 # Mark-independent kill-switch regression: even if a rogue stock rule is appended AFTER
-# `OUWG_MARK` and wipes the 0x40000000 mark on port 53/443/icmp, LAN client traffic must
-# still be rejected by `OUWG_FWD` / `OUWG_DNS4` instead of leaking out WAN!
+# `OUWG_MARK` and wipes the 0x40000000 mark on port 53/443/icmp while Local DoH (`OUDNS_LAN`
+# + `OUDNS_IN`) is active, LAN client traffic AND DNS (including `:6053`) must still fail closed!
 ip netns exec "$R" sh -eu -c '
   iptables -t mangle -N rogue_wipe
   iptables -t mangle -A rogue_wipe -p icmp -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A rogue_wipe -p udp --dport 53 -j MARK --set-xmark 0x100/0xffffffff
+  iptables -t mangle -A rogue_wipe -p tcp --dport 53 -j MARK --set-xmark 0x100/0xffffffff
   iptables -t mangle -A PREROUTING -j rogue_wipe
 '
 if ip netns exec "$C" ping -c 1 -W 1 203.0.113.20 >/dev/null 2>&1; then
   echo "FAIL: ICMP leaked out WAN after post-OUWG_MARK mark wipe"; exit 1
+fi
+if ip netns exec "$C" dig +short +time=2 +tries=1 @192.0.2.1 wiped-router.test A | grep -q '[0-9]'; then
+  echo "FAIL: router DNS leaked to Local DoH :6053 after port-53 mark wipe"; exit 1
+fi
+if ip netns exec "$C" dig +short +time=2 +tries=1 @8.8.8.8 wiped-ext.test A | grep -q '[0-9]'; then
+  echo "FAIL: external DNS leaked to Local DoH :6053 after port-53 mark wipe"; exit 1
+fi
+if ip netns exec "$C" dig +short +time=2 +tries=1 -p 6053 @192.0.2.1 direct-6053.test A | grep -q '[0-9]'; then
+  echo "FAIL: direct :6053 query bypassed WG DNS4 guard"; exit 1
 fi
 ip netns exec "$R" sh -eu -c '
   iptables -t mangle -D PREROUTING -j rogue_wipe
   iptables -t mangle -F rogue_wipe
   iptables -t mangle -X rogue_wipe
 '
-echo "PASS: Mark-independent MAC kill-switch blocked WAN leak even after rogue mark wipe"
+echo "PASS: Mark-independent MAC kill-switch blocked WAN + :53/:6053 leaks even after rogue mark wipe"
 
-# Kill-switch: delete ou-wg0 and verify fresh query fails closed with 0 WAN leaks
+# Kill-switch: delete ou-wg0 and verify fresh query (including direct :6053) fails closed with 0 WAN leaks
 : > "$BASE/remote_doh.log"
 ip netns exec "$R" ip link del ou-wg0
 if ip netns exec "$C" dig +short +time=2 +tries=1 @192.0.2.1 wg-killswitch.test A | grep -q '[0-9]'; then
   echo "FAIL: WG Remote DoH answered after ou-wg0 went down"; exit 1
+fi
+if ip netns exec "$C" dig +short +time=2 +tries=1 -p 6053 @192.0.2.1 wg-killswitch-6053.test A | grep -q '[0-9]'; then
+  echo "FAIL: direct :6053 bypassed WG kill-switch while ou-wg0 was down"; exit 1
 fi
 [ "$(wc -l < "$BASE/remote_doh.log")" -eq 0 ] || { echo "FAIL: WG Remote DoH leaked to WAN after tunnel down: $(cat "$BASE/remote_doh.log")"; exit 1; }
 [ "$(wc -l < "$BASE/plain53_trap.log")" -eq 0 ] || { echo "FAIL: plaintext port-53 leaked after tunnel down"; exit 1; }
