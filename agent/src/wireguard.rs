@@ -712,14 +712,25 @@ pub(crate) fn lock() -> MutexGuard<'static, ()> {
 pub(crate) fn stored_enabled() -> bool {
     load().is_ok_and(|s| s.enabled)
 }
-/// Returns the WireGuard tunnel DNS IPv4 ONLY when WireGuard is not mid-transition,
-/// `s.enabled` is true, `ou-wg0` is present, and the `table 10420` kill-switch `ip rule`
-/// is actively armed in the kernel (so `dns_doh` can never spawn `:6054` into `table main`).
-pub(crate) fn try_armed_dns() -> Option<String> {
-    let _guard = LOCK.try_lock().ok()?;
-    let s = load().ok()?;
+/// Kernel arming state of WireGuard's `table 10420` kill-switch for `dns_doh`:
+/// - `Busy`: a WireGuard transition currently holds `LOCK` (leave `:6054` untouched).
+/// - `Armed(dns_ip)`: `s.enabled`, `ou-wg0`, and `ip rule 10420` are all live in the kernel.
+/// - `Disarmed`: no transition in flight and WireGuard is off or its kill-switch is missing.
+pub(crate) enum WgArmState {
+    Armed(String),
+    Disarmed,
+    Busy,
+}
+/// Inspects WireGuard's live kernel kill-switch state without blocking on `LOCK`.
+pub(crate) fn try_arm_state() -> WgArmState {
+    let Ok(_guard) = LOCK.try_lock() else {
+        return WgArmState::Busy;
+    };
+    let Ok(s) = load() else {
+        return WgArmState::Disarmed;
+    };
     if !s.enabled || !Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
-        return None;
+        return WgArmState::Disarmed;
     }
     let armed = run("ip", &["-4", "rule", "show"]).is_ok_and(|out| {
         out.lines().any(|l| {
@@ -729,9 +740,12 @@ pub(crate) fn try_armed_dns() -> Option<String> {
         })
     });
     if !armed {
-        return None;
+        return WgArmState::Disarmed;
     }
-    s.tunnel.map(|t| t.dns)
+    match s.tunnel {
+        Some(t) => WgArmState::Armed(t.dns),
+        None => WgArmState::Disarmed,
+    }
 }
 /// Re-applies WireGuard's `OUWG_DNS` rule (switching between tunnel DNAT and `:6054`
 /// Remote DoH REDIRECT) under the standard transition + WireGuard lock order.

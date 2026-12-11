@@ -1339,16 +1339,8 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
         } else if old.proxy_mode != next.proxy_mode && dns_doh::clash_managed() {
             // Managed DoH changes the generated `dns:` block per mode (Rule / Global / Direct),
             // so hot-reload the full composed profile instead of a mode-only PATCH.
-            let reload = write_profile(&next).and_then(|_| {
-                ctl(
-                    "PUT",
-                    "/configs?force=true",
-                    Some(&json!({"path":"","payload":""})),
-                    60,
-                )
-            });
-            match reload {
-                Ok(_) => persist(&next),
+            match reload_profile_locked(&next) {
+                Ok(()) => persist(&next),
                 Err(e) => {
                     let _ = write_profile(&old);
                     Err(e)
@@ -1414,15 +1406,7 @@ fn refresh_subscription(id: u64) -> Result<(), String> {
     let previous_meta = meta(id);
     store(id, &fetched)?;
     if s.enabled && s.active_subscription == Some(id) && core_running() {
-        let reload = write_profile(&s).and_then(|_| {
-            ctl(
-                "PUT",
-                "/configs?force=true",
-                Some(&json!({"path":"","payload":""})),
-                60,
-            )
-        });
-        if let Err(e) = reload {
+        if let Err(e) = reload_profile_locked(&s) {
             // The core keeps its running config; put the files it restarts from back too.
             if let Some(bytes) = previous {
                 let _ = storage::atomic_write(&sub_path(id, "yaml"), &bytes);

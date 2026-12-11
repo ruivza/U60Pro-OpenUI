@@ -1776,26 +1776,37 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     // `wake()` from inside the supervisor (prevents self-wake storms if :6054 cannot bind).
     if s.wireguard_remote_doh && installed {
         if wg_remote_running() {
-            sup.wg_backoff = LOOP_TICK;
-            // Stop orphaned :6054 only when WireGuard is definitely off (both saved off and
-            // `ou-wg0` absent); mid-transition stops are handled by `wireguard::apply()`.
-            if !wireguard::stored_enabled() && !Path::new("/sys/class/net/ou-wg0").exists() {
-                let _ = sync_wg_remote_inner(None, false);
+            match wireguard::try_arm_state() {
+                wireguard::WgArmState::Armed(_) => {
+                    sup.wg_backoff = LOOP_TICK;
+                }
+                wireguard::WgArmState::Busy => {}
+                wireguard::WgArmState::Disarmed => {
+                    // Fail closed promptly if WireGuard is off OR firmware flushed `ip rule 10420`
+                    // / dropped `ou-wg0` outside a WireGuard transition.
+                    let _ = sync_wg_remote_inner(None, false);
+                    sup.wg_backoff = LOOP_TICK;
+                    sup.wg_retry_at = Instant::now();
+                }
             }
         } else if Instant::now() >= sup.wg_retry_at {
-            if let Some(dns_ip) = wireguard::try_armed_dns() {
-                match sync_wg_remote_inner(Some(&dns_ip), false) {
-                    Ok(_) => {
-                        sup.wg_backoff = LOOP_TICK;
-                    }
-                    Err(_) => {
-                        sup.wg_retry_at = Instant::now() + sup.wg_backoff;
-                        sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+            match wireguard::try_arm_state() {
+                wireguard::WgArmState::Armed(dns_ip) => {
+                    match sync_wg_remote_inner(Some(&dns_ip), false) {
+                        Ok(_) => {
+                            sup.wg_backoff = LOOP_TICK;
+                        }
+                        Err(_) => {
+                            sup.wg_retry_at = Instant::now() + sup.wg_backoff;
+                            sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+                        }
                     }
                 }
-            } else if !wireguard::stored_enabled() {
-                sup.wg_backoff = LOOP_TICK;
-                sup.wg_retry_at = Instant::now();
+                wireguard::WgArmState::Disarmed => {
+                    sup.wg_backoff = LOOP_TICK;
+                    sup.wg_retry_at = Instant::now();
+                }
+                wireguard::WgArmState::Busy => {}
             }
         }
     } else {
