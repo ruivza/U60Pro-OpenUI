@@ -1,16 +1,18 @@
 # U60Pro-OpenUI
 
-[简体中文](README.md) | [繁體中文](README.zh-TW.md) | English
+[简体中文](README.md) | [繁體中文](README.zh-TW.md) | English | [Technical Reference (EN)](docs/TECHNICAL.md)
 
-A third-party interface for the **ZTE U60 Pro (MU5250) on CN B31 firmware**: a web
-dashboard and a touchscreen menu (DevUI) that add Clash / WireGuard / Tailscale proxies,
-Wi-Fi relay, eSIM management, Wi-Fi client control and more on top of the stock
-firmware. The main installer requires the prerequisites below; this is not a
-claim of current clean-stock end-to-end qualification.
+A third-party interface for the **ZTE U60 Pro (MU5250) on CN B31 firmware**: an easier-to-use
+web dashboard and a touchscreen menu (DevUI) that add **Encrypted DNS**, Clash / WireGuard /
+Tailscale proxies, Wi-Fi relay, eSIM management, Wi-Fi client control and everyday security
+and stability improvements on top of the stock firmware. The main installer requires the
+prerequisites below; this is not a claim of current clean-stock end-to-end qualification.
 
-This repository is a fork of [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)
-and continues [MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) and the work
-listed under [Acknowledgements](#acknowledgements).
+This repository is a fork of [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)
+(based on `v1.2.9`), continuing [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI),
+[MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) and the work listed under
+[Acknowledgements](#acknowledgements). For low-level architecture, firewall/routing internals,
+and security hardening details, see the dedicated [Technical Reference](docs/TECHNICAL.md).
 
 ![Web dashboard: home, Wi-Fi relay, Clash and Tailscale setup, clients, DevUI settings](docs/images/readme/en/web-tour.gif)
 
@@ -33,22 +35,23 @@ Wi-Fi alone is insufficient. Existing root-SSH updates may use Wi-Fi only.
 
 **Before downloading installation payloads**, obtain the router admin password
 and the externally supplied backup-key suffix. This repository does not provide
-it. Ask the [support channel](https://github.com/wgltony/U60Pro-OpenUI/issues) for
-current acquisition guidance without posting suffixes or backups. Stop if unavailable.
-Simple `strings` extraction does not work for known B31; offline tools do not obtain it.
+it. Ask in [this repository's issues](https://github.com/ruivza/U60Pro-OpenUI/issues)
+or upstream support channels for current acquisition guidance without posting suffixes
+or backups. Stop if unavailable. Simple `strings` extraction does not work for known
+B31; offline tools do not obtain it.
 
 ```bash
-git clone https://github.com/wgltony/U60Pro-OpenUI.git
+git clone https://github.com/ruivza/U60Pro-OpenUI.git
 cd U60Pro-OpenUI
-bash install.sh --dry-run     # no device writes; downloads and creates local material
-bash install.sh               # install; add --with-tailscale for Tailscale
+bash install.sh --repo ruivza/U60Pro-OpenUI --dry-run     # no device writes; downloads and creates local material
+bash install.sh --repo ruivza/U60Pro-OpenUI               # install; add --with-tailscale for Tailscale
 ```
 
 The script checks the tools on your computer, downloads and verifies this repository's
-release, enables ADB when the device is still locked (this needs the router admin
-password and the backup-key suffix), then installs everything below in one deployment
-with snapshots and attempted failure recovery. Step by step, with troubleshooting: the
-[install guide](docs/INSTALL.md).
+release and encrypted DNS component (SmartDNS), enables ADB when the device is still
+locked (this needs the router admin password and the backup-key suffix), then installs
+everything below in one deployment with snapshots and attempted failure recovery. Step
+by step, with troubleshooting: the [install guide](docs/INSTALL.md).
 
 Before a locked first-install restore, interactive runs require `YES` to confirm
 the USB DATA cable is attached to this computer; noninteractive runs require an
@@ -56,7 +59,7 @@ explicit `--acknowledge-usb`. An empty `adb devices` list is not proof of a cabl
 Use `--adb-serial` when selecting among devices; waiting and deployment keep that
 selection.
 
-To update later: `bash install.sh --update` (keeps your password, skips unchanged parts).
+To update later: `bash install.sh --repo ruivza/U60Pro-OpenUI --update` (keeps your password, skips unchanged parts).
 
 ## Screenshots
 
@@ -85,18 +88,25 @@ the touchscreen preview build); none show a real device.
 
 ## Features
 
+- **Encrypted DNS (added in this fork)**: protects domain lookups from ISP tampering and
+  snooping. Turn it on and test it in one click under **Network → Router**, without
+  changing stock router DNS files.
+  - **Local Encrypted DNS**: encrypts DNS lookups for the router and connected devices,
+    keeps local network names working, automatically falls back to standard DNS if the
+    encrypted upstream goes down, and pauses automatically during Tailscale exit-node
+    use or hotel/public Wi-Fi portal logins.
+  - **With Clash**: optionally let OpenUI manage Clash DNS automatically so Rule, Global,
+    and Direct modes route domestic, overseas, and local network lookups properly.
+  - **With WireGuard**: optionally encrypt DNS inside the WireGuard tunnel so tunneled
+    devices do not send plaintext DNS requests.
+  - See [Technical Reference](docs/TECHNICAL.md) for architecture, ports, and firewall internals.
 - **Proxy**: WireGuard, Clash or Tailscale carries traffic, one at a time; switching asks
   first and a failure restores the previous state. Each has a step-by-step setup guide.
-  - **Clash**: a pinned Clash.Meta (mihomo) core and geo data are installed with
-    everything else; up to five subscriptions, node groups and delay tests, rule / global
-    / direct modes, per-device routing, connections and logs. **Cloudflare IP
-    optimization** for nodes behind Cloudflare: a coarse pass at the edge, then the
-    candidates carry a real request and a short download through the node itself; the
-    fastest becomes the pick, the runner-up a backup and the domain the last resort. A
-    full run happens at most once a day, and again when the uplink changes.
-    See [Clash](docs/CLASH.md).
+  - **Clash**: installed out of the box with up to five subscriptions, node groups, speed
+    tests, Rule / Global / Direct modes, per-device routing, optional managed encrypted
+    DNS, and **Cloudflare IP optimization**. See [Clash](docs/CLASH.md).
   - **WireGuard**: import your provider's `.conf`, keep several configurations, route all
-    devices or chosen ones. See [WireGuard](docs/WIREGUARD.md).
+    devices or chosen ones, with optional encrypted tunnel DNS. See [WireGuard](docs/WIREGUARD.md).
   - **Tailscale** (`--with-tailscale`): sign in on the web page with a link or an auth
     key, sign out; Tailscale mode (internet through an exit node); **remote management**
     (a subnet route: reach the router and its LAN from anywhere on your tailnet, alongside
@@ -136,8 +146,15 @@ the touchscreen preview build); none show a real device.
 - **Checked deployment**: every deployment verifies the device and each file's checksum,
   keeps a snapshot and attempts recovery on observed deployment failures, not exact
   recovery from every possible failure. New snapshots cover current UCI/owned-sidecar
-  lifecycle state; older snapshots retain legacy coverage only. See
+  lifecycle state (including `smartdns`); older snapshots retain legacy coverage only. See
   [rollback limits](docs/DEPLOYMENT.md#rollback-scope-and-limits).
+- **Security & reliability improvements (beyond upstream `v1.2.9`)**:
+  - Stronger dashboard and login protection against brute-force PIN attempts, abusive
+    traffic, and external cross-site requests;
+  - B31-specific reliability fixes: prevents proxy/tunnel leaks and drops, corrects boot
+    clock drift, fixes emoji and sender display in SMS, improves hotel Wi-Fi captive-portal
+    stability, and prevents unsupported USB mode switches on B31.
+  - Full technical breakdown and audit list: [Technical Reference](docs/TECHNICAL.md).
 
 Source review, offline/mock tests and CI do not qualify a current clean-stock B31
 install, cold boot or failure recovery. Physical eSIM, relay band recovery, DevUI
@@ -188,10 +205,12 @@ compatibility with other models, hardware revisions or firmware.
 
 ## Updating
 
-- **macOS / Linux**: `bash install.sh --update`.
-- **Windows**: double-click `deploy-windows.cmd` in the repository. It updates a device
-  that already runs OpenUI with SSH on port 2222 to the release matching the checkout
-  (agent, dashboard, touchscreen, lpac and Clash core) and keeps the password. Options:
+- **macOS / Linux**: `bash install.sh --repo ruivza/U60Pro-OpenUI --update`.
+- **Windows**: run `.\scripts\windows\deploy.ps1 -Repo ruivza/U60Pro-OpenUI` from the
+  repository root (or update the default `-Repo` in `deploy.ps1` and double-click
+  `deploy-windows.cmd`). It updates a device that already runs OpenUI with SSH on port
+  2222 to the release matching the checkout (agent, dashboard, touchscreen, lpac, Clash
+  core and SmartDNS) and keeps the password. Options:
   `Get-Help .\scripts\windows\deploy.ps1 -Detailed`. A first install from Windows is
   untested.
 
@@ -199,8 +218,9 @@ Do not use upstream's desktop installer (Open U60 Pro Installer): it installs th
 upstream release and overwrites this fork's additions. This fork has no qualified
 desktop distribution; old GUI / `setup.sh` tutorials are superseded by `install.sh`.
 
-Each [release](https://github.com/wgltony/U60Pro-OpenUI/releases) lists its files and
-their SHA-256 checksums.
+Each [release](https://github.com/ruivza/U60Pro-OpenUI/releases) lists its files and
+their SHA-256 checksums (SmartDNS is downloaded and verified separately via
+`scripts/prepare-smartdns.py`).
 
 <details>
 <summary><b>Build from source and deploy by hand</b></summary>
@@ -226,11 +246,12 @@ ZIG=/path/to/zig python3 scripts/prepare-lpac.py
 python3 scripts/prepare-mihomo.py
 python3 scripts/prepare-geodata.py
 python3 scripts/prepare-wireguard.py
+python3 scripts/prepare-smartdns.py       # Encrypted DNS (Local / Remote DoH)
 python3 scripts/prepare-tailscale.py      # optional
 ```
 
-The screen program, lpac, Clash core, WireGuard tool and Tailscale downloads are all
-checksum-pinned. None of these commands contacts or changes your device.
+The screen program, lpac, Clash core, WireGuard tool, SmartDNS and Tailscale downloads are
+all checksum-pinned. None of these commands contacts or changes your device.
 
 Deploy to a device that already runs OpenUI with `deploy-components.py`:
 
@@ -244,6 +265,7 @@ python3 scripts/deploy-components.py \
   --lpac build/lpac/lpac \
   --mihomo build/mihomo/mihomo --mihomo-geodata build/mihomo/geo \
   --wireguard-tools build/wireguard/wg \
+  --smartdns build/smartdns/smartdns \
   --keep-credentials --skip-unchanged \
   --dry-run
 ```
@@ -285,6 +307,7 @@ python3 scripts/check-api-contract.py
 python3 scripts/check-device-secrets.py
 (cd web-app && npm run build && npm run lint && npm test)
 sh screen/build.sh --preview      # touchscreen preview and self-tests; renders in build/screen/
+# Optional (Linux root / CAP_NET_ADMIN): run tests/doh-netns.sh for full kernel netns DoH E2E checks
 ```
 
 </details>
@@ -293,17 +316,19 @@ sh screen/build.sh --preview      # touchscreen preview and self-tests; renders 
 
 - [Install guide](docs/INSTALL.md) / [安装教程](docs/INSTALL.zh.md)
 - [Enabling ADB](docs/ADB.md) / [开启 ADB](docs/ADB.zh.md): how to re-enable ADB on stock B31
-- [Deployment](docs/DEPLOYMENT.md), [Safety](docs/SAFETY.md), [Dashboard](docs/DASHBOARD.md),
+- **[Technical Reference](docs/TECHNICAL.md)**: deep dive into this fork's encrypted DNS architecture, firewall/routing invariants, security hardening, and verification suite
+- Component guides: [Deployment](docs/DEPLOYMENT.md), [Safety](docs/SAFETY.md), [Dashboard](docs/DASHBOARD.md),
   [Touchscreen](docs/SCREEN.md), [Clash](docs/CLASH.md), [WireGuard](docs/WIREGUARD.md),
   [Wi-Fi relay](docs/WIFI-UPLINK.md), [eSIM](docs/ESIM.md), [Agent API](docs/AGENT.md),
   [Operations](docs/OPERATIONS.md)
 
 ## Acknowledgements
 
-- [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI): this fork's upstream.
+- [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI): this fork's direct upstream (based on `v1.2.9`).
+- [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI): the predecessor fork upstream builds on.
 - [dklasens/MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI): the OpenUI
   backend, dashboard, installer and deployment foundation.
-- [ZweiChen](https://github.com/czwstc): the fork upstream continues, including the
+- [ZweiChen](https://github.com/czwstc): the predecessor fork including the
   bilingual touchscreen menu.
 - [jesther-ai/open-u60-pro](https://github.com/jesther-ai/open-u60-pro): the original
   open U60 project and the device access work that OpenUI is based on.
@@ -318,7 +343,8 @@ sh screen/build.sh --preview      # touchscreen preview and self-tests; renders 
   runs, and the app whose features its eSIM page follows.
 - [SadykovIV/ZTE_U60Pro](https://github.com/SadykovIV/ZTE_U60Pro): the eSIM switching
   sequence verified on B31.
-- [Clash.Meta / mihomo](https://github.com/chen08209/Clash.Meta),
+- [SmartDNS](https://github.com/pymumu/smartdns),
+  [Clash.Meta / mihomo](https://github.com/chen08209/Clash.Meta),
   [Tailscale](https://github.com/tailscale/tailscale), [WireGuard](https://www.wireguard.com/),
   and litehtml, FreeType and GNU Unifont.
 
@@ -329,9 +355,8 @@ firmware, private configuration or original reference archive.
 
 Each part keeps its authors' copyright:
 - OpenUI: David Klasens and Jesther Silvestre;
-- the fork upstream continues: ZweiChen;
-- upstream's additions: acloudpeng;
-- this fork's additions: wgltony.
+- upstream forks: ZweiChen, acloudpeng, wgltony;
+- this fork's additions: ruivza.
 
 | Component | License |
 | --- | --- |
@@ -340,6 +365,7 @@ Each part keeps its authors' copyright:
 | Embedded GNU Unifont OTF | [SIL Open Font License 1.1](screen/FONT-LICENSE) |
 | lpac, the separate eSIM program | [AGPL-3.0-only](licenses/lpac/), with libeuicc LGPL-2.1-only and cJSON MIT |
 | mihomo, the separate Clash core | GPL-3.0; source at [chen08209/Clash.Meta](https://github.com/chen08209/Clash.Meta) plus `scripts/mihomo-patches/` |
+| SmartDNS, the separate encrypted DNS server | [GPL-3.0](licenses/smartdns/NOTICE); source at [pymumu/smartdns](https://github.com/pymumu/smartdns) |
 | Dependencies and downloaded tools | Their respective upstream licenses |
 
 See [NOTICE](NOTICE), the [screen notices](screen/NOTICE) and the [preserved upstream

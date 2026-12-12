@@ -1,13 +1,14 @@
 # U60Pro-OpenUI
 
-[简体中文](README.md) | 繁體中文 | [English](README.en.md)
+[简体中文](README.md) | 繁體中文 | [English](README.en.md) | [Technical Reference (EN)](docs/TECHNICAL.md)
 
-**中興 U60 Pro（MU5250，CN B31 韌體）** 的第三方介面：一個網頁控制台和一個觸控螢幕選單（DevUI），
-在原廠韌體之上加入 Clash / WireGuard / Tailscale 代理、無線中繼、eSIM 管理、Wi-Fi 用戶端管理等功能。
+**中興 U60 Pro（MU5250，CN B31 韌體）** 的第三方管理介面：包含一個更好用的網頁控制台和一個機身觸控螢幕選單（DevUI），
+在原廠系統之上增加 **加密 DNS（防劫持）**、Clash / WireGuard / Tailscale 代理、無線中繼、eSIM 管理、Wi-Fi 裝置管理等實用功能，同時做了多項安全與穩定性優化。
 滿足下列前提後，可用主安裝腳本安裝；不等於已完成目前版本的乾淨原廠機驗收。
 
-本倉庫是 [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI) 的分支，
-延續 [MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) 以及[致謝](#致謝)中列出的工作。
+本倉庫基於 [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)（`v1.2.9`）二次開發，
+延續 [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)、[MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) 以及[致謝](#致謝)中的工作。
+如果你想了解加密 DNS 原理、防火牆規則和安全加固等底層技術細節，請直接查看英文技術文件：[Technical Reference (EN)](docs/TECHNICAL.md)。
 
 ![網頁控制台：首頁、無線中繼、Clash 與 Tailscale 設定、用戶端、DevUI 設定](docs/images/readme/zh/web-tour.gif)
 
@@ -25,21 +26,21 @@
 
 需要一台 Mac 或 Linux 電腦。**鎖定 B31 首次安裝必須連接 USB 資料傳輸線，並能透過網路存取路由器**（Wi-Fi 有助於維持網路連線）；只連 Wi-Fi 不夠。已有 root SSH 的更新可以只走 Wi-Fi。
 
-**下載安裝檔案前**，先取得路由器管理員密碼和外部提供的備份金鑰後綴。倉庫不提供後綴；可向[支援管道](https://github.com/wgltony/U60Pro-OpenUI/issues)詢問目前取得指引，不要公開後綴或備份。無法取得就先停止；已知 B31 不能用簡單 `strings` 提取，離線工具也不能代為取得。
+**下載安裝檔案前**，先取得路由器管理員密碼和外部提供的備份金鑰後綴。倉庫不提供後綴；可向[本倉庫 Issues](https://github.com/ruivza/U60Pro-OpenUI/issues)或上游支援管道詢問目前取得指引，不要公開後綴或備份。無法取得就先停止；已知 B31 不能用簡單 `strings` 提取，離線工具也不能代為取得。
 
 ```bash
-git clone https://github.com/wgltony/U60Pro-OpenUI.git
+git clone https://github.com/ruivza/U60Pro-OpenUI.git
 cd U60Pro-OpenUI
-bash install.sh --dry-run     # 先試執行，不寫入裝置；會下載並產生本機材料
-bash install.sh               # 安裝；加 --with-tailscale 同時安裝 Tailscale
+bash install.sh --repo ruivza/U60Pro-OpenUI --dry-run     # 先試執行，不寫入裝置；會下載並產生本機材料
+bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-tailscale 同時安裝 Tailscale
 ```
 
-腳本會檢查電腦上的工具，下載本倉庫的發行檔案並校驗，裝置仍鎖定時先開啟 ADB（需要路由器管理員密碼和備份金鑰後綴），
-然後透過帶快照及失敗復原嘗試的部署裝好下面所有功能。逐步說明和常見問題見[安裝教學](docs/INSTALL.zh.md)（簡體中文）。
+腳本會檢查電腦上的工具，下載並校驗本倉庫的發行檔案及加密 DNS 元件（SmartDNS），裝置仍鎖定時先開啟 ADB（需要路由器管理員密碼和備份金鑰後綴），
+然後一次性裝好下面所有功能（帶備份快照和失敗復原嘗試）。逐步說明和常見問題見[安裝教學](docs/INSTALL.zh.md)（簡體中文）。
 
 鎖定首次安裝復原前，互動執行必須輸入 `YES` 確認 USB 資料傳輸線已接到本機；非互動執行須明確加 `--acknowledge-usb`。空的 `adb devices` 清單不是接線證明；若有多台裝置，用 `--adb-serial` 指定，等待及部署都沿用該選擇。
 
-之後更新：`bash install.sh --update`（保留密碼，略過沒有變更的部分）。
+之後更新：`bash install.sh --repo ruivza/U60Pro-OpenUI --update`（保留密碼，略過沒有變更的部分）。
 
 ## 介面一覽
 
@@ -68,11 +69,14 @@ bash install.sh               # 安裝；加 --with-tailscale 同時安裝 Tails
 
 ## 功能
 
+- **加密 DNS（本分支新增）**：防止電信商 DNS 劫持和竊聽，在網頁「網路 → 路由器」即可一鍵開關與設定，內建一鍵連通性測試，不用改原廠系統設定。
+  - **本地加密 DNS**：開啟後自動加密路由器和區域網路裝置的網域解析，不影響原廠封鎖規則與區網裝置存取；如果加密 DNS 暫時連不上，會自動切回一般 DNS 防斷線，在開啟 Tailscale 出口節點或連接飯店／公共 Wi-Fi 驗證頁時也會自動避讓。
+  - **搭配 Clash**：可選擇讓 OpenUI 自動接管 Clash 的 DNS，切換規則 / 全域 / 直連模式時自動分流國內與海外解析，同時確保區網內裝置正常存取。
+  - **搭配 WireGuard**：可選開啟通道內加密 DNS，讓走通道的裝置連網域解析也不走明文。
+  - 底層實作與網路架構詳見 [Technical Reference (EN)](docs/TECHNICAL.md)。
 - **代理**：WireGuard、Clash、Tailscale 三選一轉送流量，切換前確認，失敗自動還原。每種都有分步設定精靈。
-  - **Clash**：固定版本的 Clash.Meta（mihomo）核心和地理資料隨安裝一起部署；最多 5 個訂閱，節點群組與測速，
-    規則 / 全域 / 直連，依裝置分流，連線與日誌檢視。
-    **Cloudflare 優選 IP**：對走 Cloudflare 的節點，先在邊緣粗篩，再讓候選位址實際經過節點測首位元組和下載，選出主選和備選，原網域兜底；完整測試每天最多一次，上行切換時重測。見 [Clash 文件](docs/CLASH.md)。
-  - **WireGuard**：匯入服務商的 `.conf`，儲存多個設定，所有裝置或指定裝置走通道。見 [WireGuard 文件](docs/WIREGUARD.md)。
+  - **Clash**：隨安裝一起部署，最多儲存 5 個訂閱，支援節點群組、測速、規則 / 全域 / 直連切換、依裝置分流、連線與日誌檢視，以及可選的自動加密 DNS 與 **Cloudflare 節點優選 IP**。見 [Clash 文件](docs/CLASH.md)。
+  - **WireGuard**：匯入服務商的 `.conf` 設定，支援儲存多份設定、全部裝置或指定裝置走通道，以及可選的通道內加密 DNS。見 [WireGuard 文件](docs/WIREGUARD.md)。
   - **Tailscale**（`--with-tailscale`）：在網頁上用登入連結或驗證金鑰登入、登出；Tailscale 模式（經出口節點上網）；
     **遠端管理**（子網路由，在任何地方透過 tailnet 存取路由器和區域網路，可與 Clash / WireGuard 同時使用）；
     Clash 或 WireGuard 接管的裝置同樣能存取 tailnet。
@@ -91,7 +95,11 @@ bash install.sh               # 安裝；加 --with-tailscale 同時安裝 Tails
 - **觸控選單（DevUI）**：裝置 320×480 螢幕上的選單，語言跟隨網頁，平滑字型。首頁直接顯示目前上行、即時網速、代理狀態和線上裝置數；
   下方最多顯示九個功能（五個以上排成九宮格），
   在網頁上選擇要顯示哪些。見[螢幕文件](docs/SCREEN.md)。
-- **有校驗的部署**：核對裝置身分和檔案校驗碼，保留快照並在觀測到部署失敗時嘗試復原；不是任何失敗都精確還原的保證。新快照包含目前 UCI / 自有 sidecar 生命週期覆蓋，舊快照只有舊覆蓋範圍，見[回退邊界](docs/DEPLOYMENT.md#rollback-scope-and-limits)。
+- **有校驗的部署**：核對裝置身分和檔案校驗碼，保留快照並在觀測到部署失敗時嘗試復原；不是任何失敗都精確還原的保證。新快照包含目前 UCI / 自有 sidecar（含 `smartdns`）生命週期覆蓋，舊快照只有舊覆蓋範圍，見[回退邊界](docs/DEPLOYMENT.md#rollback-scope-and-limits)。
+- **安全與日常體驗優化（相較上游 `v1.2.9`）**：
+  - 後台網頁服務更抗異常請求，防暴力猜 PIN 與惡意網頁跨站存取；
+  - 針對 B31 韌體修復多項實機問題：防止部分流量繞過代理／通道或意外斷線、自動校準開機時間偏差、修復簡訊 Emoji 和部分寄件人顯示亂碼、提升飯店 Wi-Fi 網頁驗證穩定性、避免誤切 B31 不支援的 USB 模式。
+  - 完整安全改動與技術說明見 [Technical Reference (EN)](docs/TECHNICAL.md)。
 
 原始碼、離線 / mock 測試與 CI 不等於目前乾淨原廠 B31 的首次安裝、冷啟動、故障復原驗收；實體 eSIM、無線頻段復原、DevUI 監督和 Windows 首次安裝仍需各自的實機證據。
 
@@ -125,14 +133,14 @@ bash install.sh               # 安裝；加 --with-tailscale 同時安裝 Tails
 
 ## 更新
 
-- **macOS / Linux**：`bash install.sh --update`。
-- **Windows**：雙擊倉庫中的 `deploy-windows.cmd`。它把已經裝好、在 2222 連接埠開著 SSH 的裝置更新到與倉庫版本對應的發行版本
-  （agent、網頁、觸控螢幕、lpac 和 Clash 核心），保留原本的密碼。選項見 `Get-Help .\scripts\windows\deploy.ps1 -Detailed`。
+- **macOS / Linux**：`bash install.sh --repo ruivza/U60Pro-OpenUI --update`。
+- **Windows**：在倉庫目錄執行 `.\scripts\windows\deploy.ps1 -Repo ruivza/U60Pro-OpenUI`（或將 `deploy.ps1` 預設倉庫改為本倉庫後雙擊 `deploy-windows.cmd`）。它把已經裝好、在 2222 連接埠開著 SSH 的裝置更新到與倉庫版本對應的發行版本
+  （agent、網頁、觸控螢幕、lpac、Clash 核心及 SmartDNS），保留原本的密碼。選項見 `Get-Help .\scripts\windows\deploy.ps1 -Detailed`。
   用 Windows 首次安裝未經測試。
 
 請勿使用上游的桌面安裝程式（Open U60 Pro Installer）：它安裝的是上游版本，會覆蓋本分支新增的功能。本分支沒有經過驗收的桌面分發；舊 GUI / `setup.sh` 教學均以目前 `install.sh` 為準。
 
-每個[發行版本](https://github.com/wgltony/U60Pro-OpenUI/releases)都列出檔案及其 SHA-256 校驗碼。
+每個[發行版本](https://github.com/ruivza/U60Pro-OpenUI/releases)都列出檔案及其 SHA-256 校驗碼（SmartDNS 由安裝腳本透過 `scripts/prepare-smartdns.py` 依固定 SHA-256 單獨校驗下載）。
 
 <details>
 <summary><b>從原始碼建置與手動部署</b></summary>
@@ -156,10 +164,11 @@ ZIG=/path/to/zig python3 scripts/prepare-lpac.py
 python3 scripts/prepare-mihomo.py
 python3 scripts/prepare-geodata.py
 python3 scripts/prepare-wireguard.py
+python3 scripts/prepare-smartdns.py       # 加密 DNS（Local / Remote DoH）
 python3 scripts/prepare-tailscale.py      # 選用
 ```
 
-螢幕程式、lpac、Clash 核心、WireGuard 工具和 Tailscale 的下載都固定了校驗碼。這些指令都不會連線或修改你的裝置。
+螢幕程式、lpac、Clash 核心、WireGuard 工具、SmartDNS 和 Tailscale 的下載都固定了校驗碼。這些指令都不會連線或修改你的裝置。
 
 用 `deploy-components.py` 部署到已經裝好 OpenUI 的裝置：
 
@@ -173,6 +182,7 @@ python3 scripts/deploy-components.py \
   --lpac build/lpac/lpac \
   --mihomo build/mihomo/mihomo --mihomo-geodata build/mihomo/geo \
   --wireguard-tools build/wireguard/wg \
+  --smartdns build/smartdns/smartdns \
   --keep-credentials --skip-unchanged \
   --dry-run
 ```
@@ -211,6 +221,7 @@ python3 scripts/check-api-contract.py
 python3 scripts/check-device-secrets.py
 (cd web-app && npm run build && npm run lint && npm test)
 sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試，渲染圖在 build/screen/
+# 選用（Linux root / CAP_NET_ADMIN）：執行真實 netns 加密 DNS 端到端測試 tests/doh-netns.sh
 ```
 
 </details>
@@ -219,15 +230,17 @@ sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試�
 
 - [安裝教學](docs/INSTALL.zh.md)（簡體中文）/ [Install guide](docs/INSTALL.md)
 - [開啟 ADB](docs/ADB.zh.md)（簡體中文）/ [Enabling ADB](docs/ADB.md)：原廠 B31 開啟 ADB 的原理和步驟
-- 以下為英文：[部署](docs/DEPLOYMENT.md)、[安全](docs/SAFETY.md)、[控制台](docs/DASHBOARD.md)、[觸控螢幕](docs/SCREEN.md)、
+- **[Technical Reference (English)](docs/TECHNICAL.md)**：本分支的加密 DNS 架構、防火牆與路由細節、安全加固清單與測試方法（英文專業文件）
+- 其他專題文件（英文）：[部署](docs/DEPLOYMENT.md)、[安全](docs/SAFETY.md)、[控制台](docs/DASHBOARD.md)、[觸控螢幕](docs/SCREEN.md)、
   [Clash](docs/CLASH.md)、[WireGuard](docs/WIREGUARD.md)、[Wi-Fi 中繼](docs/WIFI-UPLINK.md)、[eSIM](docs/ESIM.md)、
   [Agent API](docs/AGENT.md)、[操作手冊](docs/OPERATIONS.md)
 
 ## 致謝
 
-- [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)：本分支的上游。
+- [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)：本分支的直接上游（基於 `v1.2.9`）。
+- [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)：上游所延續的前序分支。
 - [dklasens/MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI)：OpenUI 的後端、控制台、安裝程式和部署基礎。
-- [ZweiChen](https://github.com/czwstc)：上游延續的分支，包括中英文觸控選單。
+- [ZweiChen](https://github.com/czwstc)：前序延續分支，包括中英文觸控選單。
 - [jesther-ai/open-u60-pro](https://github.com/jesther-ai/open-u60-pro)：最初的 U60 開源專案，以及 OpenUI 所依賴的裝置存取工作。
 - [amenekowo/mu5250_tweaking](https://github.com/amenekowo/mu5250_tweaking)：MU5250 硬體研究，以及觸控面板使用的 Atomic DRM 範例。
 - [33333s/u60pro-devui](https://github.com/33333s/u60pro-devui)：DevUI 選單使用的 HTML/CSS RGB565 渲染器。
@@ -235,7 +248,7 @@ sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試�
 - [estkme-group/lpac](https://github.com/estkme-group/lpac) 和 [OpenEUICC](https://gitea.angry.im/PeterCxy/OpenEUICC)：
   本專案執行的 eSIM LPA，以及 eSIM 頁面所參照的應用程式。
 - [SadykovIV/ZTE_U60Pro](https://github.com/SadykovIV/ZTE_U60Pro)：在 B31 上驗證過的 eSIM 切換流程。
-- [Clash.Meta / mihomo](https://github.com/chen08209/Clash.Meta)、[Tailscale](https://github.com/tailscale/tailscale)、
+- [SmartDNS](https://github.com/pymumu/smartdns)、[Clash.Meta / mihomo](https://github.com/chen08209/Clash.Meta)、[Tailscale](https://github.com/tailscale/tailscale)、
   [WireGuard](https://www.wireguard.com/)，以及 litehtml、FreeType 和 GNU Unifont。
 
 原作者和授權聲明皆已保留。本倉庫不包含中興韌體、私人設定或原始參考壓縮檔。
@@ -244,9 +257,8 @@ sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試�
 
 各部分的版權歸各自作者：
 - OpenUI：David Klasens 和 Jesther Silvestre；
-- 上游延續的分支：ZweiChen；
-- 上游新增的內容：acloudpeng；
-- 本分支新增的內容：wgltony。
+- 上游延續的分支：ZweiChen、acloudpeng、wgltony；
+- 本分支新增的內容：ruivza。
 
 | 元件 | 授權 |
 | --- | --- |
@@ -255,6 +267,7 @@ sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試�
 | 內嵌的 GNU Unifont OTF 字型 | [SIL Open Font License 1.1](screen/FONT-LICENSE) |
 | lpac（單獨的 eSIM 程式） | [AGPL-3.0-only](licenses/lpac/)，其中 libeuicc 為 LGPL-2.1-only，cJSON 為 MIT |
 | Clash 核心 mihomo（單獨的程式） | GPL-3.0，原始碼見 [chen08209/Clash.Meta](https://github.com/chen08209/Clash.Meta) 和 `scripts/mihomo-patches/` |
+| SmartDNS（單獨的加密 DNS 程式） | [GPL-3.0](licenses/smartdns/NOTICE)，原始碼見 [pymumu/smartdns](https://github.com/pymumu/smartdns) |
 | 相依套件與下載的工具 | 各自上游的授權 |
 
 見 [NOTICE](NOTICE)、[螢幕程式聲明](screen/NOTICE)和[保留的上游授權](licenses/)。根目錄的 MIT 授權不會改變 GPL 螢幕程式碼或第三方字型的授權。
