@@ -3,13 +3,14 @@
 [简体中文](README.md) | [繁體中文](README.zh-TW.md) | English | [Technical Reference (EN)](docs/TECHNICAL.md)
 
 A third-party interface for the **ZTE U60 Pro (MU5250) on CN B31 firmware**: an easier-to-use
-web dashboard and a touchscreen menu (DevUI) that add **Encrypted DNS**, Clash / WireGuard /
-Tailscale proxies, Wi-Fi relay, eSIM management, Wi-Fi client control and everyday security
-and stability improvements on top of the stock firmware. The main installer requires the
-prerequisites below; this is not a claim of current clean-stock end-to-end qualification.
+web dashboard and a touchscreen menu (DevUI) that add Wi-Fi relay, eSIM management,
+Wi-Fi client control, Clash / WireGuard / Tailscale proxies, encrypted DNS, and everyday
+B31 security and stability improvements on top of the stock firmware. The main installer
+requires the prerequisites below; this is not a claim of current clean-stock end-to-end
+qualification.
 
-This repository is a fork of [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)
-(based on `v1.2.9`), continuing [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI),
+This repository builds on [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)
+(`v1.2.9`), continuing [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI),
 [MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) and the work listed under
 [Acknowledgements](#acknowledgements). For low-level architecture, firewall/routing internals,
 and security hardening details, see the dedicated [Technical Reference](docs/TECHNICAL.md).
@@ -88,18 +89,6 @@ the touchscreen preview build); none show a real device.
 
 ## Features
 
-- **Encrypted DNS (added in this fork)**: protects domain lookups from ISP tampering and
-  snooping. Turn it on and test it in one click under **Network → Router**, without
-  changing stock router DNS files.
-  - **Local Encrypted DNS**: encrypts DNS lookups for the router and connected devices,
-    keeps local network names working, automatically falls back to standard DNS if the
-    encrypted upstream goes down, and pauses automatically during Tailscale exit-node
-    use or hotel/public Wi-Fi portal logins.
-  - **With Clash**: optionally let OpenUI manage Clash DNS automatically so Rule, Global,
-    and Direct modes route domestic, overseas, and local network lookups properly.
-  - **With WireGuard**: optionally encrypt DNS inside the WireGuard tunnel so tunneled
-    devices do not send plaintext DNS requests.
-  - See [Technical Reference](docs/TECHNICAL.md) for architecture, ports, and firewall internals.
 - **Proxy**: WireGuard, Clash or Tailscale carries traffic, one at a time; switching asks
   first and a failure restores the previous state. Each has a step-by-step setup guide.
   - **Clash**: installed out of the box with up to five subscriptions, node groups, speed
@@ -115,7 +104,7 @@ the touchscreen preview build); none show a real device.
   connection and save mobile data; when it drops or has no internet, traffic returns to
   cellular. Up to eight saved networks, tried in order; captive-portal logins supported;
   each network can be told to avoid DFS channels (off by default).
-  To avoid observed AP/STA conflicts, this fork's guard pauses the hotspot on the
+  To avoid observed AP/STA conflicts, this repository's guard pauses the hotspot on the
   upstream's band while relaying and retains the other band. This is the current policy,
   not an absolute claim about all firmware or hardware capabilities. The guard commits
   UCI and keeps a persistent `/data` restore marker; prepare opposite-band Wi-Fi or
@@ -128,11 +117,20 @@ the touchscreen preview build); none show a real device.
 - **Development IMEI / NV transactions** (source install, explicit `--with-imei`):
   shared web-signal and DevUI-signal checks, preview, second confirmation, private
   backups, restoration and post-boot verification. **Not verified on a real modem;
-  absent from published v1.2.2 assets.** Not a generic NV editor; see [limits and workflow](docs/IMEI.md).
+  absent from standard published release assets.** Not a generic NV editor; see [limits and workflow](docs/IMEI.md).
 - **eSIM**: manage the profiles on a removable eUICC card (9eSIM, 5ber, eSTK.me and
   similar), as EasyEUICC does on Android: switch, rename, delete, download from an
   activation code or a QR image and handle notifications on the web page; switch on the
   touchscreen. Uses lpac. See [eSIM](docs/ESIM.md).
+- **Encrypted DNS (optional)**: enable and test under **Network → Router**, without
+  changing stock router DNS files.
+  - **Local Encrypted DNS**: encrypts DNS lookups for the router and connected devices,
+    keeps local network names working, automatically falls back to standard DNS if the
+    encrypted upstream goes down, and pauses automatically during Tailscale exit-node
+    use or hotel/public Wi-Fi portal logins.
+  - **With Clash / WireGuard**: optionally let OpenUI manage Clash DNS (Rule / Global /
+    Direct modes) or encrypt DNS inside the WireGuard tunnel.
+  - See [Technical Reference](docs/TECHNICAL.md) for architecture, ports, and firewall internals.
 - **Battery and system**: charge limit, temperature and resource monitoring, stopping
   vendor services and freeing memory, shutdown and restart.
 - **USB**: USB LAN switch, RNDIS / ECM modes.
@@ -215,7 +213,7 @@ compatibility with other models, hardware revisions or firmware.
   untested.
 
 Do not use upstream's desktop installer (Open U60 Pro Installer): it installs the
-upstream release and overwrites this fork's additions. This fork has no qualified
+upstream release and overwrites this repository's additions. This repository has no qualified
 desktop distribution; old GUI / `setup.sh` tutorials are superseded by `install.sh`.
 
 Each [release](https://github.com/ruivza/U60Pro-OpenUI/releases) lists its files and
@@ -316,7 +314,7 @@ sh screen/build.sh --preview      # touchscreen preview and self-tests; renders 
 
 - [Install guide](docs/INSTALL.md) / [安装教程](docs/INSTALL.zh.md)
 - [Enabling ADB](docs/ADB.md) / [开启 ADB](docs/ADB.zh.md): how to re-enable ADB on stock B31
-- **[Technical Reference](docs/TECHNICAL.md)**: deep dive into this fork's encrypted DNS architecture, firewall/routing invariants, security hardening, and verification suite
+- **[Technical Reference](docs/TECHNICAL.md)**: deep dive into this repository's architecture, firewall/routing invariants, encrypted DNS, security hardening, and verification suite
 - Component guides: [Deployment](docs/DEPLOYMENT.md), [Safety](docs/SAFETY.md), [Dashboard](docs/DASHBOARD.md),
   [Touchscreen](docs/SCREEN.md), [Clash](docs/CLASH.md), [WireGuard](docs/WIREGUARD.md),
   [Wi-Fi relay](docs/WIFI-UPLINK.md), [eSIM](docs/ESIM.md), [Agent API](docs/AGENT.md),
@@ -324,7 +322,7 @@ sh screen/build.sh --preview      # touchscreen preview and self-tests; renders 
 
 ## Acknowledgements
 
-- [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI): this fork's direct upstream (based on `v1.2.9`).
+- [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI): direct upstream (based on `v1.2.9`).
 - [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI): the predecessor fork upstream builds on.
 - [dklasens/MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI): the OpenUI
   backend, dashboard, installer and deployment foundation.
@@ -356,7 +354,7 @@ firmware, private configuration or original reference archive.
 Each part keeps its authors' copyright:
 - OpenUI: David Klasens and Jesther Silvestre;
 - upstream forks: ZweiChen, acloudpeng, wgltony;
-- this fork's additions: ruivza.
+- this repository's additions: ruivza.
 
 | Component | License |
 | --- | --- |

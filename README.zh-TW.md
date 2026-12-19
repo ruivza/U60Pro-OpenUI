@@ -3,12 +3,12 @@
 [简体中文](README.md) | 繁體中文 | [English](README.en.md) | [Technical Reference (EN)](docs/TECHNICAL.md)
 
 **中興 U60 Pro（MU5250，CN B31 韌體）** 的第三方管理介面：包含一個更好用的網頁控制台和一個機身觸控螢幕選單（DevUI），
-在原廠系統之上增加 **加密 DNS（防劫持）**、Clash / WireGuard / Tailscale 代理、無線中繼、eSIM 管理、Wi-Fi 裝置管理等實用功能，同時做了多項安全與穩定性優化。
+在原廠系統之上增加無線中繼、eSIM 管理、Wi-Fi 裝置管理、Clash / WireGuard / Tailscale 代理和加密 DNS 等實用功能，同時做了多項針對 B31 的安全與穩定性優化。
 滿足下列前提後，可用主安裝腳本安裝；不等於已完成目前版本的乾淨原廠機驗收。
 
 本倉庫基於 [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60Pro-OpenUI)（`v1.2.9`）二次開發，
 延續 [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)、[MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) 以及[致謝](#致謝)中的工作。
-如果你想了解加密 DNS 原理、防火牆規則和安全加固等底層技術細節，請直接查看英文技術文件：[Technical Reference (EN)](docs/TECHNICAL.md)。
+如果你想了解底層架構、防火牆規則、加密 DNS 與安全加固等技術細節，請直接查看英文技術文件：[Technical Reference (EN)](docs/TECHNICAL.md)。
 
 ![網頁控制台：首頁、無線中繼、Clash 與 Tailscale 設定、用戶端、DevUI 設定](docs/images/readme/zh/web-tour.gif)
 
@@ -69,11 +69,6 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
 
 ## 功能
 
-- **加密 DNS（本分支新增）**：防止電信商 DNS 劫持和竊聽，在網頁「網路 → 路由器」即可一鍵開關與設定，內建一鍵連通性測試，不用改原廠系統設定。
-  - **本地加密 DNS**：開啟後自動加密路由器和區域網路裝置的網域解析，不影響原廠封鎖規則與區網裝置存取；如果加密 DNS 暫時連不上，會自動切回一般 DNS 防斷線，在開啟 Tailscale 出口節點或連接飯店／公共 Wi-Fi 驗證頁時也會自動避讓。
-  - **搭配 Clash**：可選擇讓 OpenUI 自動接管 Clash 的 DNS，切換規則 / 全域 / 直連模式時自動分流國內與海外解析，同時確保區網內裝置正常存取。
-  - **搭配 WireGuard**：可選開啟通道內加密 DNS，讓走通道的裝置連網域解析也不走明文。
-  - 底層實作與網路架構詳見 [Technical Reference (EN)](docs/TECHNICAL.md)。
 - **代理**：WireGuard、Clash、Tailscale 三選一轉送流量，切換前確認，失敗自動還原。每種都有分步設定精靈。
   - **Clash**：隨安裝一起部署，最多儲存 5 個訂閱，支援節點群組、測速、規則 / 全域 / 直連切換、依裝置分流、連線與日誌檢視，以及可選的自動加密 DNS 與 **Cloudflare 節點優選 IP**。見 [Clash 文件](docs/CLASH.md)。
   - **WireGuard**：匯入服務商的 `.conf` 設定，支援儲存多份設定、全部裝置或指定裝置走通道，以及可選的通道內加密 DNS。見 [WireGuard 文件](docs/WIREGUARD.md)。
@@ -86,9 +81,13 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
   見 [Wi-Fi 中繼文件](docs/WIFI-UPLINK.md)。
 - **Wi-Fi 與用戶端**：2.4G / 5G 開關、發射功率；檢視已連線裝置，在網頁或觸控螢幕上封鎖 / 解除封鎖（依裝置名稱識別隨機 MAC）。
 - **訊號與行動網路**：載波和基地台詳情、網路模式、頻段與基地台鎖定、APN、簡訊、流量統計、TTL（預設值或自訂 1–255）。
-- **開發中的 IMEI / NV 交易**（原始碼安裝明確指定 `--with-imei`）：網頁訊號頁與 DevUI 訊號區塊共用檢查、預覽、二次確認、備份、復原與重開後驗證。**尚未實機驗收，v1.2.2 發布包不含此功能**；不是任意 NV 編輯器。見[限制與操作說明](docs/IMEI.zh.md)。
+- **開發中的 IMEI / NV 交易**（原始碼安裝明確指定 `--with-imei`）：網頁訊號頁與 DevUI 訊號區塊共用檢查、預覽、二次確認、備份、復原與重開後驗證。**尚未實機驗收，標準發布包不含此功能**；不是任意 NV 編輯器。見[限制與操作說明](docs/IMEI.zh.md)。
 - **eSIM**：管理 SIM 卡槽中可插拔 eUICC 卡（9eSIM、5ber、eSTK.me 等）上的設定檔，功能對標 Android 上的 EasyEUICC：
   網頁上切換、重新命名、刪除，用啟用碼或 QR 碼圖片下載，處理通知；觸控螢幕上切換。基於 lpac。見 [eSIM 文件](docs/ESIM.md)。
+- **加密 DNS（選用）**：在網頁「網路 → 路由器」依需求開啟與設定，內建一鍵連通性測試，不用改原廠系統設定。
+  - **本地加密 DNS**：加密路由器和區域網路裝置的網域解析，不影響原廠封鎖規則與區網裝置存取；上游不可用時自動切回一般 DNS 防斷線，開啟 Tailscale 出口節點或連接飯店／公共 Wi-Fi 驗證頁時也會自動避讓。
+  - **搭配 Clash / WireGuard**：可選擇自動接管 Clash DNS（規則 / 全域 / 直連分流），或開啟 WireGuard 通道內加密 DNS。
+  - 底層實作與網路架構詳見 [Technical Reference (EN)](docs/TECHNICAL.md)。
 - **電池與系統**：充電上限、溫度與資源監控、停止廠商服務與釋放記憶體、關機與重新開機。
 - **USB**：USB 網路共享開關，RNDIS / ECM 模式切換。
 - **日誌與診斷**：路由器輪替日誌（中繼、Tailscale、封鎖事件），訊號記錄與連線事件記錄（CSV 下載），AT 主控台。
@@ -230,7 +229,7 @@ sh screen/build.sh --preview      # 觸控螢幕的本機預覽與自我測試�
 
 - [安裝教學](docs/INSTALL.zh.md)（簡體中文）/ [Install guide](docs/INSTALL.md)
 - [開啟 ADB](docs/ADB.zh.md)（簡體中文）/ [Enabling ADB](docs/ADB.md)：原廠 B31 開啟 ADB 的原理和步驟
-- **[Technical Reference (English)](docs/TECHNICAL.md)**：本分支的加密 DNS 架構、防火牆與路由細節、安全加固清單與測試方法（英文專業文件）
+- **[Technical Reference (English)](docs/TECHNICAL.md)**：本倉庫的底層架構、防火牆與路由細節、加密 DNS、安全加固清單與測試方法（英文專業文件）
 - 其他專題文件（英文）：[部署](docs/DEPLOYMENT.md)、[安全](docs/SAFETY.md)、[控制台](docs/DASHBOARD.md)、[觸控螢幕](docs/SCREEN.md)、
   [Clash](docs/CLASH.md)、[WireGuard](docs/WIREGUARD.md)、[Wi-Fi 中繼](docs/WIFI-UPLINK.md)、[eSIM](docs/ESIM.md)、
   [Agent API](docs/AGENT.md)、[操作手冊](docs/OPERATIONS.md)

@@ -2,13 +2,13 @@
 
 [简体中文 README](../README.md) | [繁體中文 README](../README.zh-TW.md) | [English README](../README.en.md)
 
-This document details the architecture, netfilter/routing invariants, security hardening, resource footprint, and verification suite added in the `ruivza/U60Pro-OpenUI` fork on top of [`wgltony/U60Pro-OpenUI`](https://github.com/wgltony/U60Pro-OpenUI) (`v1.2.9`).
+This document details the architecture, netfilter/routing invariants, security hardening, resource footprint, and verification suite added in `ruivza/U60Pro-OpenUI` on top of [`wgltony/U60Pro-OpenUI`](https://github.com/wgltony/U60Pro-OpenUI) (`v1.2.9`).
 
 ---
 
 ## 1. Overview & Design Principles
 
-Compared with upstream `v1.2.9`, this fork introduces two major layers without adding a single new Rust crate dependency (`Cargo.toml` dependencies remain unchanged; DNS probing, Seccomp-BPF installation, and `/proc` socket inspection are implemented with `std` + existing `libc`):
+Compared with upstream `v1.2.9`, this repository introduces two major layers without adding a single new Rust crate dependency (`Cargo.toml` dependencies remain unchanged; DNS probing, Seccomp-BPF installation, and `/proc` socket inspection are implemented with `std` + existing `libc`):
 
 1. **Encrypted DNS (Local DNS + Remote DNS over DoH / DoT / DoQ)**:
    - Runtime-only Local DoH via a checksum-pinned static aarch64 SmartDNS binary (`Release48.5`).
