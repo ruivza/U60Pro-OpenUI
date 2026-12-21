@@ -953,6 +953,11 @@ fn policy_healthy(max_age: Duration) -> bool {
 fn policy(s: &Settings) -> String {
     EGRESS.cleanup_policy() + &EGRESS.policy(&s.mode, &s.macs, DNS)
 }
+/// Firewall-only repair script: keeps `table 10421` and `ip rule 10421` armed while
+/// replacing hooks/chains and idempotently ensuring table routes stay in place.
+fn repair_policy_script(s: &Settings) -> String {
+    EGRESS.cleanup_firewall_only() + &EGRESS.policy(&s.mode, &s.macs, DNS)
+}
 fn apply(s: &Settings) -> Result<(), String> {
     if !s.enabled {
         stop_core();
@@ -971,10 +976,34 @@ fn apply(s: &Settings) -> Result<(), String> {
 /// geo data takes effect. The caller holds the lock.
 pub(crate) fn restart_locked(s: &Settings) -> Result<(), String> {
     crate::tailscale::require_native_allowed()?;
-    let result = prepare(s)
-        .and_then(|_| egress_script(&EGRESS.hold()))
-        .and_then(|_| egress_script(&policy(s)))
-        .and_then(|_| egress_script(&EGRESS.release()));
+    let result = prepare(s).and_then(|_| {
+        let held = EGRESS.held();
+        if let Err(e) = egress_script(&EGRESS.hold()) {
+            if !held {
+                let _ = egress_script(&EGRESS.release());
+            }
+            return Err(e);
+        }
+        egress_script(&policy(s)).and_then(|_| egress_script(&EGRESS.release()))
+    });
+    *ERROR.lock().unwrap() = result.as_ref().err().cloned();
+    result
+}
+/// Repairs drifted firewall chains/routes in place without running `mihomo -t`, touching
+/// the live core, or resetting active connections. Preserves fail-closed `OUCL_HOLD` if
+/// re-applying policy fails mid-way after cleanup. The caller holds the lock.
+fn repair_policy_locked(s: &Settings) -> Result<(), String> {
+    crate::tailscale::require_native_allowed()?;
+    let held = EGRESS.held();
+    if let Err(e) = egress_script(&EGRESS.hold()) {
+        if !held {
+            let _ = egress_script(&EGRESS.release());
+        }
+        *ERROR.lock().unwrap() = Some(e.clone());
+        return Err(e);
+    }
+    let result =
+        egress_script(&repair_policy_script(s)).and_then(|_| egress_script(&EGRESS.release()));
     *ERROR.lock().unwrap() = result.as_ref().err().cloned();
     result
 }
@@ -1571,71 +1600,177 @@ pub fn logs() -> (u16, Value) {
 
 // ---------- Supervision ----------
 
+/// Consecutive 5 s supervisor ticks a managed private-DNS env drift (e.g. Tailscale
+/// MagicDNS route flap) must persist before triggering a full Clash profile reload.
+const PRIVATE_DNS_DEBOUNCE_TICKS: u32 = 3;
+
+#[derive(Default)]
+struct PrivateDnsDebounce {
+    pending: Option<Option<(Option<String>, bool)>>,
+    streak: u32,
+}
+
+impl PrivateDnsDebounce {
+    fn reset(&mut self) {
+        self.pending = None;
+        self.streak = 0;
+    }
+
+    /// Returns `true` when `desired != applied` should trigger a profile reload.
+    /// Mode toggles (`None <-> Some`) fire immediately; steady-state env changes
+    /// (`Some(a) -> Some(b)`, such as a Tailscale route flap) require `min_ticks`
+    /// consecutive matching observations so transient blips never kick live connections.
+    fn should_reload(
+        &mut self,
+        desired: &Option<(Option<String>, bool)>,
+        applied: &Option<(Option<String>, bool)>,
+        min_ticks: u32,
+    ) -> bool {
+        if desired == applied {
+            self.reset();
+            return false;
+        }
+        if desired.is_none() || applied.is_none() {
+            self.reset();
+            return true;
+        }
+        if self.pending.as_ref() == Some(desired) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.pending = Some(desired.clone());
+            self.streak = 1;
+        }
+        if self.streak >= min_ticks.max(1) {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Keeps an enabled core and its policy alive, retries with backoff, and refreshes
 /// subscriptions on their intervals. Never takes the WireGuard lock.
 pub fn start() {
     std::thread::spawn(|| {
         let mut tick: u64 = 0;
         let mut retry_at = Instant::now();
+        let mut policy_retry_at = Instant::now();
         let mut dns_retry_at = Instant::now();
         let mut backoff = Duration::from_secs(5);
+        let mut private_dns_debounce = PrivateDnsDebounce::default();
+        let mut egress_tracker = crate::egress::EgressChangeTracker::default();
         loop {
             let first = tick == 0;
+            let mut active_running = false;
             {
                 let _transition = crate::transition::lock();
                 let _guard = LOCK.lock().unwrap();
                 if let Ok(s) = load() {
                     if !crate::tailscale::native_allowed() {
                         stop_core();
+                        private_dns_debounce.reset();
                     } else if s.enabled && wireguard::stored_enabled() {
                         stop_core();
+                        private_dns_debounce.reset();
                         *ERROR.lock().unwrap() = Some(
                             "WireGuard is also on; Clash stays off until one is turned off".into(),
                         );
-                    } else if s.enabled
-                        && Instant::now() >= retry_at
-                        && (first
-                            || !core_running()
-                            || (tick.is_multiple_of(6) && !policy_healthy(Duration::ZERO)))
-                    {
-                        if !first && !core_running() {
-                            log_line(&format!(
-                                "openui: core stopped ({}); restarting",
-                                last_log_message()
-                            ));
-                        }
-                        if restart_locked(&s).is_ok() {
-                            backoff = Duration::from_secs(5);
-                        } else {
-                            retry_at = Instant::now() + backoff;
-                            backoff = (backoff * 2).min(Duration::from_secs(300));
-                        }
-                    } else if s.enabled && core_running() {
-                        // Automatically recompose & hot-reload when managed Clash DNS env
-                        // (`br-lan` IP or Tailscale MagicDNS route) drifts OR when a prior
-                        // `managed <-> profile` reload failed transiently. Uses a dedicated
-                        // `dns_retry_at` so transient DNS reload errors never delay crash recovery.
-                        let desired = dns_doh::clash_managed().then(current_private_dns_env);
-                        let applied = COMPOSED_PRIVATE_DNS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        if desired != applied && Instant::now() >= dns_retry_at {
-                            if let Err(e) = reload_profile_locked(&s) {
-                                log_line(&format!("openui: managed DNS env reload failed: {e}"));
-                                dns_retry_at = Instant::now() + Duration::from_secs(15);
+                    } else if s.enabled {
+                        let running = core_running();
+                        let iface_up = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
+                        if (first || !running || !iface_up) && Instant::now() >= retry_at {
+                            if !first && !running {
+                                log_line(&format!(
+                                    "openui: core stopped ({}); restarting",
+                                    last_log_message()
+                                ));
+                            }
+                            if restart_locked(&s).is_ok() {
+                                backoff = Duration::from_secs(5);
+                                policy_retry_at = Instant::now();
+                                active_running = true;
+                            } else {
+                                retry_at = Instant::now() + backoff;
+                                backoff = (backoff * 2).min(Duration::from_secs(300));
+                            }
+                        } else if running && iface_up {
+                            active_running = true;
+                            // Check firewall/routing policy every 10 s; repair chains in place
+                            // without invoking `mihomo -t` or dropping live connections.
+                            if tick.is_multiple_of(2)
+                                && Instant::now() >= policy_retry_at
+                                && !policy_healthy(Duration::ZERO)
+                            {
+                                match repair_policy_locked(&s) {
+                                    Ok(()) => {
+                                        log_line(
+                                            "openui: firewall policy drifted; repaired in place",
+                                        );
+                                        policy_retry_at = Instant::now();
+                                    }
+                                    Err(e) => {
+                                        log_line(&format!("openui: policy repair failed: {e}"));
+                                        policy_retry_at = Instant::now() + Duration::from_secs(5);
+                                    }
+                                }
+                            } else {
+                                // Automatically recompose & hot-reload when managed Clash DNS env
+                                // (`br-lan` IP or Tailscale MagicDNS route) drifts OR when a prior
+                                // `managed <-> profile` reload failed transiently. Debounce env
+                                // drift for 15 s so brief Tailscale route flaps do not reset flows.
+                                let desired =
+                                    dns_doh::clash_managed().then(current_private_dns_env);
+                                let applied = COMPOSED_PRIVATE_DNS
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if Instant::now() >= dns_retry_at
+                                    && private_dns_debounce.should_reload(
+                                        &desired,
+                                        &applied,
+                                        PRIVATE_DNS_DEBOUNCE_TICKS,
+                                    )
+                                {
+                                    if let Err(e) = reload_profile_locked(&s) {
+                                        log_line(&format!(
+                                            "openui: managed DNS env reload failed: {e}"
+                                        ));
+                                        dns_retry_at = Instant::now() + Duration::from_secs(15);
+                                    }
+                                }
                             }
                         }
-                    } else if !s.enabled
-                        && ((first && EGRESS.owned()) || (tick.is_multiple_of(6) && EGRESS.held()))
-                    {
-                        // A guard seen under the lock was left by a failed switch; with
-                        // Clash saved as off, it would otherwise block the LAN for good.
-                        if let Err(e) = apply(&s).and_then(|_| egress_script(&EGRESS.release())) {
-                            *ERROR.lock().unwrap() = Some(e);
+                    } else {
+                        private_dns_debounce.reset();
+                        if (first && EGRESS.owned()) || (tick.is_multiple_of(6) && EGRESS.held()) {
+                            // A guard seen under the lock was left by a failed switch; with
+                            // Clash saved as off, it would otherwise block the LAN for good.
+                            if let Err(e) = apply(&s).and_then(|_| egress_script(&EGRESS.release()))
+                            {
+                                *ERROR.lock().unwrap() = Some(e);
+                            }
                         }
                     }
                 }
+            }
+            // Unlocked: detect WAN IP / default-route / Wi-Fi-relay transitions and close
+            // stale proxy sockets immediately without ever blocking `transition::lock()`.
+            if active_running {
+                let route = crate::egress::default_ipv4_route();
+                let epoch = crate::egress::uplink_epoch();
+                if egress_tracker.observe(route, epoch, Instant::now(), Duration::from_secs(5)) {
+                    match ctl("DELETE", "/connections", None, 4) {
+                        Ok(_) => {
+                            log_line("openui: egress changed; cleared stale Clash connections")
+                        }
+                        Err(e) => log_line(&format!(
+                            "openui: egress changed; failed to clear stale connections: {e}"
+                        )),
+                    }
+                }
+            } else {
+                egress_tracker = crate::egress::EgressChangeTracker::default();
             }
             // Every 5 minutes, refresh subscriptions that are due (downloads and their
             // checks by the core run unlocked).
@@ -2027,6 +2162,7 @@ echo "configuration file $5 test is successful"
             s.mode = "all".into();
             fs::write(p.join("excluded.sh"), policy(&s)).unwrap();
             fs::write(p.join("cleanup.sh"), EGRESS.cleanup()).unwrap();
+            fs::write(p.join("repair.sh"), repair_policy_script(&s)).unwrap();
             fs::write(p.join("hold.sh"), EGRESS.hold()).unwrap();
             fs::write(p.join("release.sh"), EGRESS.release()).unwrap();
             fs::write(p.join("health.sh"), EGRESS.health_check()).unwrap();
@@ -2089,5 +2225,37 @@ echo "configuration file $5 test is successful"
         let conns = call("GET", "/connections", None).unwrap();
         assert!(conns["connections"].is_array() || conns["connections"].is_null());
         call("DELETE", "/connections", None).unwrap();
+    }
+    #[test]
+    fn repair_policy_script_preserves_routing_table_killswitch_and_debounces_tailscale_flaps() {
+        let s = Settings {
+            enabled: true,
+            mode: "all".into(),
+            ..Settings::default()
+        };
+        let repair = repair_policy_script(&s);
+        assert!(!repair.contains("ip -4 rule del"));
+        assert!(!repair.contains("ip -4 route flush"));
+        assert!(repair.contains("ip -4 route replace unreachable default metric 32760 table 10421"));
+        assert!(repair.contains("ip -4 route replace default dev ou-clash0 metric 10 table 10421"));
+        assert!(repair.contains("iptables -w 2 -t mangle -A PREROUTING -j OUCL_MARK"));
+
+        let mut db = PrivateDnsDebounce::default();
+        let applied = Some((Some("192.168.0.1".into()), true));
+        let flapped = Some((Some("192.168.0.1".into()), false));
+
+        // Brief 2-tick Tailscale route flap resets without triggering reload.
+        assert!(!db.should_reload(&flapped, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+        assert!(!db.should_reload(&flapped, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+        assert!(!db.should_reload(&applied, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+
+        // Sustained 3-tick (15 s) change triggers reload cleanly.
+        assert!(!db.should_reload(&flapped, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+        assert!(!db.should_reload(&flapped, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+        assert!(db.should_reload(&flapped, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+
+        // Explicit managed <-> profile toggle fires immediately without waiting.
+        assert!(db.should_reload(&None, &applied, PRIVATE_DNS_DEBOUNCE_TICKS));
+        assert!(db.should_reload(&applied, &None, PRIVATE_DNS_DEBOUNCE_TICKS));
     }
 }

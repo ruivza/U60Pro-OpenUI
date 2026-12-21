@@ -2,7 +2,114 @@
 //! Each backend owns a distinct chain prefix, fwmark bit, routing table and device, so
 //! policies never change main routes, stock firewall chains, init.d, or UCI.
 use crate::{process::BoundedCommand, storage};
-use std::{path::Path, process::Command, time::Duration};
+use std::{
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+/// Monotonic counter bumped whenever the managed Wi-Fi relay switches traffic onto or off
+/// `ou-sta0`, so tunnel supervisors react promptly even when routes settle between polls.
+static UPLINK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn notify_uplink_change() {
+    UPLINK_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn uplink_epoch() -> u64 {
+    UPLINK_EPOCH.load(Ordering::Acquire)
+}
+
+/// Active IPv4 WAN egress route resolved by the kernel FIB (pure local lookup; sends no packets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressRoute {
+    pub dev: String,
+    pub src: Option<String>,
+    pub via: Option<String>,
+}
+
+/// Parses `ip -4 route get <target>` output into an egress route fingerprint.
+/// Rejects loopback and unreachable/blackhole/prohibit/throw routes.
+pub fn parse_route_get(out: &str) -> Option<EgressRoute> {
+    let line = out.lines().find(|l| !l.trim().is_empty())?.trim();
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let first = *tokens.first()?;
+    if matches!(first, "unreachable" | "blackhole" | "prohibit" | "throw") {
+        return None;
+    }
+    let find_after = |key: &str| -> Option<String> {
+        tokens
+            .windows(2)
+            .find(|w| w[0] == key)
+            .map(|w| w[1].to_string())
+    };
+    let dev = find_after("dev")?;
+    if dev == "lo" {
+        return None;
+    }
+    Some(EgressRoute {
+        dev,
+        src: find_after("src"),
+        via: find_after("via"),
+    })
+}
+
+/// Resolves the router's current unmarked IPv4 WAN route (covers both cellular `table main`
+/// and SIM-less Wi-Fi relay `table 10431`).
+pub fn default_ipv4_route() -> Option<EgressRoute> {
+    run("ip", &["-4", "route", "get", "1.1.1.1"])
+        .ok()
+        .and_then(|out| parse_route_get(&out))
+}
+
+pub fn has_default_ipv4_route() -> bool {
+    default_ipv4_route().is_some()
+}
+
+/// Tracks changes in WAN egress route / uplink epoch with cooldown coalescing, including
+/// `Some(A) -> None -> Some(A)` cellular drop-and-reconnect cycles that reuse the same IP.
+#[derive(Debug, Default)]
+pub struct EgressChangeTracker {
+    initialized: bool,
+    last: Option<EgressRoute>,
+    last_epoch: u64,
+    pending: bool,
+    last_fired: Option<Instant>,
+}
+
+impl EgressChangeTracker {
+    pub fn observe(
+        &mut self,
+        current: Option<EgressRoute>,
+        epoch: u64,
+        now: Instant,
+        min_interval: Duration,
+    ) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.last = current;
+            self.last_epoch = epoch;
+            return false;
+        }
+        if current != self.last || epoch != self.last_epoch {
+            self.last = current;
+            self.last_epoch = epoch;
+            self.pending = true;
+        }
+        if self.pending
+            && self
+                .last_fired
+                .is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+        {
+            self.pending = false;
+            self.last_fired = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Tailscale's tunnel device, which runs beside a backend when it has no exit node.
 const TAILNET: &str = "tailscale0";
@@ -628,5 +735,64 @@ mod tests {
             "OUWG_",
             "0x40000000"
         ));
+    }
+
+    #[test]
+    fn parse_route_get_handles_cellular_wifi_and_no_route() {
+        assert_eq!(
+            parse_route_get("1.1.1.1 dev rmnet_data0 src 10.24.1.5 uid 0\n    cache\n"),
+            Some(EgressRoute {
+                dev: "rmnet_data0".into(),
+                src: Some("10.24.1.5".into()),
+                via: None,
+            })
+        );
+        assert_eq!(
+            parse_route_get(
+                "1.1.1.1 via 192.168.10.1 dev ou-sta0 src 192.168.10.42 uid 0\n    cache\n"
+            ),
+            Some(EgressRoute {
+                dev: "ou-sta0".into(),
+                src: Some("192.168.10.42".into()),
+                via: Some("192.168.10.1".into()),
+            })
+        );
+        assert_eq!(parse_route_get("unreachable 1.1.1.1"), None);
+        assert_eq!(parse_route_get("blackhole 1.1.1.1"), None);
+        assert_eq!(parse_route_get("1.1.1.1 dev lo src 127.0.0.1"), None);
+        assert_eq!(parse_route_get(""), None);
+    }
+
+    #[test]
+    fn egress_change_tracker_detects_ip_switch_same_ip_reconnect_and_cooldown() {
+        let cell_a = Some(EgressRoute {
+            dev: "rmnet_data0".into(),
+            src: Some("10.1.0.1".into()),
+            via: None,
+        });
+        let cell_b = Some(EgressRoute {
+            dev: "rmnet_data0".into(),
+            src: Some("10.1.0.2".into()),
+            via: None,
+        });
+        let t0 = Instant::now();
+        let min_gap = Duration::from_secs(5);
+        let mut tr = EgressChangeTracker::default();
+
+        // First observation seeds state without firing.
+        assert!(!tr.observe(cell_a.clone(), 0, t0, min_gap));
+        assert!(!tr.observe(cell_a.clone(), 0, t0 + Duration::from_secs(10), min_gap));
+
+        // New WAN IP triggers immediately once cooldown allows.
+        assert!(tr.observe(cell_b.clone(), 0, t0 + Duration::from_secs(15), min_gap));
+        assert!(!tr.observe(cell_b.clone(), 0, t0 + Duration::from_secs(16), min_gap));
+
+        // Drop -> reconnect with same IP inside cooldown coalesces and fires after cooldown.
+        assert!(!tr.observe(None, 0, t0 + Duration::from_secs(17), min_gap));
+        assert!(!tr.observe(cell_b.clone(), 0, t0 + Duration::from_secs(18), min_gap));
+        assert!(tr.observe(cell_b.clone(), 0, t0 + Duration::from_secs(20), min_gap));
+
+        // Uplink epoch bump fires even if route snapshot looks identical.
+        assert!(tr.observe(cell_b, 1, t0 + Duration::from_secs(26), min_gap));
     }
 }

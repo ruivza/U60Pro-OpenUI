@@ -410,7 +410,8 @@ pub(crate) fn apply_to(map: &mut Mapping, nodes: &[Node], ip: &str, backup: Opti
                 g.insert("type".into(), "fallback".into());
                 g.insert("proxies".into(), Yaml::Sequence(order));
                 g.insert("url".into(), clash::DELAY_URL.into());
-                g.insert("interval".into(), 300.into());
+                g.insert("interval".into(), 120.into());
+                g.insert("lazy".into(), true.into());
                 groups.push(Yaml::Mapping(g));
                 i += count;
             }
@@ -956,6 +957,26 @@ fn live_delay(st: &State) -> Option<u32> {
     .filter(|d| *d > 0)
     .and_then(|d| u32::try_from(d).ok())
 }
+/// Retries a delay probe up to `attempts` times so a single lost packet on a flaky
+/// cellular link does not trigger a full speed test or a double-reload rollback.
+fn retry_live_delay<F>(attempts: usize, pause: Duration, mut probe: F) -> Option<u32>
+where
+    F: FnMut() -> Option<u32>,
+{
+    let attempts = attempts.max(1);
+    for i in 0..attempts {
+        if let Some(ms) = probe() {
+            return Some(ms);
+        }
+        if i + 1 < attempts && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+    None
+}
+fn live_delay_with_retry(st: &State, attempts: usize, pause: Duration) -> Option<u32> {
+    retry_live_delay(attempts, pause, || live_delay(st))
+}
 fn optimize() -> Result<(), String> {
     let s = load_settings();
     if !s.enabled {
@@ -991,7 +1012,7 @@ fn optimize() -> Result<(), String> {
                 Some("The core rejected the optimized profile".into())
             }
             Ok(()) => {
-                st.ref_delay_ms = live_delay(&st);
+                st.ref_delay_ms = live_delay_with_retry(&st, 2, Duration::from_millis(1500));
                 st.ref_delay_ms.is_none().then(|| {
                     "The new address did not work through the node; kept the previous one".into()
                 })
@@ -1049,7 +1070,10 @@ fn holds(st: &State, t: u64) -> bool {
     if st.applied.is_none() || st.last_error.is_some() || st.uplink != uplink() || !fresh {
         return false;
     }
-    let (Some(reference), Some(delay)) = (st.ref_delay_ms, live_delay(st)) else {
+    let (Some(reference), Some(delay)) = (
+        st.ref_delay_ms,
+        live_delay_with_retry(st, 2, Duration::from_millis(1000)),
+    ) else {
         return false;
     };
     if !still_good(reference, delay) {
@@ -1532,5 +1556,43 @@ rules: [MATCH,Pick]
         };
         assert_eq!(next_run(&off, &st), None);
         assert_eq!(next_run(&s, &State::default()), Some(4 * 3600));
+    }
+    #[test]
+    fn fallback_group_uses_lazy_two_minute_probe_and_live_delay_retries_transient_blips() {
+        let mut map: Mapping = serde_norway::from_str(
+            "proxies:\n  - {name: CF1, type: vless, server: cf.example.com, port: 443, tls: true, network: ws}\n",
+        )
+        .unwrap();
+        let nodes = vec![Node {
+            name: "CF1".into(),
+            domain: "cf.example.com".into(),
+            port: 443,
+        }];
+        assert_eq!(
+            apply_to(&mut map, &nodes, "104.16.0.1", Some("104.16.0.2")),
+            1
+        );
+        let groups = map.get("proxy-groups").unwrap().as_sequence().unwrap();
+        let g = groups[0].as_mapping().unwrap();
+        assert_eq!(g.get("interval").and_then(Yaml::as_i64), Some(120));
+        assert_eq!(g.get("lazy").and_then(Yaml::as_bool), Some(true));
+
+        let mut tries = 0usize;
+        let ms = retry_live_delay(2, Duration::ZERO, || {
+            tries += 1;
+            (tries == 2).then_some(320)
+        });
+        assert_eq!(ms, Some(320));
+        assert_eq!(tries, 2);
+
+        let mut fail_tries = 0usize;
+        assert_eq!(
+            retry_live_delay(2, Duration::ZERO, || {
+                fail_tries += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(fail_tries, 2);
     }
 }

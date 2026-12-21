@@ -653,7 +653,8 @@ pub(crate) fn render_wg_conf(
          cache-size 2048\n\
          cache-persist no\n\
          prefetch-domain yes\n\
-         serve-expired no\n\
+         serve-expired yes\n\
+         serve-expired-ttl 3600\n\
          speed-check-mode none\n\
          log-level warn\n\
          log-file /dev/null\n\
@@ -1589,6 +1590,7 @@ struct SupervisorState {
     last_probe: Option<Instant>,
     last_healthy: bool,
     consecutive_fails: u32,
+    wan_down: bool,
     config_error_cleaned: bool,
     wg_retry_at: Instant,
     wg_backoff: Duration,
@@ -1602,6 +1604,7 @@ impl SupervisorState {
             last_probe: None,
             last_healthy: false,
             consecutive_fails: 0,
+            wan_down: false,
             config_error_cleaned: false,
             wg_retry_at: Instant::now(),
             wg_backoff: LOOP_TICK,
@@ -1617,10 +1620,15 @@ impl SupervisorState {
 fn probe_interval(
     last_healthy: bool,
     consecutive_fails: u32,
+    wan_down: bool,
     healthy_interval: Duration,
 ) -> Duration {
     if last_healthy && consecutive_fails == 0 {
-        healthy_interval
+        if wan_down {
+            Duration::from_secs(15)
+        } else {
+            healthy_interval
+        }
     } else if consecutive_fails <= 2 {
         LOOP_TICK
     } else if consecutive_fails == 3 {
@@ -1636,6 +1644,7 @@ fn should_run_probe(
     force: bool,
     last_healthy: bool,
     consecutive_fails: u32,
+    wan_down: bool,
     last_probe: Option<Instant>,
     now: Instant,
     healthy_interval: Duration,
@@ -1647,7 +1656,28 @@ fn should_run_probe(
         return true;
     };
     now.saturating_duration_since(prev)
-        >= probe_interval(last_healthy, consecutive_fails, healthy_interval)
+        >= probe_interval(last_healthy, consecutive_fails, wan_down, healthy_interval)
+}
+
+/// Evaluates whether Local DoH should remain attached after a probe failure.
+/// While already active and the router has no IPv4 default route at all (e.g. cellular
+/// blackspot), pause fail-open strike accumulation so SmartDNS keeps serving warm
+/// `serve-expired yes` cache and local LAN hosts without churning `OUUP_DNS`/`OUDNS_*`.
+/// When a WAN route exists, preserve strict 2-strike fail-open; never attach initially
+/// without a passing live probe.
+fn local_health_after_probe_failure(
+    consecutive_fails: &mut u32,
+    wan_down: &mut bool,
+    currently_active: bool,
+    has_default_route: bool,
+) -> bool {
+    if currently_active && !has_default_route {
+        *wan_down = true;
+        return true;
+    }
+    *wan_down = false;
+    *consecutive_fails = consecutive_fails.saturating_add(1);
+    *consecutive_fails < 2 && currently_active
 }
 
 fn should_reload_clash(old: &Settings, next: &Settings) -> bool {
@@ -1695,6 +1725,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             sup.last_probe = None;
             sup.last_healthy = false;
             sup.consecutive_fails = 0;
+            sup.wan_down = false;
             LOCAL_ACTIVE.store(false, Ordering::SeqCst);
             set_uplink_coverage(UplinkCoverage::none());
             let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1830,11 +1861,15 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         || wifi_uplink::portal_active();
 
     let now = Instant::now();
+    // If we previously paused fail-open while WAN had no default route, probe immediately
+    // as soon as a route comes back so a genuine upstream DoH failure still fails open fast.
+    let wan_returned = sup.wan_down && egress::has_default_ipv4_route();
     let local_healthy = if local_up && !pre_gated {
         if should_run_probe(
-            woken || local_restarted,
+            woken || local_restarted || wan_returned,
             sup.last_healthy,
             sup.consecutive_fails,
+            sup.wan_down,
             sup.last_probe,
             now,
             HEALTHY_PROBE_EVERY,
@@ -1844,6 +1879,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
                 && has_domain_upstream(&s.local_servers);
             if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, true).is_ok() {
                 sup.consecutive_fails = 0;
+                sup.wan_down = false;
                 true
             } else {
                 if wake_pending() {
@@ -1851,15 +1887,19 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
                     // immediately reconcile the latest state on the next loop pass.
                     return;
                 }
-                sup.consecutive_fails = sup.consecutive_fails.saturating_add(1);
-                // Fail-open after 2 consecutive probe failures (~5–10 s), or never attach initially.
-                sup.consecutive_fails < 2 && LOCAL_ACTIVE.load(Ordering::SeqCst)
+                local_health_after_probe_failure(
+                    &mut sup.consecutive_fails,
+                    &mut sup.wan_down,
+                    LOCAL_ACTIVE.load(Ordering::SeqCst),
+                    egress::has_default_ipv4_route(),
+                )
             }
         } else {
             sup.last_healthy
         }
     } else {
         sup.consecutive_fails = 0;
+        sup.wan_down = false;
         sup.last_probe = None;
         false
     };
@@ -2408,7 +2448,8 @@ mod tests {
         )
         .unwrap();
         assert!(wg.contains("bind 0.0.0.0:6054 -group wg-remote"));
-        assert!(wg.contains("serve-expired no"));
+        assert!(wg.contains("serve-expired yes"));
+        assert!(wg.contains("serve-expired-ttl 3600"));
         assert!(!wg.contains("-set-mark 0x"));
         assert!(wg.contains("server 10.64.0.1 -bootstrap-dns -set-mark 1073741824"));
         assert!(wg.contains(
@@ -2503,6 +2544,7 @@ mod tests {
             false,
             true,
             0,
+            false,
             Some(now),
             now + Duration::from_secs(5),
             interval
@@ -2512,8 +2554,28 @@ mod tests {
             false,
             true,
             0,
+            false,
             Some(now),
             now + Duration::from_secs(90),
+            interval
+        ));
+        // WAN temporarily had no default route -> re-check every 15 s instead of waiting 90 s.
+        assert!(!should_run_probe(
+            false,
+            true,
+            0,
+            true,
+            Some(now),
+            now + Duration::from_secs(10),
+            interval
+        ));
+        assert!(should_run_probe(
+            false,
+            true,
+            0,
+            true,
+            Some(now),
+            now + Duration::from_secs(15),
             interval
         ));
         // First failure while still attached -> rapid 5 s re-probe for 2-strike fail-open.
@@ -2521,6 +2583,7 @@ mod tests {
             false,
             true,
             1,
+            false,
             Some(now),
             now + Duration::from_secs(2),
             interval
@@ -2529,6 +2592,7 @@ mod tests {
             false,
             true,
             1,
+            false,
             Some(now),
             now + Duration::from_secs(5),
             interval
@@ -2538,6 +2602,7 @@ mod tests {
             false,
             false,
             3,
+            false,
             Some(now),
             now + Duration::from_secs(10),
             interval
@@ -2546,6 +2611,7 @@ mod tests {
             false,
             false,
             3,
+            false,
             Some(now),
             now + Duration::from_secs(15),
             interval
@@ -2554,6 +2620,7 @@ mod tests {
             false,
             false,
             4,
+            false,
             Some(now),
             now + Duration::from_secs(20),
             interval
@@ -2562,6 +2629,7 @@ mod tests {
             false,
             false,
             4,
+            false,
             Some(now),
             now + Duration::from_secs(30),
             interval
@@ -2570,6 +2638,7 @@ mod tests {
             false,
             false,
             8,
+            false,
             Some(now),
             now + Duration::from_secs(45),
             interval
@@ -2578,20 +2647,60 @@ mod tests {
             false,
             false,
             8,
+            false,
             Some(now),
             now + Duration::from_secs(60),
             interval
         ));
         // Never probed yet or explicit wake -> probe immediately even during backoff.
-        assert!(should_run_probe(false, false, 0, None, now, interval));
+        assert!(should_run_probe(
+            false, false, 0, false, None, now, interval
+        ));
         assert!(should_run_probe(
             true,
             false,
             8,
+            false,
             Some(now),
             now + Duration::from_secs(1),
             interval
         ));
+
+        // Fail-open pauses strike accumulation while active with no default WAN route,
+        // never attaches initially without a passing probe, and strictly fails open on 2
+        // failures when a default WAN route exists.
+        let (mut fails, mut wan_down) = (0, false);
+        assert!(local_health_after_probe_failure(
+            &mut fails,
+            &mut wan_down,
+            true,
+            false
+        ));
+        assert_eq!(fails, 0);
+        assert!(wan_down);
+        assert!(!local_health_after_probe_failure(
+            &mut fails,
+            &mut wan_down,
+            false,
+            false
+        ));
+        assert_eq!(fails, 1);
+        assert!(!wan_down);
+        fails = 0;
+        assert!(local_health_after_probe_failure(
+            &mut fails,
+            &mut wan_down,
+            true,
+            true
+        ));
+        assert_eq!(fails, 1);
+        assert!(!local_health_after_probe_failure(
+            &mut fails,
+            &mut wan_down,
+            true,
+            true
+        ));
+        assert_eq!(fails, 2);
 
         // Changing DoH upstreams while Clash stays on `profile` must not reload Clash.
         let old_profile = Settings::default();

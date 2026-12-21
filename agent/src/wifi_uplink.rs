@@ -65,7 +65,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(10);
 /// still keep the upstream network out meanwhile.
 const HOOKS_EVERY: Duration = Duration::from_secs(15);
 const FAILS_TO_DROP: u32 = 3;
-const PASSES_TO_JOIN: u32 = 2;
+const PASSES_TO_JOIN: u32 = 3;
 /// How long a lost association may last before the lease is given up.
 const RELEASE_AFTER: Duration = Duration::from_secs(15);
 /// The interface vanishing this often (firmware Wi-Fi reloads) pauses the relay until
@@ -1603,19 +1603,51 @@ fn dnspod_answer(body: &str) -> bool {
 
 /// The check, from the uplink address. Packets bound to that address follow the source
 /// rule, so it works whichever link carries other traffic.
+/// Fast-paths the first probe (zero extra threads on healthy links); if it does not answer
+/// Online, races the remaining targets in parallel so a silently blackholed Wi-Fi fails in
+/// ~4.5 s instead of 12+ s.
 fn probe(ip: Ipv4Addr) -> Probe {
     let mut portal = None;
-    for (target, path, expect) in PROBES {
-        let Some((status, location, body)) = http_get(ip, target, path, Duration::from_secs(3))
-        else {
-            continue;
-        };
-        if expect.met(status, location.as_deref(), &body) {
+    let (first_target, first_path, first_expect) = PROBES[0];
+    if let Some((status, location, body)) =
+        http_get(ip, first_target, first_path, Duration::from_millis(2000))
+    {
+        if first_expect.met(status, location.as_deref(), &body) {
             return Probe::Online;
         }
-        if portal.is_none() {
-            let base = format!("http://{target}{path}");
-            portal = Some(portal_url(&base, location.as_deref(), &body));
+        let base = format!("http://{first_target}{first_path}");
+        portal = Some(portal_url(&base, location.as_deref(), &body));
+    }
+    let rest = &PROBES[1..];
+    let results: Vec<Probe> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rest
+            .iter()
+            .map(|&(target, path, expect)| {
+                scope.spawn(move || {
+                    let Some((status, location, body)) =
+                        http_get(ip, target, path, Duration::from_millis(2500))
+                    else {
+                        return Probe::Unreachable;
+                    };
+                    if expect.met(status, location.as_deref(), &body) {
+                        Probe::Online
+                    } else {
+                        let base = format!("http://{target}{path}");
+                        Probe::Portal(portal_url(&base, location.as_deref(), &body))
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Probe::Unreachable))
+            .collect()
+    });
+    for res in results {
+        match res {
+            Probe::Online => return Probe::Online,
+            Probe::Portal(url) if portal.is_none() => portal = Some(url),
+            _ => {}
         }
     }
     portal.map_or(Probe::Unreachable, Probe::Portal)
@@ -1955,9 +1987,32 @@ fn judge(online: bool, passed: bool, passes: &mut u32, fails: &mut u32) -> bool 
     }
 }
 
+/// Adaptive probe cadence:
+/// - Login mode or initial checking (`!online && fails == 0`): every `LOOP` (3 s).
+/// - Online steady-state (`online && fails == 0`): every `CHECK_EVERY` (10 s).
+/// - Online with a recent failure (`online && fails > 0`): accelerate to `LOOP` (3 s) so a
+///   silently dead upstream Wi-Fi falls back to cellular in ~15–19 s instead of ~56 s.
+/// - Offline dead Wi-Fi (`!online && fails > 0`): stay on `CHECK_EVERY` (10 s).
+fn probe_interval(online: bool, fails: u32, login: bool) -> Duration {
+    if login {
+        LOOP
+    } else if online {
+        if fails > 0 {
+            LOOP
+        } else {
+            CHECK_EVERY
+        }
+    } else if fails > 0 {
+        CHECK_EVERY
+    } else {
+        LOOP
+    }
+}
+
 fn go_offline(rt: &mut Runtime) {
     if rt.routing {
         let _ = sh(&offline_script());
+        crate::egress::notify_uplink_change();
         log_line("uplink: traffic back on the cellular link");
     }
     rt.routing = false;
@@ -2309,12 +2364,7 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         rt.last_check = None;
     }
     let login = login_active();
-    // Every pass while waiting for a login, so the switch follows it at once.
-    let every = if (rt.view.online || rt.fails > 0) && !login {
-        CHECK_EVERY
-    } else {
-        LOOP
-    };
+    let every = probe_interval(rt.view.online, rt.fails, login);
     if rt.last_check.is_none_or(|t| t.elapsed() >= every) {
         let result = probe(lease.ip);
         rt.last_check = Some(Instant::now());
@@ -2355,6 +2405,9 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         let was_routing = rt.routing;
         install_online_with_doh(&mut rt.routing, &lease, &doh_coverage, sh)?;
         rt.doh_coverage = doh_coverage;
+        if !was_routing && rt.routing {
+            crate::egress::notify_uplink_change();
+        }
         if !was_routing && !rt.view.online {
             log_line("uplink: login mode, traffic on Wi-Fi until the login is done");
         }
@@ -3429,14 +3482,20 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
     }
 
     #[test]
-    fn online_needs_two_passes_and_three_failures_to_drop() {
+    fn online_needs_three_passes_and_three_failures_to_drop() {
         let (mut p, mut f) = (0, 0);
+        assert!(!judge(false, true, &mut p, &mut f));
         assert!(!judge(false, true, &mut p, &mut f));
         assert!(judge(false, true, &mut p, &mut f));
         assert!(judge(true, false, &mut p, &mut f));
         assert!(judge(true, false, &mut p, &mut f));
         assert!(!judge(true, false, &mut p, &mut f));
         assert!(!judge(false, true, &mut p, &mut f));
+        assert_eq!(probe_interval(true, 0, false), CHECK_EVERY);
+        assert_eq!(probe_interval(true, 1, false), LOOP);
+        assert_eq!(probe_interval(false, 1, false), CHECK_EVERY);
+        assert_eq!(probe_interval(false, 0, false), LOOP);
+        assert_eq!(probe_interval(true, 0, true), LOOP);
     }
 
     #[test]
