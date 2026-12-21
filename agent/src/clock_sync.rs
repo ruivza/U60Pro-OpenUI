@@ -40,15 +40,20 @@ const GUARD_TICK: Duration = Duration::from_secs(5);
 const AGREE_SPREAD_SECS: u64 = 5;
 const MAX_PROBE_ELAPSED_SECS: u64 = 6;
 
-/// Independent operators: domestic first so mainland China cold-boots in ~1 s without
-/// waiting on blocked foreign probes; overseas/roaming eSIMs fall through cleanly to
-/// Cloudflare (`1.1.1.1`, IP-addressed so it also works if DNS is slow) and Google.
+/// Independent operators (2 CN + 2 global, 3 IP-addressed so cold boot works even
+/// before DNS is ready), probed concurrently so the first two agreeing sources win
+/// regardless of region or roaming eSIM.
 const SITES: [(&str, &str); 4] = [
-    ("www.baidu.com", "/"),
-    ("www.qq.com", "/"),
+    ("223.5.5.5", "/resolve?name=alidns.com&type=1"),
+    ("cloud.tencent.com", "/"),
     ("1.1.1.1", "/"),
-    ("www.gstatic.com", "/generate_204"),
+    ("8.8.8.8", "/"),
 ];
+
+fn probe_target(path: &str, start: u64) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}time={start}")
+}
 
 fn plausible(utc: u64) -> bool {
     (FLOOR..=CEILING).contains(&utc)
@@ -238,7 +243,8 @@ fn timed(start: u64, stdout: &[u8]) -> Option<Sample> {
 fn curl_probe(host: &str, path: &str, tls: bool) -> Result<Option<Sample>, ()> {
     let scheme = if tls { "https" } else { "http" };
     let start = boot_seconds();
-    let url = format!("{scheme}://{host}{path}?time={start}");
+    let target = probe_target(path, start);
+    let url = format!("{scheme}://{host}{target}");
     let out = process_runner::output(
         Command::new("/usr/bin/curl").args([
             "-q",
@@ -275,31 +281,36 @@ fn curl_probe(host: &str, path: &str, tls: bool) -> Result<Option<Sample>, ()> {
 /// chain, hostname/IP, and certificate validity window before trusting the HTTPS `Date`.
 fn openssl_bootstrap(host: &str, path: &str, hint: u64) -> Option<Sample> {
     let start = boot_seconds();
-    let check = if host.parse::<std::net::IpAddr>().is_ok() {
-        "-verify_ip"
-    } else {
-        "-verify_hostname"
-    };
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let target = probe_target(path, start);
     let request = format!(
-        "HEAD {path}?time={start} HTTP/1.1\r\nConnection: close\r\nHost: {host}\r\nCache-Control: no-cache\r\n\r\n"
+        "HEAD {target} HTTP/1.1\r\nConnection: close\r\nHost: {host}\r\nCache-Control: no-cache\r\n\r\n"
     );
+    let hint_str = hint.to_string();
+    let connect = format!("{host}:443");
+    let mut args = vec![
+        "s_client",
+        "-quiet",
+        "-ignore_unexpected_eof",
+        "-verify_return_error",
+        "-attime",
+        &hint_str,
+        "-CAfile",
+        CA,
+        if is_ip {
+            "-verify_ip"
+        } else {
+            "-verify_hostname"
+        },
+        host,
+    ];
+    if !is_ip {
+        // RFC 6066 forbids IP literals in TLS SNI; pass -servername only for hostnames.
+        args.extend(["-servername", host]);
+    }
+    args.extend(["-connect", &connect]);
     let out = process_runner::output(
-        Command::new("/usr/bin/openssl").args([
-            "s_client",
-            "-quiet",
-            "-ignore_unexpected_eof",
-            "-verify_return_error",
-            "-attime",
-            &hint.to_string(),
-            "-CAfile",
-            CA,
-            check,
-            host,
-            "-servername",
-            host,
-            "-connect",
-            &format!("{host}:443"),
-        ]),
+        Command::new("/usr/bin/openssl").args(&args),
         Some(request.as_bytes()),
         Duration::from_secs(6),
         32 * 1024,
@@ -325,36 +336,79 @@ fn agree(seen: &mut Vec<Sample>, sample: Sample) -> Option<Sample> {
     None
 }
 
-fn cold_start() -> Option<Sample> {
-    let hint = SITES
-        .iter()
-        .find_map(|&(h, p)| curl_probe(h, p, false).ok().flatten())?;
+fn race_hint<F>(sites: &'static [(&'static str, &'static str)], probe: F) -> Option<Sample>
+where
+    F: Fn(&'static str, &'static str) -> Option<Sample> + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::new(probe);
+    let (tx, rx) = mpsc::channel();
+    for &(host, path) in sites {
+        let tx = tx.clone();
+        let probe = std::sync::Arc::clone(&probe);
+        thread::spawn(move || {
+            let _ = tx.send(probe(host, path));
+        });
+    }
+    drop(tx);
+    rx.into_iter().flatten().next()
+}
+
+fn race_agree<F>(
+    sites: &'static [(&'static str, &'static str)],
+    probe: F,
+) -> (Option<Sample>, usize)
+where
+    F: Fn(&'static str, &'static str) -> Result<Option<Sample>, ()> + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::new(probe);
+    let (tx, rx) = mpsc::channel();
+    for &(host, path) in sites {
+        let tx = tx.clone();
+        let probe = std::sync::Arc::clone(&probe);
+        thread::spawn(move || {
+            let _ = tx.send(probe(host, path));
+        });
+    }
+    drop(tx);
     let mut seen = Vec::new();
-    for (host, path) in SITES {
-        if let Some(s) = openssl_bootstrap(host, path, hint.at(boot_seconds())?) {
-            if let Some(pair) = agree(&mut seen, s) {
-                return Some(pair);
+    let mut cert_errors = 0usize;
+    for res in rx {
+        match res {
+            Ok(Some(s)) => {
+                if let Some(pair) = agree(&mut seen, s) {
+                    return (Some(pair), cert_errors);
+                }
             }
+            Err(()) => {
+                cert_errors += 1;
+                if cert_errors >= 2 {
+                    // Two independent operators rejected TLS certificates (cold-boot clock
+                    // skew): trigger OpenSSL -attime bootstrap immediately without waiting
+                    // for unreachable/blocked regions to time out.
+                    return (None, cert_errors);
+                }
+            }
+            Ok(None) => (),
         }
     }
-    None
+    (None, cert_errors)
+}
+
+fn cold_start() -> Option<Sample> {
+    let hint = race_hint(&SITES, |h, p| curl_probe(h, p, false).ok().flatten())?;
+    let (agreed, _) = race_agree(&SITES, move |host, path| {
+        let h = hint.at(boot_seconds());
+        Ok(h.and_then(|utc| openssl_bootstrap(host, path, utc)))
+    });
+    agreed
 }
 
 fn measure() -> Option<Sample> {
-    let mut seen = Vec::new();
-    let mut cert_error = !plausible(wall());
-    for (host, path) in SITES {
-        match curl_probe(host, path, true) {
-            Ok(Some(s)) => {
-                if let Some(pair) = agree(&mut seen, s) {
-                    return Some(pair);
-                }
-            }
-            Err(()) => cert_error = true,
-            _ => (),
-        }
+    let (agreed, cert_errors) = race_agree(&SITES, |host, path| curl_probe(host, path, true));
+    if agreed.is_some() {
+        return agreed;
     }
-    if cert_error {
+    if cert_errors > 0 || !plausible(wall()) {
         cold_start()
     } else {
         None
@@ -544,5 +598,88 @@ mod tests {
         let a = boot_seconds();
         let b = boot_seconds();
         assert!(b >= a);
+    }
+
+    #[test]
+    fn probe_target_appends_time_preserving_existing_query() {
+        assert_eq!(probe_target("/", 42), "/?time=42");
+        assert_eq!(
+            probe_target("/resolve?name=alidns.com&type=1", 42),
+            "/resolve?name=alidns.com&type=1&time=42"
+        );
+    }
+
+    #[test]
+    fn parallel_race_returns_on_first_two_agreeing_sources_without_waiting_on_slow_region() {
+        static TEST_SITES: [(&str, &str); 4] = [
+            ("slow-cn-1", "/"),
+            ("slow-cn-2", "/"),
+            ("fast-gl-1", "/"),
+            ("fast-gl-2", "/"),
+        ];
+        let started = Instant::now();
+        let (agreed, cert_errors) = race_agree(&TEST_SITES, |host, _| {
+            if host.starts_with("slow") {
+                thread::sleep(Duration::from_secs(2));
+                return Ok(None);
+            }
+            Ok(Some(Sample {
+                utc: 1_795_000_100,
+                boot: 50,
+            }))
+        });
+        assert_eq!(cert_errors, 0);
+        assert_eq!(
+            agreed,
+            Some(Sample {
+                utc: 1_795_000_100,
+                boot: 50,
+            })
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "should not wait for slow/blocked sites"
+        );
+    }
+
+    #[test]
+    fn parallel_race_short_circuits_on_two_cert_errors_and_fast_hint() {
+        static TEST_SITES: [(&str, &str); 4] = [
+            ("blocked-1", "/"),
+            ("blocked-2", "/"),
+            ("cert-err-1", "/"),
+            ("cert-err-2", "/"),
+        ];
+        let started = Instant::now();
+        let (agreed, cert_errors) = race_agree(&TEST_SITES, |host, _| {
+            if host.starts_with("blocked") {
+                thread::sleep(Duration::from_secs(2));
+                return Ok(None);
+            }
+            Err(())
+        });
+        assert!(agreed.is_none());
+        assert_eq!(cert_errors, 2);
+        assert!(started.elapsed() < Duration::from_millis(800));
+
+        let hint_started = Instant::now();
+        let hint = race_hint(&TEST_SITES, |host, _| {
+            if host != "cert-err-2" {
+                thread::sleep(Duration::from_secs(2));
+                return None;
+            }
+            Some(Sample {
+                utc: 1_795_000_200,
+                boot: 60,
+            })
+        });
+        assert_eq!(
+            hint,
+            Some(Sample {
+                utc: 1_795_000_200,
+                boot: 60,
+            })
+        );
+        assert!(hint_started.elapsed() < Duration::from_millis(800));
     }
 }

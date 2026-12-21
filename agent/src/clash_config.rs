@@ -63,7 +63,18 @@ const DNS_SERVER_LISTS: &[&str] = &[
     "direct-nameserver",
 ];
 const DNS_SERVER_POLICIES: &[&str] = &["nameserver-policy", "proxy-server-nameserver-policy"];
-const DEFAULT_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
+/// Region-neutral encrypted IP-DoH fallback for `profile` mode when a subscription
+/// omits `dns.nameserver` (2 CN + 2 global; TLS prevents mainland UDP/53 spoofing).
+const DEFAULT_NAMESERVERS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://1.12.12.12/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+];
+/// Plain-IP bootstrap fallback required by Mihomo's `default-nameserver` validator
+/// (Mihomo rejects `https://` schemes in `default-nameserver`; only invoked when a
+/// subscription specifies domain-based DoH/DoT servers).
+const DEFAULT_BOOTSTRAP_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
 const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "+.lan",
     "+.local",
@@ -385,20 +396,29 @@ fn dns(source: Option<&Value>, o: &Options) -> Value {
         }
     }
     let empty = |m: &Mapping, k: &str| m.get(k).is_none_or(|v| len_value(v) == 0);
+    let had_default_ns = !empty(&dns, "default-nameserver");
     if empty(&dns, "nameserver") {
         dns.insert(key("nameserver"), strings(DEFAULT_NAMESERVERS));
     }
-    if empty(&dns, "default-nameserver") {
-        dns.insert(key("default-nameserver"), strings(DEFAULT_NAMESERVERS));
+    if !had_default_ns {
+        dns.insert(
+            key("default-nameserver"),
+            strings(DEFAULT_BOOTSTRAP_NAMESERVERS),
+        );
     }
     // The core refuses respect-rules, or a proxy-server-nameserver-policy, without a
-    // proxy-server-nameserver: the direct bootstrap servers take that role.
+    // proxy-server-nameserver: reuse the profile's own default-nameserver if present,
+    // otherwise fall back to our encrypted IP-DoH defaults.
     if empty(&dns, "proxy-server-nameserver")
         && (dns.get("respect-rules").and_then(Value::as_bool) == Some(true)
             || !empty(&dns, "proxy-server-nameserver-policy"))
     {
-        let bootstrap = dns["default-nameserver"].clone();
-        dns.insert(key("proxy-server-nameserver"), bootstrap);
+        let fallback = if had_default_ns {
+            dns["default-nameserver"].clone()
+        } else {
+            strings(DEFAULT_NAMESERVERS)
+        };
+        dns.insert(key("proxy-server-nameserver"), fallback);
     }
     if o.dns_mode == "fake-ip" && empty(&dns, "fake-ip-filter") {
         dns.insert(key("fake-ip-filter"), strings(DEFAULT_FAKE_IP_FILTER));
@@ -827,7 +847,19 @@ rules:
         assert_eq!(dns["fake-ip-range"], key(FAKE_IP_RANGE));
         assert_eq!(dns["nameserver"], strings(&["https://doh.pub/dns-query"]));
         assert_eq!(dns["fake-ip-filter"], strings(&["+.example.cn"]));
-        assert_eq!(dns["default-nameserver"], strings(DEFAULT_NAMESERVERS));
+        assert_eq!(
+            dns["default-nameserver"],
+            strings(DEFAULT_BOOTSTRAP_NAMESERVERS)
+        );
+        // Mihomo strictly requires pure IP addresses in default-nameserver.
+        for ip in DEFAULT_BOOTSTRAP_NAMESERVERS {
+            assert!(ip.parse::<std::net::IpAddr>().is_ok(), "{ip}");
+        }
+        // Fallback nameservers are region-neutral encrypted IP-DoH URLs (2 CN + 2 global).
+        assert_eq!(DEFAULT_NAMESERVERS.len(), 4);
+        for url in DEFAULT_NAMESERVERS {
+            assert!(url.starts_with("https://"), "{url}");
+        }
     }
     /// Issue #1: a profile for a standalone client resolves node names through its own
     /// DNS listener, which the agent replaces.
@@ -882,6 +914,14 @@ rules:
                 "{extra}"
             );
         }
+        // Without a profile default-nameserver, synthesized proxy-server-nameserver uses
+        // encrypted IP-DoH DEFAULT_NAMESERVERS (immune to plaintext UDP/53 spoofing).
+        let dns = compose_dns("  respect-rules: true\n  nameserver: [https://1.1.1.1/dns-query]");
+        assert_eq!(dns["proxy-server-nameserver"], strings(DEFAULT_NAMESERVERS));
+        assert_eq!(
+            dns["default-nameserver"],
+            strings(DEFAULT_BOOTSTRAP_NAMESERVERS)
+        );
         // Without a listen of its own, a loopback server on port 53 stays.
         let dns = compose_dns("  proxy-server-nameserver: [127.0.0.1]");
         assert_eq!(dns["proxy-server-nameserver"], strings(&["127.0.0.1"]));

@@ -293,6 +293,7 @@ export default {
   'One URL per line: https://, h3://, tls://, or quic:// (1–6 servers).': '每行一个地址，支持 https://、h3://、tls:// 或 quic://（1–6 个）。',
   'Remote DNS servers (Proxy / Overseas)': '远程 DNS 服务器（代理 / 海外）',
   'Used by Clash in Managed mode and optional WireGuard Remote DoH (1–6 servers).': '用于 Clash 托管模式与可选 WireGuard 远程 DoH（1–6 个）。',
+  'Global Balanced (CN + Global IP)': '全局均衡（国内 + 海外 IP）',
   'AliDNS + DNSPod (IP)': '阿里 DNS + 腾讯 DNSPod（IP）',
   'AliDNS + DNSPod (Domain)': '阿里 DNS + 腾讯 DNSPod（域名）',
   'Cloudflare + Google (IP)': 'Cloudflare + Google（IP）',

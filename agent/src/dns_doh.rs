@@ -67,7 +67,7 @@ const LOOP_TICK: Duration = Duration::from_secs(5);
 /// supervisor probes on `LOOP_TICK` (5 s) for rapid fail-open (~10 s) and recovery.
 const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(90);
 const HOOKS_EVERY: Duration = Duration::from_secs(15);
-const PROBE_DOMAINS: [&str; 2] = ["www.baidu.com", "example.com"];
+const PROBE_DOMAINS: [&str; 2] = ["cloud.tencent.com", "example.com"];
 const REMOTE_PROBE_DOMAIN: &str = "example.com";
 /// Single-query Local DoH probe timeout (5 s accommodates high-RTT cellular roaming + RRC wake-up).
 const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,9 +77,14 @@ const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DOMAIN_COLD_START_GRACE: Duration = Duration::from_secs(8);
 const DOMAIN_COLD_START_POLL: Duration = Duration::from_millis(500);
 
+/// Region-neutral IP-based DoH defaults (2 CN + 2 global): SmartDNS queries all upstreams
+/// concurrently and uses the fastest responder (~20 ms CN on domestic links, ~40 ms global
+/// on overseas eSIMs) with TLS verification immune to plaintext UDP/53 spoofing.
 pub(crate) const DEFAULT_LOCAL_SERVERS: &[&str] = &[
     "https://223.5.5.5/dns-query",
     "https://1.12.12.12/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
 ];
 pub(crate) const DEFAULT_REMOTE_SERVERS: &[&str] =
     &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
@@ -978,21 +983,58 @@ fn udp_probe(port: u16, domain: &str, timeout: Duration) -> Result<(u64, Vec<Ipv
     Ok((started.elapsed().as_millis() as u64, ips))
 }
 
+fn probe_domains_parallel<F, W>(
+    domains: &'static [&'static str],
+    should_abort: W,
+    probe: F,
+) -> Result<(u64, Vec<Ipv4Addr>), String>
+where
+    F: Fn(&'static str) -> Result<(u64, Vec<Ipv4Addr>), String> + Send + Sync + 'static,
+    W: Fn() -> bool,
+{
+    if should_abort() {
+        return Err("Probe interrupted by configuration update".into());
+    }
+    let probe = std::sync::Arc::new(probe);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for &domain in domains {
+        let tx = tx.clone();
+        let probe = std::sync::Arc::clone(&probe);
+        std::thread::spawn(move || {
+            let _ = tx.send(probe(domain));
+        });
+    }
+    drop(tx);
+    let mut last_err = String::from("Local DoH probe failed");
+    let mut rcode2_err: Option<String> = None;
+    loop {
+        if should_abort() {
+            return Err("Probe interrupted by configuration update".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(res)) => return Ok(res),
+            Ok(Err(e)) => {
+                if e.contains("RCODE 2") && rcode2_err.is_none() {
+                    rcode2_err = Some(e.clone());
+                }
+                last_err = e;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err(rcode2_err.unwrap_or(last_err))
+}
+
 fn probe_local_port(
     timeout: Duration,
     abort_on_wake: bool,
 ) -> Result<(u64, Vec<Ipv4Addr>), String> {
-    let mut last_err = String::from("Local DoH probe failed");
-    for domain in PROBE_DOMAINS {
-        if abort_on_wake && wake_pending() {
-            return Err("Probe interrupted by configuration update".into());
-        }
-        match udp_probe(LOCAL_PROBE_PORT, domain, timeout) {
-            Ok(res) => return Ok(res),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
+    probe_domains_parallel(
+        &PROBE_DOMAINS,
+        || abort_on_wake && wake_pending(),
+        move |domain| udp_probe(LOCAL_PROBE_PORT, domain, timeout),
+    )
 }
 
 fn url_host_is_ip(url: &str) -> bool {
@@ -2230,29 +2272,57 @@ pub fn test() -> (u16, Value) {
             }
         } else if clash::core_running() {
             let started = Instant::now();
-            match clash::ctl("GET", "/dns/query?name=www.baidu.com&type=A", None, 6) {
-                Ok(v) if v["Status"].as_u64() == Some(0) => {
-                    let ips: Vec<String> = v["Answer"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|a| a["type"].as_u64() == Some(1))
-                        .filter_map(|a| a["data"].as_str().map(str::to_string))
-                        .collect();
-                    json!({
-                        "ok": !ips.is_empty(),
-                        "via": "clash-core",
-                        "latency_ms": started.elapsed().as_millis() as u64,
-                        "ips": ips,
-                        "error": if ips.is_empty() { Value::String("No A records returned".into()) } else { Value::Null },
-                    })
+            let (tx, rx) = std::sync::mpsc::channel();
+            for &domain in &PROBE_DOMAINS {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let path = format!("/dns/query?name={domain}&type=A");
+                    let _ = tx.send(clash::ctl("GET", &path, None, 6));
+                });
+            }
+            drop(tx);
+            let mut last_err: Option<String> = None;
+            let mut resolved: Option<Vec<String>> = None;
+            for res in rx {
+                match res {
+                    Ok(v) if v["Status"].as_u64() == Some(0) => {
+                        let ips: Vec<String> = v["Answer"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|a| a["type"].as_u64() == Some(1))
+                            .filter_map(|a| a["data"].as_str().map(str::to_string))
+                            .collect();
+                        if !ips.is_empty() {
+                            resolved = Some(ips);
+                            break;
+                        }
+                        last_err = Some("No A records returned".into());
+                    }
+                    Ok(_) => {
+                        last_err = Some("Clash DNS returned non-zero status".into());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
-                Ok(_) => {
-                    json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": "Clash DNS returned non-zero status"})
-                }
-                Err(e) => {
-                    json!({"ok": false, "via": "clash-core", "latency_ms": null, "ips": [], "error": e})
-                }
+            }
+            if let Some(ips) = resolved {
+                json!({
+                    "ok": true,
+                    "via": "clash-core",
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                    "ips": ips,
+                    "error": Value::Null,
+                })
+            } else {
+                json!({
+                    "ok": false,
+                    "via": "clash-core",
+                    "latency_ms": null,
+                    "ips": [],
+                    "error": last_err.unwrap_or_else(|| "Clash DNS probe failed".into()),
+                })
             }
         } else {
             json!({
@@ -2935,6 +3005,53 @@ mod tests {
         assert!(pid_owns_listeners(me, port, Some(extra_port)));
         assert!(!pid_owns_listeners(1, port, Some(extra_port)));
         drop((tcp, udp, extra));
+    }
+
+    #[test]
+    fn parallel_probe_returns_fastest_domain_preserves_rcode2_and_honors_abort() {
+        static DOMAINS: [&str; 2] = ["slow.example", "fast.example"];
+        let started = Instant::now();
+        let res = probe_domains_parallel(
+            &DOMAINS,
+            || false,
+            |d| {
+                if d == "slow.example" {
+                    std::thread::sleep(Duration::from_secs(2));
+                    Err("DNS probe timed out".into())
+                } else {
+                    Ok((12, vec![Ipv4Addr::new(93, 184, 216, 34)]))
+                }
+            },
+        );
+        assert_eq!(res, Ok((12, vec![Ipv4Addr::new(93, 184, 216, 34)])));
+        assert!(started.elapsed() < Duration::from_millis(800));
+
+        // Preserves RCODE 2 even if the other domain fails with a different error.
+        let err = probe_domains_parallel(
+            &DOMAINS,
+            || false,
+            |d| {
+                if d == "slow.example" {
+                    Err("DNS probe returned RCODE 2".into())
+                } else {
+                    Err("DNS probe timed out".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("RCODE 2"), "got {err}");
+
+        // Aborts promptly when wake is pending.
+        let err = probe_domains_parallel(
+            &DOMAINS,
+            || true,
+            |_| {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok((1, vec![Ipv4Addr::new(1, 1, 1, 1)]))
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("interrupted"), "got {err}");
     }
 
     #[test]

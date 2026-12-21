@@ -1156,7 +1156,12 @@ def usb_lan_set(body):
 DNS_DOH = {
     "revision": 0,
     "enabled": False,
-    "local_servers": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"],
+    "local_servers": [
+        "https://223.5.5.5/dns-query",
+        "https://1.12.12.12/dns-query",
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query",
+    ],
     "remote_servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
     "bootstrap_servers": ["223.5.5.5", "119.29.29.29"],
     "clash_dns_policy": "profile",

@@ -9,6 +9,16 @@ import { N_, t, tm } from '../../i18n'
 
 const LOCAL_PRESETS: { label: string; servers: string[]; bootstrap: string[] }[] = [
   {
+    label: N_('Global Balanced (CN + Global IP)'),
+    servers: [
+      'https://223.5.5.5/dns-query',
+      'https://1.12.12.12/dns-query',
+      'https://1.1.1.1/dns-query',
+      'https://8.8.8.8/dns-query',
+    ],
+    bootstrap: ['223.5.5.5', '119.29.29.29'],
+  },
+  {
     label: N_('AliDNS + DNSPod (IP)'),
     servers: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'],
     bootstrap: ['223.5.5.5', '119.29.29.29'],

@@ -1564,28 +1564,29 @@ impl Expect {
         }
     }
 }
-/// The last one is outside mainland China, so the check does not hang on one region's
-/// resolvers being reachable from wherever the upstream network is.
+/// Balanced across mainland China (AliDNS, DNSPod) and global anycast (Cloudflare
+/// primary + secondary), all raw IPv4 over HTTP/80 so probing never depends on DNS
+/// and cleanly distinguishes captive portals from real internet access.
 const PROBES: [(Ipv4Addr, &str, Expect); 4] = [
     (
         Ipv4Addr::new(223, 5, 5, 5),
-        "/resolve?name=www.taobao.com&type=1",
+        "/resolve?name=alidns.com&type=1",
         Expect::Body(alidns_answer),
     ),
     (
         Ipv4Addr::new(119, 29, 29, 29),
-        "/d?dn=www.taobao.com",
+        "/d?dn=qq.com",
         Expect::Body(dnspod_answer),
-    ),
-    (
-        Ipv4Addr::new(223, 6, 6, 6),
-        "/resolve?name=www.taobao.com&type=1",
-        Expect::Body(alidns_answer),
     ),
     (
         Ipv4Addr::new(1, 1, 1, 1),
         "/cdn-cgi/trace",
         Expect::Redirect("https://1.1.1.1/cdn-cgi/trace"),
+    ),
+    (
+        Ipv4Addr::new(1, 0, 0, 1),
+        "/cdn-cgi/trace",
+        Expect::Redirect("https://1.0.0.1/cdn-cgi/trace"),
     ),
 ];
 /// Opened by a browser when a portal gave no address of its own; any portal intercepts it.
@@ -1601,56 +1602,71 @@ fn dnspod_answer(body: &str) -> bool {
     !t.is_empty() && t.split([';', ',']).all(|ip| ip.parse::<Ipv4Addr>().is_ok())
 }
 
-/// The check, from the uplink address. Packets bound to that address follow the source
-/// rule, so it works whichever link carries other traffic.
-/// Fast-paths the first probe (zero extra threads on healthy links); if it does not answer
-/// Online, races the remaining targets in parallel so a silently blackholed Wi-Fi fails in
-/// ~4.5 s instead of 12+ s.
-fn probe(ip: Ipv4Addr) -> Probe {
-    let mut portal = None;
-    let (first_target, first_path, first_expect) = PROBES[0];
-    if let Some((status, location, body)) =
-        http_get(ip, first_target, first_path, Duration::from_millis(2000))
-    {
-        if first_expect.met(status, location.as_deref(), &body) {
-            return Probe::Online;
-        }
-        let base = format!("http://{first_target}{first_path}");
-        portal = Some(portal_url(&base, location.as_deref(), &body));
+fn run_single_probe(ip: Ipv4Addr, idx: usize, timeout: Duration) -> Probe {
+    let (target, path, expect) = PROBES[idx];
+    let Some((status, location, body)) = http_get(ip, target, path, timeout) else {
+        return Probe::Unreachable;
+    };
+    if expect.met(status, location.as_deref(), &body) {
+        Probe::Online
+    } else {
+        let base = format!("http://{target}{path}");
+        Probe::Portal(portal_url(&base, location.as_deref(), &body))
     }
-    let rest = &PROBES[1..];
-    let results: Vec<Probe> = std::thread::scope(|scope| {
-        let handles: Vec<_> = rest
-            .iter()
-            .map(|&(target, path, expect)| {
-                scope.spawn(move || {
-                    let Some((status, location, body)) =
-                        http_get(ip, target, path, Duration::from_millis(2500))
-                    else {
-                        return Probe::Unreachable;
-                    };
-                    if expect.met(status, location.as_deref(), &body) {
-                        Probe::Online
-                    } else {
-                        let base = format!("http://{target}{path}");
-                        Probe::Portal(portal_url(&base, location.as_deref(), &body))
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or(Probe::Unreachable))
-            .collect()
-    });
-    for res in results {
-        match res {
+}
+
+/// Zero-bias adaptive probe runner:
+/// - When a previous probe succeeded (`preferred = Some(idx)`), fast-paths that single
+///   target first (1 socket, minimal radio wake-up regardless of region).
+/// - On initial connect, lease change, or fast-path failure, races the remaining targets
+///   concurrently via `mpsc` and returns `Probe::Online` immediately on the first winner
+///   without waiting for slow/blocked regions to time out.
+fn probe_adaptive<F>(count: usize, preferred: &mut Option<usize>, run: F) -> Probe
+where
+    F: Fn(usize, Duration) -> Probe + Send + Sync + 'static,
+{
+    let mut portal = None;
+    let skip = preferred.filter(|&i| i < count);
+    if let Some(idx) = skip {
+        match run(idx, Duration::from_millis(2000)) {
             Probe::Online => return Probe::Online,
+            Probe::Portal(url) => portal = Some(url),
+            Probe::Unreachable => {}
+        }
+    }
+    let run = std::sync::Arc::new(run);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for idx in 0..count {
+        if skip == Some(idx) {
+            continue;
+        }
+        let tx = tx.clone();
+        let run = std::sync::Arc::clone(&run);
+        std::thread::spawn(move || {
+            let _ = tx.send((idx, run(idx, Duration::from_millis(2500))));
+        });
+    }
+    drop(tx);
+    for (idx, res) in rx {
+        match res {
+            Probe::Online => {
+                *preferred = Some(idx);
+                return Probe::Online;
+            }
             Probe::Portal(url) if portal.is_none() => portal = Some(url),
             _ => {}
         }
     }
+    *preferred = None;
     portal.map_or(Probe::Unreachable, Probe::Portal)
+}
+
+/// The check, from the uplink address. Packets bound to that address follow the source
+/// rule, so it works whichever link carries other traffic.
+fn probe(ip: Ipv4Addr, preferred: &mut Option<usize>) -> Probe {
+    probe_adaptive(PROBES.len(), preferred, move |idx, timeout| {
+        run_single_probe(ip, idx, timeout)
+    })
 }
 
 /// The login page a portal's answer points at: its redirect, else a URL in a meta refresh
@@ -1957,6 +1973,8 @@ struct Runtime {
     /// The online rules and DNS redirect are in place (online, or login mode).
     routing: bool,
     last_check: Option<Instant>,
+    /// Last `PROBES` index that answered `Online` on the current lease (zero-bias fast path).
+    last_probe: Option<usize>,
     /// When the hooks were last checked or installed.
     last_hooks: Option<Instant>,
     lost_since: Option<Instant>,
@@ -2027,6 +2045,7 @@ fn go_offline(rt: &mut Runtime) {
     rt.routing = false;
     rt.view.online = false;
     rt.view.online_since = None;
+    rt.last_probe = None;
 }
 
 /// Whether login mode is on; an elapsed window is cleared.
@@ -2371,11 +2390,12 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         rt.passes = 0;
         rt.fails = 0;
         rt.last_check = None;
+        rt.last_probe = None;
     }
     let login = login_active();
     let every = probe_interval(rt.view.online, rt.fails, login);
     if rt.last_check.is_none_or(|t| t.elapsed() >= every) {
-        let result = probe(lease.ip);
+        let result = probe(lease.ip, &mut rt.last_probe);
         rt.last_check = Some(Instant::now());
         match &result {
             Probe::Online => rt.view.portal_url = None,
@@ -2514,6 +2534,7 @@ pub fn start() {
             fails: 0,
             routing: false,
             last_check: None,
+            last_probe: None,
             last_hooks: None,
             lost_since: None,
             last_phy: None,
@@ -3213,6 +3234,7 @@ mod tests {
             fails: 0,
             routing: false,
             last_check: None,
+            last_probe: None,
             last_hooks: None,
             lost_since: None,
             last_phy: None,
@@ -3440,11 +3462,14 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
         assert!(dnspod_answer("49.79.229.97;49.79.229.98\n"));
         assert!(!dnspod_answer(""));
         assert!(!dnspod_answer("<html>login</html>"));
-        let cloudflare = PROBES[3].2;
-        assert!(cloudflare.met(301, Some("https://1.1.1.1/cdn-cgi/trace"), "<html>"));
-        assert!(!cloudflare.met(302, Some("http://portal.example/login"), ""));
-        assert!(!cloudflare.met(301, Some("https://portal.example/"), ""));
-        assert!(!cloudflare.met(200, None, "<html>Please log in</html>"));
+        let cf_primary = PROBES[2].2;
+        assert!(cf_primary.met(301, Some("https://1.1.1.1/cdn-cgi/trace"), "<html>"));
+        assert!(!cf_primary.met(302, Some("http://portal.example/login"), ""));
+        assert!(!cf_primary.met(301, Some("https://portal.example/"), ""));
+        assert!(!cf_primary.met(200, None, "<html>Please log in</html>"));
+        let cf_secondary = PROBES[3].2;
+        assert!(cf_secondary.met(301, Some("https://1.0.0.1/cdn-cgi/trace"), "<html>"));
+        assert!(!cf_secondary.met(301, Some("https://1.1.1.1/cdn-cgi/trace"), "<html>"));
         assert!(PROBES[0].2.met(200, None, r#"{"Status":0}"#));
         assert!(!PROBES[0].2.met(302, None, r#"{"Status":0}"#));
         let (status, location, body) = parse_http(
@@ -3504,6 +3529,66 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
         assert_eq!(probe_interval(false, 1, false), CHECK_EVERY);
         assert_eq!(probe_interval(false, 0, false), LOOP);
         assert_eq!(probe_interval(true, 0, true), LOOP);
+    }
+
+    #[test]
+    fn adaptive_probe_races_without_region_bias_then_sticks_to_winner() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let mut preferred = None;
+        let started = Instant::now();
+        // Cold start: index 2 (global) answers quickly while index 0 (CN) is slow/blocked.
+        let res = probe_adaptive(4, &mut preferred, |idx, _| {
+            if idx == 2 {
+                Probe::Online
+            } else {
+                std::thread::sleep(Duration::from_secs(2));
+                Probe::Unreachable
+            }
+        });
+        assert_eq!(res, Probe::Online);
+        assert_eq!(preferred, Some(2));
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "cold race should return immediately on first winner"
+        );
+
+        // Steady state: only the remembered winner (index 2) is queried (1 socket).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let res = probe_adaptive(4, &mut preferred, move |idx, _| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(idx, 2);
+            Probe::Online
+        });
+        assert_eq!(res, Probe::Online);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(preferred, Some(2));
+
+        // Fast-path failure: races remaining 3 and switches preference to new winner (index 0).
+        let res = probe_adaptive(4, &mut preferred, |idx, _| match idx {
+            2 => Probe::Unreachable,
+            0 => Probe::Online,
+            _ => Probe::Unreachable,
+        });
+        assert_eq!(res, Probe::Online);
+        assert_eq!(preferred, Some(0));
+
+        // Total interception: captures portal URL and clears preference for clean recovery race.
+        let res = probe_adaptive(4, &mut preferred, |idx, _| {
+            if idx == 1 {
+                Probe::Portal(Some("http://portal.example/login".into()))
+            } else {
+                Probe::Unreachable
+            }
+        });
+        assert_eq!(
+            res,
+            Probe::Portal(Some("http://portal.example/login".into()))
+        );
+        assert_eq!(preferred, None);
     }
 
     #[test]
