@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useHome } from '../../app/HomeContext'
 import { api } from '../../data/api'
+import { apnLabel, serviceLabel, type AutoSim } from '../../data/cellular'
+import { usePoll } from '../../data/poll'
 import { t, N_ } from '../../i18n'
 import type { ApnProfile } from '../../types'
-import { Button, Field, Input, Select } from '../../ui/controls'
+import { Button, Field, Input, Select, Toggle } from '../../ui/controls'
 import { toast, toastError, confirm } from '../../ui/feedback'
 import { Card, Chip, Empty, Skeleton } from '../../ui/primitives'
 
@@ -17,6 +20,7 @@ function ApnMode({ mode, inUse, onChanged }: { mode: number | null; inUse: InUse
   const [busy, setBusy] = useState(false)
 
   async function apply(newMode: number) {
+    if (!await confirm({ title: t('Change firmware APN mode?'), body: t('This can interrupt mobile data. To switch by SIM, use the separate switch above.') })) return
     setBusy(true)
     try {
       await api.apnModeSet({ apn_mode: newMode })
@@ -30,9 +34,9 @@ function ApnMode({ mode, inUse, onChanged }: { mode: number | null; inUse: InUse
   }
 
   return (
-    <Card title={t('APN mode')}>
+    <Card title={t('Firmware APN mode')}>
       <p className="mb-3 text-[12px] text-ink2">
-        {t('Automatic selects the APN from your SIM. Switch to manual to use a custom profile.')}
+        {t('Independent of SIM switching. A manual choice takes priority for this SIM and is remembered once connected.')}
       </p>
       <div className="flex gap-1.5">
         <button
@@ -70,7 +74,7 @@ function ApnMode({ mode, inUse, onChanged }: { mode: number | null; inUse: InUse
 
 // ── Profiles ──────────────────────────────────────────────────────────────────
 
-function Profiles({ mode, onChanged }: { mode: number | null; onChanged: () => void }) {
+function Profiles({ mode, onChanged, activeId }: { mode: number | null; onChanged: () => void; activeId?: string }) {
   const [profiles, setProfiles] = useState<ApnProfile[]>([])
   const [loading, setLoading] = useState(true)
   const [adding, setAdding] = useState(false)
@@ -100,7 +104,7 @@ function Profiles({ mode, onChanged }: { mode: number | null; onChanged: () => v
 
   useEffect(() => {
     fetchProfiles()
-  }, [fetchProfiles])
+  }, [fetchProfiles, activeId, mode])
 
   async function addProfile() {
     setBusy(true)
@@ -124,14 +128,22 @@ function Profiles({ mode, onChanged }: { mode: number | null; onChanged: () => v
     }
   }
 
-  async function activateProfile(id: string) {
+  async function activateProfile(profile: ApnProfile) {
+    if (busy || !await confirm({
+      title: t('Use {apn} for this SIM?', { apn: profile.wanapn }),
+      body: t('Mobile data may disconnect. This manual choice takes priority while the card stays inserted.'),
+      confirmLabel: t('Activate'),
+    })) return
+    setBusy(true)
     try {
-      await api.apnActivate({ profileId: id })
+      await api.apnActivate({ profileId: profile.profileId })
       toast(t('APN activated — connection may briefly drop'))
-      fetchProfiles()
+      await fetchProfiles()
       onChanged()
     } catch (e) {
       toastError(e)
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -176,7 +188,7 @@ function Profiles({ mode, onChanged }: { mode: number | null; onChanged: () => v
                 </div>
                 <div className="flex shrink-0 gap-1.5">
                   {!(p.isEnable && mode === 1) && (
-                    <Button size="sm" variant="primary" onClick={() => activateProfile(p.profileId)}>
+                    <Button size="sm" variant="primary" disabled={busy || mode == null} onClick={() => activateProfile(p)}>
                       {t('Activate')}
                     </Button>
                   )}
@@ -235,33 +247,67 @@ function Profiles({ mode, onChanged }: { mode: number | null; onChanged: () => v
           {t('Add APN profile')}
         </Button>
       )}
-
     </>
   )
 }
 
-export default function ApnTab() {
-  const [mode, setMode] = useState<number | null>(null)
-  const [inUse, setInUse] = useState<InUse | null>(null)
+function SimSwitch({ auto, disabled, refresh }: { auto: AutoSim; disabled: boolean; refresh: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const { data, error } = useHome()
+  const status = !error && !disabled && !data?.sources?.signal?.stale ? serviceLabel(data?.signal) : ''
+  const signal = status ? data?.signal : undefined
+  const link = signal?.mobile_link ?? auto.link
+  const dataOff = link === 'disabled'
+  const ready = signal?.sim_status === 'ready'
+  const hint = signal?.no_sim ? t('Power off, reseat the SIM following the tray diagram, then restart. APN changes cannot fix an unread card.')
+    : signal?.service === 'pin' || signal?.service === 'puk' ? t('Unlock the SIM first. Do not guess the code.')
+    : signal?.service === 'limited' || signal?.service === 'search' ? t('Check coverage, carrier access and band locks before changing APNs.')
+    : dataOff ? t('Data must be enabled to test the APN.')
+    : signal?.service === 'offline' ? t('Check the data plan and the APN supplied by your carrier.') : ''
 
-  const fetchMode = useCallback(() => {
-    api.apnModeGet()
-      .then((d) => {
-        setMode(Number(d?.apn_mode) || 0)
-        const u = d?.in_use as InUse | null | undefined
-        setInUse(u && typeof u.wanapn === 'string' && u.wanapn ? u : null)
-      })
-      .catch(() => {})
-  }, [])
-
-  useEffect(() => {
-    fetchMode()
-  }, [fetchMode])
+  async function change(next: boolean) {
+    if (!await confirm({ title: next ? t('Enable SIM switching?') : t('Disable SIM switching?') })) return
+    setBusy(true)
+    try {
+      await api.autoSimSet(next)
+    } catch (e) {
+      toastError(e)
+    } finally {
+      refresh()
+      setBusy(false)
+    }
+  }
 
   return (
+    <Card title={t('Switch APN with SIM')} action={<Toggle checked={auto.enabled} label={t('Switch APN with SIM')} disabled={busy || disabled} onChange={change} />}>
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-ink2">
+        {status && <Chip tone={data?.signal?.service === 'online' ? 'ok' : 'warn'}>{status}</Chip>}
+        {status && dataOff && signal?.service !== 'disabled' && <Chip tone="warn">{t('Mobile data off')}</Chip>}
+        {status && ready && auto.home && <span>{t('Home network')} · {auto.home}</span>}
+        <span>{t('Saved SIMs: {n}', { n: auto.count })}</span>
+      </div>
+      {status && hint && (
+        <div className="mb-3 rounded-xl border border-line/20 bg-surface2 p-3 text-[13px] leading-5">
+          <p>{hint}</p>
+        </div>
+      )}
+      <p role="status" className="text-[13px] font-medium">{apnLabel(disabled ? 'error' : auto.status)}</p>
+      <p className="mt-1.5 text-xs leading-5 text-ink2">{t('Keep working connections. If disconnected, try the saved choice for this SIM, then a unique carrier profile. Revert a failed switch after about two minutes.')}</p>
+    </Card>
+  )
+}
+
+export default function ApnTab() {
+  const { data, error, refresh } = usePoll('apn-mode', api.apnModeGet, 6000)
+  const mode = data?.apn_mode != null ? Number(data.apn_mode) : null
+  const auto = data?.auto_sim as AutoSim | undefined
+  const u = data?.in_use as InUse | null | undefined
+  const inUse = u && typeof u.wanapn === 'string' && u.wanapn ? u : null
+  return (
     <div className="space-y-3">
-      <ApnMode mode={mode} inUse={inUse} onChanged={fetchMode} />
-      <Profiles mode={mode} onChanged={fetchMode} />
+      {auto && <SimSwitch auto={auto} disabled={!!error} refresh={refresh} />}
+      <ApnMode mode={mode} inUse={inUse} onChanged={refresh} />
+      <Profiles mode={mode} onChanged={refresh} activeId={inUse?.profileId} />
     </div>
   )
 }

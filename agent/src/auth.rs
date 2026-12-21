@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
@@ -333,11 +332,10 @@ fn hex_nibble(b: u8) -> Result<u8, ()> {
     }
 }
 
-/// Monotonic clock seconds so wall-clock jumps (`clock_sync` / NITZ) cannot
-/// extend login lockouts or expire/prolong bearer tokens.
+/// Monotonic `CLOCK_BOOTTIME` seconds (counts through kernel suspend too) so wall-clock
+/// jumps (`clock_sync` / NITZ / firmware +8 h steps) cannot extend lockouts or expire tokens.
 fn epoch_secs() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    MONO_BASE_SECS + START.get_or_init(Instant::now).elapsed().as_secs()
+    MONO_BASE_SECS + crate::clock_sync::boot_seconds()
 }
 
 #[cfg(test)]

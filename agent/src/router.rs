@@ -183,7 +183,8 @@ pub fn router_apn_mode_get(_state: &AppState) -> (u16, Value) {
         Ok(mut data) => {
             // The manual list's isEnable is only the Manual-mode choice; the
             // profile the modem actually dials is bound to a connection cid.
-            let slots: Vec<Value> = (0..=2)
+            let slots: Vec<Value> = [1, 0, 2]
+                .into_iter()
                 .filter_map(|cid| {
                     ubus::call(
                         "zwrt_apn_object",
@@ -195,6 +196,7 @@ pub fn router_apn_mode_get(_state: &AppState) -> (u16, Value) {
                 .collect();
             if let Some(obj) = data.as_object_mut() {
                 obj.insert("in_use".into(), apn_in_use(&slots));
+                obj.insert("auto_sim".into(), crate::apn_auto::view());
             }
             (200, json!({"ok": true, "data": data}))
         }

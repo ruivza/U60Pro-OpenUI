@@ -1910,6 +1910,7 @@ struct Snapshot {
     signal: Option<i32>,
     lease: Option<Lease>,
     online: bool,
+    /// Monotonic `CLOCK_BOOTTIME` seconds when the relay entered `online` (immune to wall-clock jumps).
     online_since: Option<u64>,
     /// The login page the network's portal pointed at.
     portal_url: Option<String>,
@@ -1932,6 +1933,14 @@ impl Snapshot {
             rx_base: 0,
             tx_base: 0,
         }
+    }
+
+    fn online_for(&self) -> Option<u64> {
+        crate::clock_sync::boot_seconds().checked_sub(self.online_since?)
+    }
+
+    fn online_epoch(&self) -> Option<u64> {
+        now_secs().checked_sub(self.online_for()?)
     }
 }
 
@@ -2383,7 +2392,7 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         );
         if online && !rt.view.online {
             rt.view.online = true;
-            rt.view.online_since = Some(now_secs());
+            rt.view.online_since = Some(crate::clock_sync::boot_seconds());
             *LOGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
             log_line(&format!("uplink: traffic on Wi-Fi via {}", lease.gateway));
         } else if !online && rt.view.online {
@@ -2594,11 +2603,10 @@ fn response(s: &Settings) -> Value {
         "gateway": lease.map(|l| l.gateway.to_string()),
         "dns": lease.map(|l| l.dns.iter().map(|d| d.to_string()).collect::<Vec<_>>()).unwrap_or_default(),
         "online": view.online,
-        "online_since": view.online_since,
+        "online_since": view.online_epoch(),
         "portal_url": view.portal_url,
         "login_remaining": login_left(),
-        // Device time runs 8 h ahead on B31: the duration is computed here.
-        "online_for": view.online_since.map(|t| now_secs().saturating_sub(t)),
+        "online_for": view.online_for(),
         "rx_bytes": rx,
         "tx_bytes": tx,
         "networks": s.networks.iter().map(|n| json!({"id": n.id, "ssid": n.ssid, "security": n.security,
@@ -2960,7 +2968,7 @@ fn summary_for(s: &Settings) -> Summary {
         ip: view.lease.as_ref().map(|l| l.ip.to_string()),
         rx_bytes,
         tx_bytes,
-        online_since: view.online_since,
+        online_since: view.online_epoch(),
         saved: s.networks.len(),
     }
 }

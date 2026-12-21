@@ -255,6 +255,12 @@ export default {
   'The relay is using this network; it will look for the next saved one.': '中继正在使用这个网络，删除后会改连下一个已保存的网络。',
   'Deleted {ssid}': '已删除 {ssid}',
   'Saved — connecting to {ssid}': '已保存，正在连接 {ssid}',
+  'Import Wi-Fi QR': '扫码添加中继网络',
+  'Choose QR image': '选择二维码图片',
+  'Read a photo or screenshot locally. Review the network before saving or connecting.': '在浏览器本地识别照片或截图，不上传图片。确认网络信息后再保存或连接。',
+  'Replace saved settings for {ssid}?': '要更新已保存的 {ssid} 吗？',
+  'Review settings': '核对设置',
+  'Choose a valid Wi-Fi QR image up to 12 MB (WPA, SAE or open).': '请选择 12 MB 以内的有效 Wi-Fi 二维码（WPA、SAE 或开放网络）。',
   // Clients: hotspot blocklist (shared with the device screen).
   'Block {name}?': '确定拉黑 {name}？',
   'It is disconnected from the hotspot and cannot rejoin until you unblock it. If it comes back with a new random MAC under the same name, it is blocked again.': '它会立即断开热点，在你解除之前无法重新连接。如果它换了随机 MAC 但名称相同，也会被再次拉黑。',

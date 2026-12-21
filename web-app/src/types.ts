@@ -7,6 +7,7 @@ export interface CarrierComponent {
   earfcn: number
   bandwidth: string // "10 MHz"
   freq?: number // MHz, calculated from EARFCN
+  freqInferred?: boolean
   rsrp?: number
   rsrq?: number
   sinr?: number
@@ -16,6 +17,10 @@ export interface CarrierComponent {
 }
 
 export interface SignalInfo {
+  service?: string
+  sim_status?: string
+  mobile_link?: string
+  apn_state?: string
   type?: string
   carrier?: string
   signal_bars?: number

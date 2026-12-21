@@ -57,16 +57,39 @@ fn skipped(id: &str) -> Value {
 }
 
 /// Seconds since the epoch for an HTTP date such as "Fri, 09 Oct 2026 18:23:59 GMT".
+/// Strictly validates calendar day bounds (including leap years) and HH:MM:SS ranges.
 pub(crate) fn http_date(text: &str) -> Option<i64> {
     let parts: Vec<&str> = text.split_whitespace().collect();
-    let [_, day, month, year, time, ..] = parts.as_slice() else {
+    let [_, day, month, year, time, tz] = parts.as_slice() else {
         return None;
     };
+    if !tz.eq_ignore_ascii_case("GMT") && !tz.eq_ignore_ascii_case("UTC") {
+        return None;
+    }
     let months = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let month = months.iter().position(|m| m == month)? as i64 + 1;
     let (d, y): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&d) {
+        return None;
+    }
     let hms: Vec<i64> = time
         .split(':')
         .map(|v| v.parse().ok())
@@ -74,6 +97,9 @@ pub(crate) fn http_date(text: &str) -> Option<i64> {
     let [h, m, s] = hms.as_slice() else {
         return None;
     };
+    if !(0..=23).contains(h) || !(0..=59).contains(m) || !(0..=59).contains(s) {
+        return None;
+    }
     // Days from the civil date (Howard Hinnant's algorithm).
     let y = if month <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -84,16 +110,19 @@ pub(crate) fn http_date(text: &str) -> Option<i64> {
 }
 
 fn clock() -> Value {
-    // A domestic site's Date header, fetched directly rather than through the core.
-    let headers = output(CURL, &["-sI", "--max-time", "6", "http://www.baidu.com"], 8);
-    let skew = headers
-        .lines()
-        .find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| k.eq_ignore_ascii_case("date"))
-        })
-        .and_then(|(_, v)| http_date(v))
-        .map(|server| now() as i64 - server);
+    // Prefer the verified UTC anchor from clock_sync; fall back to a direct HTTP Date probe
+    // only if no anchor has been established yet.
+    let skew = crate::clock_sync::skew().or_else(|| {
+        let headers = output(CURL, &["-sI", "--max-time", "6", "http://www.baidu.com"], 8);
+        headers
+            .lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("date"))
+            })
+            .and_then(|(_, v)| http_date(v))
+            .map(|server| now() as i64 - server)
+    });
     let ntp =
         fs::read_to_string(clash::PROFILE).is_ok_and(|p| p.lines().any(|l| l.starts_with("ntp:")));
     let beijing = ntp && skew.is_some_and(|s| (s - BEIJING_OFFSET).abs() <= SKEW_LIMIT);
@@ -454,6 +483,11 @@ mod tests {
             "",
             "Fri, 09 Foo 2026 18:25:01 GMT",
             "Fri, 09 Oct 2026 18:25 GMT",
+            "Fri, 30 Feb 2029 16:02:02 GMT",
+            "Mon, 29 Feb 2027 12:00:00 GMT",
+            "Wed, 31 Apr 2026 12:00:00 GMT",
+            "Fri, 09 Oct 2026 25:00:00 GMT",
+            "Fri, 09 Oct 2026 18:25:01 PST",
         ] {
             assert_eq!(http_date(bad), None, "{bad}");
         }

@@ -640,14 +640,19 @@ pub fn route(
         (&Method::Put, "/api/router/lan") => router::router_lan_set(state, body),
         (&Method::Post, "/api/router/lan/confirm") => router::router_lan_confirm(state, body),
         (&Method::Get, "/api/router/apn/mode") => router::router_apn_mode_get(state),
-        (&Method::Put, "/api/router/apn/mode") => router::router_apn_mode_set(state, body),
+        (&Method::Put, "/api/router/apn/mode") => {
+            crate::apn_auto::manual(|| router::router_apn_mode_set(state, body))
+        }
+        (&Method::Put, "/api/router/apn/auto") => crate::apn_auto::update(body),
         (&Method::Get, "/api/router/apn/profiles") => router::router_apn_profiles_get(state),
-        (&Method::Post, "/api/router/apn/profiles") => router::router_apn_profiles_add(state, body),
+        (&Method::Post, "/api/router/apn/profiles") => {
+            crate::apn_auto::serialize(|| router::router_apn_profiles_add(state, body))
+        }
         (&Method::Post, "/api/router/apn/profiles/delete") => {
-            router::router_apn_profiles_delete(state, body)
+            crate::apn_auto::serialize(|| router::router_apn_profiles_delete(state, body))
         }
         (&Method::Post, "/api/router/apn/profiles/activate") => {
-            router::router_apn_profiles_activate(state, body)
+            crate::apn_auto::manual(|| router::router_apn_profiles_activate(state, body))
         }
         // Owned native services: normal authenticated dispatch, no login exemptions.
         (&Method::Get, "/api/admin/services") => crate::admin_services::get(),

@@ -416,7 +416,31 @@ pub fn read_radio(source: &Observed<Value>) -> Sample<Value> {
             v.as_object_mut(),
             ubus::call("zwrt_zte_mdm.api", "get_sim_info", Some("{}")),
         ) {
-            o.insert("sim_absent".into(), json!(sim_absent(&sim)));
+            let absent = sim_absent(&sim);
+            o.insert("sim_absent".into(), json!(absent));
+            let state = sim["sim_states"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let status = if absent {
+                "absent"
+            } else if state.contains("puk") {
+                "puk"
+            } else if state.contains("pin") {
+                "pin"
+            } else if state == "sim ready" {
+                "ready"
+            } else {
+                "unknown"
+            };
+            o.insert("sim_status".into(), json!(status));
+        }
+        let auto = crate::apn_auto::view();
+        let status = crate::apn_auto::registration(&v, &auto["link"]);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("service".into(), json!(status));
+            o.insert("apn_state".into(), auto["status"].clone());
+            o.insert("mobile_link".into(), auto["link"].clone());
         }
         Ok(v)
     })

@@ -32,6 +32,10 @@ def jitter(base, pct=0.15):
 def signal_raw():
     return {
         "network_type": "ENDC",
+        "service": "online",
+        "sim_status": "ready",
+        "mobile_link": "online",
+        "apn_state": STATE["apn_mode"]["auto_sim"]["status"],
         "network_provider_fullname": "Telstra",
         "network_provider": "Telstra",
         "signalbar": "4",
@@ -344,8 +348,27 @@ STATE = {
         "dhcp_start": "192.168.0.2", "dhcp_end": "192.168.0.253",
         "lease_seconds": 86400,
     },
-    "apn_mode": {"apn_mode": 1, "in_use": {"profilename": "Telstra", "wanapn": "telstra.internet", "profileId": "manu1"}},
+    "apn_mode": {
+        "apn_mode": 1,
+        "in_use": {"profilename": "Telstra", "wanapn": "telstra.internet", "profileId": "manu1"},
+        "auto_sim": {
+            "enabled": False,
+            "status": "off",
+            "link": "online",
+            "home": "50501",
+            "remembered": False,
+            "count": 0,
+        },
+    },
 }
+
+
+def put_apn_auto(body):
+    enabled = bool(body.get("enabled", False))
+    auto = STATE["apn_mode"]["auto_sim"]
+    auto["enabled"] = enabled
+    auto["status"] = "learned" if enabled else "off"
+    return auto
 
 
 def put_charge_control(body):
@@ -1252,6 +1275,7 @@ ROUTES_PUT = {
     "/api/router/dns": merge_into("dns"),
     "/api/router/lan": merge_into("lan"),
     "/api/router/apn/mode": merge_into("apn_mode"),
+    "/api/router/apn/auto": put_apn_auto,
 }
 
 

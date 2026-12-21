@@ -1,6 +1,7 @@
 use crate::process::BoundedCommand;
 mod admin_services;
 mod agent_log;
+mod apn_auto;
 mod at_cmd;
 mod auth;
 mod cache;
@@ -127,6 +128,7 @@ fn main() {
     // Before Tailscale: a clock stuck in the past after a battery-less reboot breaks its
     // TLS sign-in. Syncs the system clock in the background, for everything, not just this.
     clock_sync::start();
+    apn_auto::start();
     tailscale::start();
     wireguard::start();
     // Before the supervisor: an interrupted core update may have left its files or lock.
