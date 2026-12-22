@@ -48,6 +48,35 @@ static inline void put_px(int x, int y, int r, int g, int b, int a)
     *p = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
+static inline void put_px_dither(int x, int y, int r, int g, int b, int a)
+{
+    if (y < g_clip_top) return;
+    if (x < 0 || y < 0 || x >= g_w || y >= g_h || a <= 0) return;
+    int dx = g_rotate ? (g_w - 1 - x) : x;
+    int dy = g_rotate ? (g_h - 1 - y) : y;
+    uint16_t *p = &g_fb[dy * g_pitch_px + dx];
+    if (a < 255) {
+        uint16_t o = *p;
+        int orr = ((o >> 11) & 0x1F) << 3, og = ((o >> 5) & 0x3F) << 2, ob = (o & 0x1F) << 3;
+        r = (r * a + orr * (255 - a)) / 255;
+        g = (g * a + og * (255 - a)) / 255;
+        b = (b * a + ob * (255 - a)) / 255;
+    }
+    /* Zero-bias 4x4 ordered Bayer dithering for 16-bit RGB565 (R/B: 0..7, G: 0..3). */
+    static const uint8_t bayer4[4][4] = {
+        {  0,  8,  2, 10 },
+        { 12,  4, 14,  6 },
+        {  3, 11,  1,  9 },
+        { 15,  7, 13,  5 },
+    };
+    int bv = bayer4[y & 3][x & 3];
+    int d5 = bv >> 1, d6 = bv >> 2;
+    r += d5; if (r > 255) r = 255;
+    g += d6; if (g > 255) g = 255;
+    b += d5; if (b > 255) b = 255;
+    *p = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
 static inline uint16_t get_px565(int x, int y)
 {
     if (x < 0 || y < 0 || x >= g_w || y >= g_h || !g_fb) return 0;
@@ -408,7 +437,7 @@ public:
                     if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
                 }
                 web_color c = sample_stops(lg.color_points, t);
-                if (c.alpha) put_px(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
+                if (c.alpha) put_px_dither(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
             }
         }
     }
@@ -438,7 +467,7 @@ public:
                 float t = std::sqrt(ux * ux + uy * uy);
                 if (t > 1.0f) t = 1.0f;
                 web_color c = sample_stops(rg.color_points, t);
-                if (c.alpha) put_px(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
+                if (c.alpha) put_px_dither(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
             }
         }
     }
@@ -972,7 +1001,7 @@ extern "C" void html_view_sparkline(int x, int y, int w, int h,
             for (int yy = py; yy < y + h; yy++) {
                 int dist = yy - py;
                 int a = 82 * (span - dist) / span;
-                if (a > 2) put_px(x + col, yy, 10, 132, 255, a);
+                if (a > 2) put_px_dither(x + col, yy, 10, 132, 255, a);
             }
         }
 
