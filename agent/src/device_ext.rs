@@ -170,20 +170,24 @@ pub fn charge_control_get(state: &AppState) -> (u16, Value) {
     let capacity: Option<i64> =
         read_sysfs("/sys/class/power_supply/battery/capacity").and_then(|value| value.parse().ok());
 
-    // Inverted firmware semantics: direct_power_supply_mode "enable" = charging STOPPED
-    let (charging_stopped, otg_powerbank) = match crate::charge_policy::charger_and_otg_state() {
-        Ok((s, otg)) => (Some(s), otg),
-        Err(_) => (None, false),
-    };
-    let battery_status =
-        battery_status.map(|s| crate::system::effective_battery_status(s, charging_stopped));
+    // Inverted firmware semantics: direct_power_supply_mode "enable" = charging STOPPED.
+    // On ZTE U60 Pro, `/sys/class/power_supply/battery/status` often reports "Discharging"
+    // while `direct_power_supply_mode == "enable"` even with the USB-C charger attached, so
+    // `charger_connect` from `zwrt_bsp.charger list` is the authoritative plugged-in signal.
+    let hw = crate::charge_policy::charger_hardware_state().ok();
+    let charging_stopped = hw.map(|h| h.stopped);
+    let charger_connected = hw.and_then(|h| h.charger_connected);
+    let otg_powerbank = hw.is_some_and(|h| h.otg_powerbank);
+    let battery_status = battery_status.map(|s| {
+        crate::system::effective_battery_status_with_charger(s, charging_stopped, charger_connected)
+    });
     let battery_available = capacity.is_some() || battery_status.is_some();
     let charger_available = charging_stopped.is_some();
 
     let view = state.charge_limit.view();
-    let direct_power_active = charging_stopped == Some(true)
-        && !otg_powerbank
-        && matches!(battery_status.as_deref(), Some(s) if s != "Discharging");
+    let plugged_in = charger_connected
+        .unwrap_or_else(|| matches!(battery_status.as_deref(), Some(s) if s != "Discharging"));
+    let direct_power_active = charging_stopped == Some(true) && plugged_in && !otg_powerbank;
 
     (
         200,

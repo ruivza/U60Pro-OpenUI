@@ -229,14 +229,25 @@ pub struct BatteryInfo {
     pub temperature: i64,
 }
 
-/// The kernel says "Charging" whenever a charger is attached, even while the
-/// firmware charge switch (charge limit or manual stop) holds charging off.
-pub fn effective_battery_status(raw: String, stopped: Option<bool>) -> String {
-    if raw == "Charging" && stopped == Some(true) {
+/// The kernel may report either "Charging" or "Discharging" while the charger is attached
+/// and the firmware direct-power switch (`direct_power_supply_mode = "enable"`) holds
+/// battery charging off. Normalize to "Not charging" whenever the charger is connected.
+pub fn effective_battery_status_with_charger(
+    raw: String,
+    stopped: Option<bool>,
+    charger_connected: Option<bool>,
+) -> String {
+    if stopped == Some(true)
+        && (raw == "Charging" || (raw == "Discharging" && charger_connected == Some(true)))
+    {
         "Not charging".into()
     } else {
         raw
     }
+}
+
+pub fn effective_battery_status(raw: String, stopped: Option<bool>) -> String {
+    effective_battery_status_with_charger(raw, stopped, crate::charge_policy::charger_connected())
 }
 
 pub fn read_battery() -> Option<BatteryInfo> {

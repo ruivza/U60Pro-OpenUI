@@ -619,6 +619,7 @@ iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" -v p="{p}_" '$1 == "
 iptables -w 2 -t filter -S FORWARD | awk -v c="{p}_FWD" '$1 == "-A" && $2 == "FORWARD" {{ if ($0 == "-A FORWARD -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUUP_FWD($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
 iptables -w 2 -t filter -S INPUT | awk -v c="{p}_DNS4" '$1 == "-A" && $2 == "INPUT" {{ if ($0 == "-A INPUT -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUDNS_IN($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
 for net in $(ip -o -4 route show dev br-lan scope link | awk '{{print $1}}'); do
+ case "$net" in */*) ;; *) net="$net/32" ;; esac
  iptables -w 2 -t mangle -S {p}_MARK | grep -Fq -- " -d $net "
 done
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
