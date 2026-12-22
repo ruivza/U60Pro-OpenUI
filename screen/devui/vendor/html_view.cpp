@@ -12,7 +12,9 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include "devui_font.h"
+#include "devui_icons.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -334,8 +336,10 @@ public:
             FT_GlyphSlot gl = load_glyph(cp, f->size, FT_LOAD_RENDER);
             if (!gl) continue;
             FT_Bitmap &bm = gl->bitmap;
-            for (int pass = 0; pass < (f->bold ? 2 : 1); pass++) {
+            int passes = f->bold ? (f->size >= 26 ? 3 : 2) : 1;
+            for (int pass = 0; pass < passes; pass++) {
             int ox = pen + gl->bitmap_left + pass, oy = base - gl->bitmap_top;
+            int pa = (pass == 2) ? (color.alpha * 165 / 255) : color.alpha;
             for (int r = 0; r < (int)bm.rows; r++) {
                 int yy = oy + r;
                 if (yy < (int)cl.top() || yy >= (int)cl.bottom()) continue;
@@ -343,7 +347,7 @@ public:
                     int xx = ox + cx;
                     if (xx < (int)cl.left() || xx >= (int)cl.right()) continue;
                     int a = bm.buffer[r * bm.pitch + cx];
-                    if (a) put_px(xx, yy, color.red, color.green, color.blue, a * color.alpha / 255);
+                    if (a) put_px(xx, yy, color.red, color.green, color.blue, a * pa / 255);
                 }
             }
             }
@@ -358,15 +362,88 @@ public:
     void draw_solid_fill(uint_ptr, const background_layer &layer, const web_color &color) override {
         fill_background_box(layer, color);
     }
-    /* Approximate gradients with a representative flat dark color. */
-    void draw_linear_gradient(uint_ptr, const background_layer &l, const background_layer::linear_gradient &) override {
-        fill_background_box(l, web_color(45, 46, 50));
+    static web_color sample_stops(const std::vector<background_layer::color_point> &pts, float t) {
+        if (pts.empty()) return web_color(24, 28, 38);
+        if (t <= pts.front().offset) return pts.front().color;
+        if (t >= pts.back().offset) return pts.back().color;
+        for (size_t i = 0; i + 1 < pts.size(); i++) {
+            const auto &a = pts[i], &b = pts[i + 1];
+            if (t <= b.offset) {
+                float span = b.offset - a.offset;
+                float f = span > 1e-6f ? (t - a.offset) / span : 0.0f;
+                return web_color(
+                    (byte)(a.color.red   + (b.color.red   - a.color.red)   * f + 0.5f),
+                    (byte)(a.color.green + (b.color.green - a.color.green) * f + 0.5f),
+                    (byte)(a.color.blue  + (b.color.blue  - a.color.blue)  * f + 0.5f),
+                    (byte)(a.color.alpha + (b.color.alpha - a.color.alpha) * f + 0.5f));
+            }
+        }
+        return pts.back().color;
     }
-    void draw_radial_gradient(uint_ptr, const background_layer &l, const background_layer::radial_gradient &) override {
-        fill_background_box(l, web_color(45, 46, 50));
+
+    void draw_linear_gradient(uint_ptr, const background_layer &l, const background_layer::linear_gradient &lg) override {
+        if (lg.color_points.empty()) return;
+        const position &b = l.border_box;
+        if (b.width <= 0 || b.height <= 0) return;
+        const border_radiuses &br = l.border_radius;
+        int hw = (int)b.width / 2, hh = (int)b.height / 2;
+        int rtl = std::min({(int)br.top_left_x, hw, hh});
+        int rtr = std::min({(int)br.top_right_x, hw, hh});
+        int rbr = std::min({(int)br.bottom_right_x, hw, hh});
+        int rbl = std::min({(int)br.bottom_left_x, hw, hh});
+        float gdx = lg.end.x - lg.start.x, gdy = lg.end.y - lg.start.y;
+        float len2 = gdx * gdx + gdy * gdy;
+        position cl = eff_clip();
+        int x1 = std::max((int)b.x, (int)cl.left()),  y1 = std::max((int)b.y, (int)cl.top());
+        int x2 = std::min((int)(b.x + b.width), (int)cl.right()), y2 = std::min((int)(b.y + b.height), (int)cl.bottom());
+        for (int y = y1; y < y2; y++) {
+            for (int x = x1; x < x2; x++) {
+                int cover = (rtl || rtr || rbr || rbl)
+                    ? round_cover(x, y, (int)b.x, (int)b.y, (int)b.width, (int)b.height, rtl, rtr, rbr, rbl)
+                    : 16;
+                if (!cover) continue;
+                float t = 0.0f;
+                if (len2 > 1e-6f) {
+                    t = ((x + 0.5f - lg.start.x) * gdx + (y + 0.5f - lg.start.y) * gdy) / len2;
+                    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+                }
+                web_color c = sample_stops(lg.color_points, t);
+                if (c.alpha) put_px(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
+            }
+        }
+    }
+    void draw_radial_gradient(uint_ptr, const background_layer &l, const background_layer::radial_gradient &rg) override {
+        if (rg.color_points.empty()) return;
+        const position &b = l.border_box;
+        if (b.width <= 0 || b.height <= 0) return;
+        const border_radiuses &br = l.border_radius;
+        int hw = (int)b.width / 2, hh = (int)b.height / 2;
+        int rtl = std::min({(int)br.top_left_x, hw, hh});
+        int rtr = std::min({(int)br.top_right_x, hw, hh});
+        int rbr = std::min({(int)br.bottom_right_x, hw, hh});
+        int rbl = std::min({(int)br.bottom_left_x, hw, hh});
+        float rx = rg.radius.x > 1.0f ? rg.radius.x : (float)std::max(1, hw);
+        float ry = rg.radius.y > 1.0f ? rg.radius.y : (float)std::max(1, hh);
+        position cl = eff_clip();
+        int x1 = std::max((int)b.x, (int)cl.left()),  y1 = std::max((int)b.y, (int)cl.top());
+        int x2 = std::min((int)(b.x + b.width), (int)cl.right()), y2 = std::min((int)(b.y + b.height), (int)cl.bottom());
+        for (int y = y1; y < y2; y++) {
+            for (int x = x1; x < x2; x++) {
+                int cover = (rtl || rtr || rbr || rbl)
+                    ? round_cover(x, y, (int)b.x, (int)b.y, (int)b.width, (int)b.height, rtl, rtr, rbr, rbl)
+                    : 16;
+                if (!cover) continue;
+                float ux = (x + 0.5f - rg.position.x) / rx;
+                float uy = (y + 0.5f - rg.position.y) / ry;
+                float t = std::sqrt(ux * ux + uy * uy);
+                if (t > 1.0f) t = 1.0f;
+                web_color c = sample_stops(rg.color_points, t);
+                if (c.alpha) put_px(x, y, c.red, c.green, c.blue, c.alpha * cover / 16);
+            }
+        }
     }
     void draw_conic_gradient(uint_ptr, const background_layer &l, const background_layer::conic_gradient &) override {
-        fill_background_box(l, web_color(45, 46, 50));
+        fill_background_box(l, web_color(24, 28, 38));
     }
 
     void draw_borders(uint_ptr, const borders &b, const position &p, bool) override {
@@ -393,10 +470,85 @@ public:
 
     void draw_list_marker(uint_ptr, const list_marker &) override {}
 
-    /* images: not supported (the example uses none) */
+    static const uint8_t *find_devui_icon(const std::string &src, int &r, int &g, int &b, int &a) {
+        r = 255; g = 255; b = 255; a = 255;
+        if (src.compare(0, 5, "icon:") != 0) return nullptr;
+        size_t q = src.find('?', 5);
+        std::string name = (q == std::string::npos) ? src.substr(5) : src.substr(5, q - 5);
+        if (q != std::string::npos) {
+            std::string qs = src.substr(q + 1);
+            size_t cp = qs.find("c=");
+            if (cp != std::string::npos && cp + 8 <= qs.size()) {
+                unsigned hex = 0;
+                if (sscanf(qs.c_str() + cp + 2, "%6x", &hex) == 1) {
+                    r = (hex >> 16) & 0xFF; g = (hex >> 8) & 0xFF; b = hex & 0xFF;
+                }
+            }
+            size_t ap = qs.find("a=");
+            if (ap != std::string::npos) {
+                int av = atoi(qs.c_str() + ap + 2);
+                if (av >= 0 && av <= 255) a = av;
+            }
+        }
+        for (const devui_icon_entry *e = devui_icons; e->name; e++) {
+            if (name == e->name) return e->alpha;
+        }
+        return nullptr;
+    }
+
+    /* Built-in anti-aliased Google Material Symbols Rounded icons via icon:<name>?c=RRGGBB. */
     void load_image(const char *, const char *, bool) override {}
-    void get_image_size(const char *, const char *, size &sz) override { sz.width = sz.height = 0; }
-    void draw_image(uint_ptr, const background_layer &, const std::string &, const std::string &) override {}
+    void get_image_size(const char *src, const char *, size &sz) override {
+        int r, g, b, a;
+        if (src && find_devui_icon(src, r, g, b, a)) {
+            sz.width = sz.height = DEVUI_ICON_SIZE;
+        } else {
+            sz.width = sz.height = 0;
+        }
+    }
+    void draw_image(uint_ptr, const background_layer &layer, const std::string &url, const std::string &) override {
+        int r, g, b, alpha_scale;
+        const uint8_t *mask = find_devui_icon(url, r, g, b, alpha_scale);
+        if (!mask) return;
+        const position &box = layer.origin_box;
+        int fw = (int)box.width, fh = (int)box.height;
+        if (fw <= 0 || fh <= 0) return;
+        position cl = eff_clip();
+        int x1 = std::max((int)box.x, (int)cl.left()), y1 = std::max((int)box.y, (int)cl.top());
+        int x2 = std::min((int)box.x + fw, (int)cl.right()), y2 = std::min((int)box.y + fh, (int)cl.bottom());
+        if (fw == DEVUI_ICON_SIZE && fh == DEVUI_ICON_SIZE) {
+            for (int y = y1; y < y2; y++) {
+                int sy = y - (int)box.y;
+                for (int x = x1; x < x2; x++) {
+                    int cov = mask[sy * DEVUI_ICON_SIZE + (x - (int)box.x)];
+                    if (cov) put_px(x, y, r, g, b, cov * alpha_scale / 255);
+                }
+            }
+            return;
+        }
+        for (int y = y1; y < y2; y++) {
+            float fy = ((y - (int)box.y) + 0.5f) * DEVUI_ICON_SIZE / (float)fh - 0.5f;
+            int y0 = (int)std::floor(fy);
+            float ty = fy - y0;
+            int y0c = std::clamp(y0, 0, DEVUI_ICON_SIZE - 1);
+            int y1c = std::clamp(y0 + 1, 0, DEVUI_ICON_SIZE - 1);
+            for (int x = x1; x < x2; x++) {
+                float fx = ((x - (int)box.x) + 0.5f) * DEVUI_ICON_SIZE / (float)fw - 0.5f;
+                int x0 = (int)std::floor(fx);
+                float tx = fx - x0;
+                int x0c = std::clamp(x0, 0, DEVUI_ICON_SIZE - 1);
+                int x1c = std::clamp(x0 + 1, 0, DEVUI_ICON_SIZE - 1);
+                float c00 = mask[y0c * DEVUI_ICON_SIZE + x0c];
+                float c10 = mask[y0c * DEVUI_ICON_SIZE + x1c];
+                float c01 = mask[y1c * DEVUI_ICON_SIZE + x0c];
+                float c11 = mask[y1c * DEVUI_ICON_SIZE + x1c];
+                float cov = (c00 * (1.0f - tx) + c10 * tx) * (1.0f - ty)
+                          + (c01 * (1.0f - tx) + c11 * tx) * ty;
+                int a = (int)(cov * alpha_scale / 255.0f + 0.5f);
+                if (a > 0) put_px(x, y, r, g, b, a);
+            }
+        }
+    }
 
     void set_clip(const position &pos, const border_radiuses &) override { m_clip.push_back(pos); }
     void del_clip() override { if (!m_clip.empty()) m_clip.pop_back(); }
@@ -775,5 +927,78 @@ extern "C" void html_view_polyline(int x, int y, int w, int h,
         int cy = y + (h - 1) - (int)((long)(v - vmin) * (h - 1) / (vmax - vmin));
         if (i > 0) chart_line(px, py, cx, cy, x, y, w, h, r, g, b, thick);
         px = cx; py = cy;
+    }
+}
+
+/* Smooth Apple-style area sparkline for the 320x480 DevUI Status Home hero card.
+ * Draws a softly faded vertical blue area fill under the download curve, an anti-aliased
+ * 2px download stroke, a crisp emerald upload line, and a soft circular endpoint dot. */
+extern "C" void html_view_sparkline(int x, int y, int w, int h,
+                                    const unsigned *down, const unsigned *up, int n)
+{
+    if (w <= 4 || h <= 6 || n <= 1 || !down || !up) return;
+    unsigned vmax = 1000;
+    for (int i = 0; i < n; i++) {
+        if (down[i] > vmax) vmax = down[i];
+        if (up[i] > vmax) vmax = up[i];
+    }
+    vmax = vmax + vmax / 8;
+
+    auto sample = [&](const unsigned *arr, int col) -> float {
+        double t = (double)col / (double)(w - 1) * (double)(n - 1);
+        int i0 = (int)t;
+        if (i0 < 0) i0 = 0;
+        if (i0 >= n - 1) return (float)arr[n - 1];
+        double fr = t - i0;
+        /* Smoothstep easing between samples for a fluid curve without ringing. */
+        double s = fr * fr * (3.0 - 2.0 * fr);
+        return (float)(arr[i0] + (arr[i0 + 1] - (double)arr[i0]) * s);
+    };
+
+    int last_dy = y + h - 2;
+    for (int col = 0; col < w; col++) {
+        float dv = sample(down, col);
+        float uv = sample(up, col);
+        float dfy = (float)(y + h - 3) - (dv / (float)vmax) * (float)(h - 7);
+        float ufy = (float)(y + h - 2) - (uv / (float)vmax) * (float)(h - 7);
+        int py = (int)(dfy + 0.5f);
+        if (py < y + 2) py = y + 2;
+        if (py > y + h - 2) py = y + h - 2;
+        last_dy = py;
+
+        /* Vertical smooth fade gradient beneath download curve. */
+        int span = (y + h - 1) - py;
+        if (span > 0) {
+            for (int yy = py; yy < y + h; yy++) {
+                int dist = yy - py;
+                int a = 82 * (span - dist) / span;
+                if (a > 2) put_px(x + col, yy, 10, 132, 255, a);
+            }
+        }
+
+        /* Anti-aliased upload line (Apple Emerald #30D158). */
+        int u0 = (int)ufy;
+        float ufrac = ufy - (float)u0;
+        int ua0 = (int)((1.0f - ufrac) * 185.0f);
+        int ua1 = (int)(ufrac * 185.0f);
+        if (u0 >= y && u0 < y + h) put_px(x + col, u0, 48, 209, 88, ua0);
+        if (u0 + 1 >= y && u0 + 1 < y + h) put_px(x + col, u0 + 1, 48, 209, 88, ua1);
+
+        /* Anti-aliased 2px download curve (Apple Blue #4DA6FF). */
+        int d0 = (int)dfy;
+        float dfrac = dfy - (float)d0;
+        if (d0 - 1 >= y && d0 - 1 < y + h) put_px(x + col, d0 - 1, 77, 166, 255, (int)((1.0f - dfrac) * 140.0f));
+        if (d0 >= y && d0 < y + h) put_px(x + col, d0, 77, 166, 255, 245);
+        if (d0 + 1 >= y && d0 + 1 < y + h) put_px(x + col, d0 + 1, 77, 166, 255, (int)(120.0f + dfrac * 135.0f));
+    }
+
+    /* Soft circular endpoint halo on the live right edge. */
+    int ex = x + w - 3, ey = last_dy;
+    for (int dy = -5; dy <= 5; dy++) {
+        for (int dx = -5; dx <= 5; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= 6) put_px(ex + dx, ey + dy, 110, 192, 255, 255);
+            else if (d2 <= 25) put_px(ex + dx, ey + dy, 77, 166, 255, 72);
+        }
     }
 }

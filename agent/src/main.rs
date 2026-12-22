@@ -34,6 +34,7 @@ mod proxy;
 mod qmi;
 mod router;
 mod screen;
+mod screen_lock;
 mod screen_settings;
 mod screen_shortcut;
 mod server;

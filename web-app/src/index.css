@@ -3,37 +3,37 @@
 @tailwind utilities;
 
 :root {
-  --bg: 244 245 247;
+  --bg: 242 242 247;
   --surface: 255 255 255;
-  --surface-2: 240 242 245;
+  --surface-2: 244 245 249;
   /* The chosen segment of a segmented control, raised above surface-2. */
   --raised: 255 255 255;
   --line: 15 23 42;
-  --text: 17 24 39;
-  --text-2: 75 85 99;
-  --text-3: 138 146 158;
-  --accent: 37 99 235;
-  --ok: 22 163 74;
-  --warn: 217 119 6;
-  --danger: 220 38 38;
+  --text: 28 28 30;
+  --text-2: 99 99 102;
+  --text-3: 142 142 147;
+  --accent: 0 122 255;
+  --ok: 52 199 89;
+  --warn: 255 149 0;
+  --danger: 255 59 48;
   --shadow: 15 23 42;
   color-scheme: light;
 }
 
-/* The device screen (DevUI) uses the same dark colours. */
+/* Fluid dark palette aligned with the 320×480 OLED DevUI screen. */
 [data-theme='dark'] {
-  --bg: 11 13 17;
-  --surface: 21 25 32;
-  --surface-2: 29 34 43;
-  --raised: 48 56 69;
-  --line: 232 234 238;
-  --text: 232 234 238;
-  --text-2: 154 161 172;
-  --text-3: 104 112 124;
-  --accent: 76 158 235;
-  --ok: 76 201 122;
-  --warn: 234 166 70;
-  --danger: 240 106 106;
+  --bg: 10 11 15;
+  --surface: 22 24 33;
+  --surface-2: 30 33 45;
+  --raised: 42 45 59;
+  --line: 255 255 255;
+  --text: 245 245 247;
+  --text-2: 161 161 170;
+  --text-3: 113 113 122;
+  --accent: 10 132 255;
+  --ok: 48 209 88;
+  --warn: 255 159 10;
+  --danger: 255 69 58;
   --shadow: 0 0 0;
   color-scheme: dark;
 }
@@ -48,7 +48,8 @@ body {
   margin: 0;
   background-color: rgb(var(--bg));
   color: rgb(var(--text));
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'PingFang SC', 'Noto Sans SC', 'Inter', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
   font-feature-settings: 'tnum' 0;
@@ -87,6 +88,12 @@ select,
 textarea,
 button {
   font-family: inherit;
+}
+select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  background-image: none;
 }
 
 /* Hide horizontal scrollbars on tab strips but keep them scrollable */

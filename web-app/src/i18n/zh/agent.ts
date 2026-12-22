@@ -625,4 +625,16 @@ export default {
   'No A records returned': '未返回 A 记录',
   'No active proxy backend for Remote DoH': '当前没有用于远程 DoH 的活动代理后端',
   'Cannot determine router LAN IPv4 address': '无法获取路由器局域网 IPv4 地址',
+
+  // DevUI PIN screen lock (screen_lock.rs)
+  'Auto-lock timeout must be 0 or between 30 and 600 seconds': '自动锁屏时长必须为 0 或 30 至 600 秒之间',
+  'Set a 4-digit PIN before enabling screen lock': '启用锁屏前请先设置 4 位数字 PIN 码',
+  'Invalid DevUI lock settings': '无效的机身锁屏设置',
+  'DevUI lock settings changed. Reload before saving.': '机身锁屏设置已在其他会话中更改，请重新加载后再保存。',
+  'Cannot set and clear PIN in the same request': '不能在同一请求中同时设置和清除 PIN 码',
+  'PIN must be exactly 4 digits': 'PIN 码必须是 4 位数字',
+  'Cannot save DevUI lock settings': '无法保存机身锁屏设置',
+  'Invalid lock action': '无效的锁屏操作',
+  'Enable DevUI PIN lock before locking': '请先启用机身 PIN 锁屏后再锁定',
+  'Unsupported lock action': '不支持的锁屏操作',
 } satisfies Dict

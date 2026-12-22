@@ -27,10 +27,10 @@ export function Button({
   size?: 'sm' | 'md'
   loading?: boolean
 }) {
-  const sizing = size === 'sm' ? 'h-8 px-3 text-xs' : 'h-9 px-3.5 text-[13px]'
+  const sizing = size === 'sm' ? 'h-8 px-3.5 text-xs' : 'h-9 px-4 text-[13px]'
   return (
     <button
-      className={`inline-flex items-center justify-center gap-1.5 rounded-lg font-semibold transition-[background-color,filter,opacity] disabled:pointer-events-none disabled:opacity-45 ${sizing} ${BUTTON_VARIANTS[variant]} ${className}`}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-full font-semibold transition-[background-color,filter,opacity,transform] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45 ${sizing} ${BUTTON_VARIANTS[variant]} ${className}`}
       disabled={disabled || loading}
       {...props}
     >
@@ -61,13 +61,13 @@ export function Toggle({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${
-        checked ? 'bg-accent' : 'bg-line/20'
+      className={`relative inline-flex h-[28px] w-[48px] shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-40 ${
+        checked ? 'bg-ok' : 'bg-line/15 dark:bg-white/15'
       }`}
     >
       <span
-        className={`inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow-sm transition-transform ${
-          checked ? 'translate-x-[21px]' : 'translate-x-[3px]'
+        className={`inline-block h-[24px] w-[24px] transform rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.2)] transition-transform duration-200 ${
+          checked ? 'translate-x-[22px]' : 'translate-x-[2px]'
         }`}
       />
     </button>
@@ -77,7 +77,7 @@ export function Toggle({
 // ── Form fields ───────────────────────────────────────────────────────────────
 
 const CONTROL_CLS =
-  'h-9 w-full rounded-lg border border-line/12 bg-surface2/50 px-3 text-[13px] text-ink outline-none transition-colors placeholder:text-ink3 focus:border-accent/60 focus:bg-surface disabled:opacity-50'
+  'h-9 w-full rounded-xl border border-line/10 bg-surface2/70 px-3 text-[13px] text-ink outline-none transition-colors placeholder:text-ink3 focus:border-accent/60 focus:bg-surface disabled:opacity-50'
 
 export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
   const { className = '', ...rest } = props
@@ -121,7 +121,7 @@ export function Segmented<T extends string>({
   disabled?: boolean
 }) {
   return (
-    <div className={`inline-flex rounded-xl bg-surface2 p-1 ${disabled ? 'opacity-50' : ''}`}>
+    <div className={`inline-flex rounded-full bg-surface2 p-1 ${disabled ? 'opacity-50' : ''}`}>
       {options.map((o) => (
         <button
           key={o.value}
@@ -129,8 +129,8 @@ export function Segmented<T extends string>({
           disabled={disabled || o.disabled}
           aria-pressed={value === o.value}
           onClick={() => onChange(o.value)}
-          className={`rounded-lg px-3 py-1.5 text-[12px] font-semibold transition-colors ${
-            value === o.value ? 'bg-raised text-ink shadow-card' : o.disabled ? 'cursor-not-allowed text-ink3 opacity-60' : 'text-ink2 hover:text-ink'
+          className={`rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
+            value === o.value ? 'bg-raised text-ink shadow-card dark:ring-1 dark:ring-inset dark:ring-white/[0.06]' : o.disabled ? 'cursor-not-allowed text-ink3 opacity-60' : 'text-ink2 hover:text-ink'
           }`}
         >
           {o.label}

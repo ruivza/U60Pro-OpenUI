@@ -33,7 +33,7 @@ static void admin_tests(struct drm_buf *b,const char *dir) {
   press_id(b,"admin0");assert(dialog==5&&confirm_what==CF_ADMIN&&confirm_rev==0&&!test_request[0]);
   capture_both(b,dir,"admin-runtime-off-confirm");press_id(b,"dismiss");assert(!test_request[0]);
   press_id(b,"admin0");press_id(b,"confirm");expect_request("admin 0 adb runtime 0\n");assert(pending_kind==JOB_ADMIN);
-  char sent[128];snprintf(sent,sizeof(sent),"%s",test_request);dialog_tap("confirm");assert(!strcmp(sent,test_request));
+  char sent[128];snprintf(sent,sizeof(sent),"%.127s",test_request);dialog_tap("confirm");assert(!strcmp(sent,test_request));
   admin_fixture();press_id(b,"admin1");press_id(b,"confirm");expect_request("admin 0 adb boot 0\n");
   admin_fixture();press_id(b,"admin3");press_id(b,"confirm");expect_request("admin 0 ssh boot 1\n");
   admin_fixture();data.admin.ssh_running=0;press_id(b,"admin2");capture_both(b,dir,"admin-runtime-on-confirm");

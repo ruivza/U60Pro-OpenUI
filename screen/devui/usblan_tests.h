@@ -35,12 +35,11 @@ static void usblan_tests(struct drm_buf *b,const char *dir) {
   usblan_fixture("\t1\t1\trndis0");data.stamp-=11;press_id(b,"ulan");assert(!test_request[0]);
   usblan_fixture("\t1\t1\trndis0");data.busy=1;press_id(b,"ulan");assert(!test_request[0]);
   usblan_fixture("\t1\t1\trndis0");
-  /* Main menu top bar: carrier name and bars, no figures (-88 dBm is three bars). */
-  usblan_fixture("\t1\t2\trndis0\t100\t100\t19\t18\tT-Mobile");page=MENU;
+  /* Status Home & Controls top bar: carrier name and rounded 5-bar signal, no emergency figures on no-SIM. */
+  usblan_fixture("\t1\t2\trndis0\t100\t100\t19\t18\tT-Mobile");page=HOME_DASH;
   assert(!strcmp(data.toolbox.carrier,"T-Mobile"));
-  /* The status card names the radio type beside "Mobile data"; the bar keeps the carrier. */
-  render(b);assert(strstr(html,"T-Mobile")&&!strstr(html,"dBm")&&strstr(html," · 5G SA"));
-  assert(strstr(html,"left:28px;top:20px;width:4px;height:12px;background:#4cc97a")&&strstr(html,"left:34px;top:16px;width:4px;height:16px;background:#323a47"));
+  render(b);assert(strstr(html,"T-Mobile")&&strstr(html,"5G SA")&&strstr(html,"background:#30d158")&&strstr(html,"background:#2c3140"));
+  page=MENU;render(b);assert(strstr(html,"5G SA")&&!strstr(html,"dBm")&&strstr(html,"background:#30d158"));
   capture_both(b,dir,"menu-carrier");
   /* An older agent's H39, or no service name: the radio type stands in. */
   usblan_fixture("\t1\t2\trndis0\t100\t100\t19\t18");page=MENU;render(b);
@@ -56,8 +55,8 @@ static void usblan_tests(struct drm_buf *b,const char *dir) {
     assert(parse_snapshot(text,&data));reset_job();
   }
   assert(data.toolbox.sim==0&&data.toolbox.rsrp==NO_FIGURE&&data.toolbox.sinr==NO_FIGURE&&data.toolbox.rsrq==NO_FIGURE);
+  page=HOME_DASH;render(b);assert(strstr(html,"No SIM")&&!strstr(html,"dBm")&&!strstr(html,"LIMITED")&&strstr(html,"height:5px;border-radius:2px;background:#2c3140"));
   page=MENU;render(b);assert(strstr(html,"No SIM")&&!strstr(html,"dBm")&&!strstr(html,"LIMITED"));
-  assert(strstr(html,"left:16px;top:28px;width:4px;height:4px;background:#323a47"));
   capture_both(b,dir,"menu-no-sim");
   page=SIGNAL_PAGE;render(b);assert(strstr(html,"No SIM")&&!strstr(html," dBm")&&!strstr(html,"LIMITED"));
   capture_both(b,dir,"signal-no-sim");

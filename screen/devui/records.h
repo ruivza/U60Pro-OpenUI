@@ -82,6 +82,15 @@ struct admin_info {
   int adb_available, ssh_available;
   unsigned long long rev, stamp;
 };
+/* p: DevUI 4-digit PIN screen lock policy & runtime state (never carries PIN or hash). */
+struct pin_lock_info {
+  int has, enabled, locked, timeout_secs, hide_sensitive, failed_attempts;
+  unsigned long long lockout_secs, rev;
+};
+/* d: DoH encryption status for the DevUI status home badge. */
+struct doh_info {
+  int has, local_on, remote_on, healthy;
+};
 struct toolbox_info {
   int has;
   long long rssi, rsrp, rsrq, sinr;
@@ -319,6 +328,26 @@ static void parse_speed_chart(char **f, int n, struct speed_chart *c) {
   int step=atoi(f[1]),nd=csv_u32(f[2],c->down,CHART_POINTS),nu=csv_u32(f[3],c->up,CHART_POINTS);
   c->n=step>0&&step<=60&&nd>0&&nd==nu?nd:0;c->step=c->n?step:0;
 }
+/* p enabled locked timeout hide_sensitive failed_attempts lockout_remaining_secs revision */
+static void parse_pin_lock(char **f, int n, struct pin_lock_info *p) {
+  if (n < 8) return;
+  p->has = 1;
+  p->enabled = atoi(f[1]) != 0;
+  p->locked = atoi(f[2]) != 0;
+  p->timeout_secs = atoi(f[3]);
+  p->hide_sensitive = atoi(f[4]) != 0;
+  p->failed_attempts = atoi(f[5]);
+  p->lockout_secs = u64_field(f[6]);
+  p->rev = u64_field(f[7]);
+}
+/* d local_enabled remote_enabled healthy */
+static void parse_doh(char **f, int n, struct doh_info *d) {
+  if (n < 4) return;
+  d->has = 1;
+  d->local_on = atoi(f[1]) != 0;
+  d->remote_on = atoi(f[2]) != 0;
+  d->healthy = atoi(f[3]) != 0;
+}
 /* I mac band signal secs ip name: a Wi-Fi station. i mac name: a blocked MAC. */
 struct wifi_sta { char mac[18], ip[16], name[49]; int band; long long signal; unsigned long long secs; };
 struct wifi_blocked { char mac[18], name[49]; };
@@ -499,9 +528,11 @@ static int relay_unhex(char *dst,const char *s) {
     unsigned v=0;
     for(size_t j=i;j<i+2;j++) {
       char c=s[j];int x=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;
-      if(x<0)return 0;v=v*16+(unsigned)x;
+      if(x<0)return 0;
+      v=v*16+(unsigned)x;
     }
-    if(!v)return 0;dst[i/2]=(char)v;
+    if(!v)return 0;
+    dst[i/2]=(char)v;
   }
   dst[n/2]=0;return relay_ssid_utf8((const unsigned char*)dst,n/2);
 }

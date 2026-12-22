@@ -31,6 +31,7 @@ MOCK_PY = ROOT / "web-app/tools/mock_agent.py"
 # fixture where the dashboard reads a payload back: every GET, plus these POSTs.
 MOCK_PAYLOAD_POSTS = {
     "/api/dns/doh/test",
+    "/api/screen/lock/state",
     "/api/sms/list",
     "/api/at/send",
     "/api/system/kill-bloat",

@@ -100,9 +100,9 @@ impl Settings {
         if self.menu_items.is_empty() {
             return Err("Choose at least one menu item");
         }
-        // The screen has room for up to nine menu tiles (2x2 or 3x3 grid).
-        if self.menu_items.len() > 9 {
-            return Err("Choose at most nine menu items");
+        // Swipeable control pages hold up to 8 tiles per page (up to 14 features across 2 control pages).
+        if self.menu_items.len() > MENU_ITEMS.len() {
+            return Err("Too many menu items");
         }
         let mut seen = std::collections::HashSet::new();
         for item in &self.menu_items {
@@ -396,21 +396,6 @@ mod tests {
             ("menu_items", json!([])),
             ("menu_items", json!(["overview", "overview"])),
             ("menu_items", json!(["overview", "nodes"])),
-            (
-                "menu_items",
-                json!([
-                    "overview",
-                    "proxy",
-                    "wireguard",
-                    "clash",
-                    "esim",
-                    "profiles",
-                    "devices",
-                    "signal",
-                    "wifi",
-                    "power"
-                ]),
-            ),
             ("home_page", json!("devices")),
             ("language", json!("fr")),
             ("command", json!("reboot")),
@@ -661,7 +646,10 @@ mod tailscale_settings_tests {
             .filter(|l| !l.starts_with("F "))
             .all(|l| l.split(' ').nth(4) != Some("14")));
         assert_eq!(old.menu_items, DEFAULT_MENU.to_vec());
-        s.menu_items = MENU_ITEMS.iter().take(10).map(|s| s.to_string()).collect();
+        // All 14 features are supported across swipeable control pages; duplicates remain rejected.
+        s.menu_items = MENU_ITEMS.iter().map(|s| s.to_string()).collect();
+        assert!(s.validate().is_ok());
+        s.menu_items.push("overview".into());
         assert!(s.validate().is_err());
     }
 }

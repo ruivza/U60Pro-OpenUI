@@ -121,25 +121,40 @@ static const char *ts_ssh_detail(void) {
 }
 static void render_tailscale(void) {
   const struct tailscale_info *t=&data.tailscale;
+  char tmp[128];
   header("Tailscale");
-  sbox(16,68,292,20,"head",ts_summary());
-  switch_row(12,92,296,56,"tstoggle","tstoggle","Tailscale",
+  int ts_ok=t->has&&t->enabled&&!strcmp(t->state,"Running")&&!t->error;
+  sbox(16,60,192,20,"small head muted",ts_summary());
+  status_pill(216,58,92,ts_ok?"good":t->error?"bad":t->enabled?"warn":"muted",
+      ts_ok?L("Running","运行中"):t->error?L("Error","错误"):t->enabled?L("Starting","启动中"):L("Off","已关闭"));
+  add("<div class=\"box %s\" style=\"left:12px;top:86px;width:296px;height:106px\"></div>",ts_ok?"hero-good":"hero-proxy");
+  grp_icon_switch_row(88,51,"tstoggle","tstoggle","proxy","globe","Tailscale",
       L("Connect / disconnect","连接 / 断开"),t->enabled,!ts_blocked());
-  switch_row(12,152,296,56,"tsssh","tsssh",L("Remote SSH","远程 SSH"),ts_ssh_detail(),
+  grp_sep(139);
+  grp_icon_switch_row(140,51,"tsssh","tsssh","sys","lock",L("Remote SSH","远程 SSH"),ts_ssh_detail(),
       t->has_ssh&&t->remote_ssh==1,!ts_blocked()&&t->has_ssh&&t->remote_ssh!=2);
-  sbox(16,212,292,20,notice[0]?"warn":"muted",notice[0]?notice:L("Status != forwarding proof; no IPv6","状态不代表转发已验证；不支持 IPv6"));
-  sbox(16,236,292,20,"head",t->selected[0]&&strcmp(t->selected,"-")?t->selected:L("No exit selected","未选择出口"));
-  linkbox(12,260,296,48,"tsclear",L("Clear exit","清除出口"),!ts_blocked()&&strcmp(t->selected,"-"),PLAIN);
+  sbox(16,198,288,18,notice[0]?"small warn":"tiny faint",notice[0]?notice:L("Status != forwarding proof; no IPv6","状态不代表转发已验证；不支持 IPv6"));
+  snprintf(tmp,sizeof(tmp),L("Exit node · %s","出口节点 · %s"),t->selected[0]&&strcmp(t->selected,"-")?t->selected:L("None","未选择"));
+  section(224,tmp);
   if(ts_offset>=t->n)ts_offset=t->n>0?(t->n-1)/2*2:0;
-  for(int i=0;i<2&&ts_offset+i<t->n;i++) {
+  int shown_ts=t->n-ts_offset;if(shown_ts>2)shown_ts=2;if(shown_ts<0)shown_ts=0;
+  int ch=(1+shown_ts)*50+4;
+  add("<div class=\"box card\" style=\"left:12px;top:246px;width:296px;height:%dpx\"></div>",ch);
+  int can_clr=!ts_blocked()&&strcmp(t->selected,"-");
+  add("<a id=\"tsclear\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:248px;width:296px;height:49px;line-height:49px;text-align:center;font-weight:bold\">%s</a>",
+      can_clr?"tsclear":"none",can_clr?"":" off",L("Clear exit","清除出口"));
+  for(int i=0;i<shown_ts;i++) {
     const struct tailscale_row *row=&t->rows[ts_offset+i];char id[12];snprintf(id,sizeof(id),"ts%d",i);
-    linkbox(12,316+52*i,296,48,id,row->name,!ts_blocked(),row->selected?CHOSEN:PLAIN);
+    int y=298+50*i;
+    grp_sep(y);
+    if(row->selected)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:42px\"></div>",y+4);
+    add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:49px;line-height:49px;text-align:center;font-weight:bold\">",
+        id,!ts_blocked()&&!row->selected?id:"none",row->selected?" accent":ts_blocked()?" off":"",y);
+    shortened(row->name,264,16);add("</a>");
   }
-  if(!t->n)sbox(16,316,292,40,"wrap muted",L("No online eligible exits","没有在线可用出口"));
-  /* Leave a lower inset for the renderer's inclusive/bordered hit rectangle. */
-  linkbox(12,428,140,48,"tsprev",L("Previous","上一页"),ts_offset>0,PLAIN);
-  linkbox(168,428,140,48,"tsnext",L("Next","下一页"),ts_offset+2<t->n,PLAIN);
-
+  if(!t->n)sbox(16,308,288,36,"wrap small muted center",L("No online eligible exits","没有在线可用出口"));
+  linkbox(12,418,140,48,"tsprev",L("Previous","上一页"),ts_offset>0,PLAIN);
+  linkbox(168,418,140,48,"tsnext",L("Next","下一页"),ts_offset+2<t->n,PLAIN);
 }
 static const char *proxy_summary(void) {
   const struct backend_info *b=&data.backend;
@@ -213,9 +228,9 @@ static const char *diag_summary(const char **cls) {
   return verdict_text(d->verdict,cls);
 }
 /* A card or, with an id, a tappable row; children are placed relative to it. */
-static void card_open(int x, int y, int w, int h, const char *id) {
-  if(id)add("<a id=\"%s\" href=\"act:%s\" class=\"box row\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",id,id,x,y,w,h);
-  else add("<div class=\"box card\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",x,y,w,h);
+static void card_open_cls(int x, int y, int w, int h, const char *id, const char *cls) {
+  if(id)add("<a id=\"%s\" href=\"act:%s\" class=\"box %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",id,id,cls,x,y,w,h);
+  else add("<div class=\"box %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",cls,x,y,w,h);
 }
 static void card_close(const char *id, int h) {
   if(id){chevron(h);add("</a>");}else add("</div>");
@@ -232,108 +247,115 @@ static void render_proxy(void) {
   const struct backend_info *b=&data.backend;
   char tmp[256],rx[32],tx[32];
   header(L("Proxy","代理"));
-  box(16,72,292,20,"muted",L("How devices reach the internet","设备的上网方式"));
+  section(60,L("How devices reach the internet","设备的上网方式"));
   const char *labels[3]={L("Off","关闭"),"WireGuard","Clash"};
+  seg_track(82,56);
   /* With both saved as on, every choice resolves the conflict, so none is shown as chosen. */
   for(int i=0;i<3;i++) {
     char id[8];snprintf(id,sizeof(id),"bk%d",i);
     int on=b->has&&b->active==i&&!b->conflict;
-    linkbox(12+100*i,96,96,56,id,labels[i],b->has&&!blocked()&&!on&&(i==BK_OFF||b->ready[i-1]),on?CHOSEN:PLAIN);
+    seg_btn(16+96*i,86,96,48,id,labels[i],b->has&&!blocked()&&(i==BK_OFF||b->ready[i-1]),on);
   }
   int lines=0;
   for(int i=0;i<2&&b->has;i++) if(!b->ready[i]&&b->active!=i+1) {
     snprintf(tmp,sizeof(tmp),"%s: %s",i?"Clash":"WireGuard",reason_text(b->reason[i]));
-    sbox(16,160+22*lines++,292,20,"warn",tmp);
+    sbox(16,146+20*lines++,288,18,"small warn",tmp);
   }
-  if(!lines)box(16,160,292,20,"muted",L("Switching asks for confirmation.","切换前会请求确认。"));
+  if(!lines)box(16,146,288,18,"small muted",L("Switching asks for confirmation.","切换前会请求确认。"));
   int target=b->active==BK_WG?WG:b->active==BK_CLASH?CLASH:b->active==BK_TS?TAILSCALE:-1;
   const char *link=b->has&&target>=0&&reachable(target)?"active":NULL;
-  card_open(12,208,296,124,link);
   const char *cls=proxy_class();
-  dot(16,15,tone_color(cls));
-  snprintf(tmp,sizeof(tmp),"%s: %s",b->has&&b->active==BK_WG?"WireGuard":b->has&&b->active==BK_CLASH?"Clash":b->has&&b->active==BK_TS?"Tailscale":L("Proxy","代理"),proxy_summary());
-  char c[24];snprintf(c,sizeof(c),"head %s",strcmp(cls,"muted")?cls:"");
-  sbox(34,10,236,20,c,tmp);
+  int card_y=lines>1?190:174,card_h=112;
+  card_open_cls(12,card_y,296,card_h,link,hero_cls_for(cls,b->has&&b->active!=BK_OFF?"hero-proxy":"card"));
+  const char *bicon=b->has&&b->active==BK_WG?"shield":b->has&&b->active==BK_CLASH?"bolt":b->has&&b->active==BK_TS?"globe":"hub";
+  mini_chip(14,14,34,!strcmp(cls,"good")?"power":b->has&&b->active!=BK_OFF?"proxy":"sys",bicon);
+  const char *bname=b->has&&b->active==BK_WG?"WireGuard":b->has&&b->active==BK_CLASH?"Clash":b->has&&b->active==BK_TS?"Tailscale":L("Proxy","代理");
+  sbox(58,12,118,20,"head",bname);
+  status_pill(180,11,88,cls,proxy_summary());
   if(b->has&&b->active==BK_WG) {
     if(data.enabled&&data.handshake)snprintf(tmp,sizeof(tmp),L("Last handshake: %llu s ago","上次握手：%llu 秒前"),(unsigned long long)time(NULL)>data.handshake?(unsigned long long)time(NULL)-data.handshake:0);
     else snprintf(tmp,sizeof(tmp),"%s",L("Waiting for the server","正在等待服务器响应"));
-    sbox(16,36,252,20,"muted",tmp);
+    sbox(58,36,208,18,"small muted",tmp);
     amount(rx,sizeof(rx),data.rx);amount(tx,sizeof(tx),data.tx);
-    snprintf(tmp,sizeof(tmp),"↓ %s  ↑ %s",rx,tx);box(16,58,252,20,"muted",tmp);
-    snprintf(tmp,sizeof(tmp),L("Profile: %s","当前配置：%s"),active_profile());sbox(16,80,252,20,"muted",tmp);
+    snprintf(tmp,sizeof(tmp),"↓ %s · ↑ %s · %s",rx,tx,active_profile());sbox(14,64,254,18,"small muted",tmp);
   } else if(b->has&&b->active==BK_CLASH) {
     const struct sub_info *s=active_sub();
     snprintf(tmp,sizeof(tmp),L("Mode: %s · %s","模式：%s · %s"),mode_text(data.clash.mode),s?s->name:L("no subscription","未选择订阅"));
-    sbox(16,36,252,20,"muted",tmp);
+    sbox(58,36,208,18,"small muted",tmp);
     amount(rx,sizeof(rx),data.clash.memory_kib*1024);
     snprintf(tmp,sizeof(tmp),"%s · %s",data.clash.version[0]?data.clash.version:"Clash",rx);
-    sbox(16,58,252,20,"muted",tmp);
-    if(data.clash.error[0])sbox(16,80,252,20,"bad",data.clash.error);
+    sbox(14,64,254,18,"small muted",tmp);
+    if(data.clash.error[0])sbox(14,84,254,18,"small bad",data.clash.error);
   } else if(b->has&&b->active==BK_TS) {
-    sbox(16,36,252,20,"muted",data.tailscale.selected);
-    box(16,58,252,40,"wrap warn",L("Status is not forwarding proof. IPv6 unsupported.","状态不代表转发已验证；不支持 IPv6。"));
+    sbox(58,36,208,18,"small muted",data.tailscale.selected);
+    box(14,62,254,38,"wrap small warn",L("Status is not forwarding proof. IPv6 unsupported.","状态不代表转发已验证；不支持 IPv6。"));
   } else if(b->has) {
-    box(16,36,252,20,"muted",L("Devices use the normal network.","设备使用普通网络。"));
-    box(16,58,252,20,"muted",L("Choose WireGuard or Clash above.","可在上方选择 WireGuard 或 Clash。"));
+    box(58,36,208,18,"small muted",L("Devices use the normal network.","设备使用普通网络。"));
+    box(14,64,254,18,"small faint",L("Choose WireGuard or Clash above.","可在上方选择 WireGuard 或 Clash。"));
   }
-  if(b->has&&b->conflict)sbox(16,100,252,20,"warn",L("Backend conflict; choose a mode.","后端冲突，请重新选择模式。"));
-  else if(b->has&&b->alongside)sbox(16,100,252,20,"muted",L("Tailscale also on (no exit node)","Tailscale 同时在线（无出口）"));
-  card_close(link,124);
+  if(b->has&&b->conflict)sbox(14,88,254,18,"small warn",L("Backend conflict; choose a mode.","后端冲突，请重新选择模式。"));
+  else if(b->has&&b->alongside)sbox(14,88,254,18,"small muted",L("Tailscale also on (no exit node)","Tailscale 同时在线（无出口）"));
+  card_close(link,card_h);
   const char *dcls;const char *detail=diag_summary(&dcls);
-  nav_row(12,344,296,52,"tailscale","Tailscale",ts_summary(),"warn",reachable(TAILSCALE));
-  nav_row(12,404,296,48,"diag",L("Diagnostics","诊断"),detail,dcls,reachable(DIAG));
-  footer(458,20,L("One active backend at a time","同一时间仅一个后端"),"muted");
+  int gy=card_y+card_h+14;
+  add("<div class=\"box card\" style=\"left:12px;top:%dpx;width:296px;height:108px\"></div>",gy);
+  grp_icon_row(12,gy+2,296,51,"tailscale","proxy","globe","Tailscale",ts_summary(),"warn",reachable(TAILSCALE));
+  grp_sep(gy+54);
+  grp_icon_row(12,gy+55,296,51,"diag","teal","speed",L("Diagnostics","诊断"),detail,dcls,reachable(DIAG));
+  footer(gy+122,20,L("One active backend at a time","同一时间仅一个后端"),"small faint");
 }
 static void render_clash(void) {
   const struct clash_info *c=&data.clash;
   const struct backend_info *b=&data.backend;
   char tmp[256],mem[32];
   header("Clash");
-  /* Status card, switch, modes, then four 48 px rows: nodes, subscriptions, core and
-   * diagnostics (also on the Proxy page, which the menu may hide). */
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:68px\"></div>");
+  /* Luminous Hero status card -> pill CTA -> stadium segmented mode bar -> iconic grouped card. */
   const char *cls=clash_class();
-  dot(28,81,tone_color(cls));
-  snprintf(tmp,sizeof(tmp),"head %s",strcmp(cls,"muted")?cls:"");
-  sbox(46,76,250,20,tmp,clash_summary());
+  add("<div class=\"box %s\" style=\"left:12px;top:60px;width:296px;height:68px\"></div>",hero_cls_for(cls,"hero-proxy"));
+  mini_chip(24,74,36,!strcmp(cls,"good")?"power":"proxy","bolt");
   const struct sub_info *s=active_sub();
   if(c->has&&!c->installed)snprintf(tmp,sizeof(tmp),"%s",L("Clash core missing","缺少 Clash 内核"));
-  else if(s)snprintf(tmp,sizeof(tmp),L("Subscription: %s","订阅：%s"),s->name);
-  else snprintf(tmp,sizeof(tmp),"%s",L("No subscription selected","未选择订阅"));
-  sbox(28,96,268,20,"muted",tmp);
-  const char *line_cls="muted";
-  if(c->error[0]){snprintf(tmp,sizeof(tmp),"%s",c->error);line_cls="bad";}
+  else if(s)snprintf(tmp,sizeof(tmp),"%s",s->name);
+  else snprintf(tmp,sizeof(tmp),"%s",L("No subscription","未选择订阅"));
+  sbox(70,69,132,20,"head",tmp);
+  status_pill(206,68,90,cls,clash_summary());
+  const char *line_cls="small muted";
+  if(c->error[0]){snprintf(tmp,sizeof(tmp),"%s",c->error);line_cls="small bad";}
   else if(c->running){amount(mem,sizeof(mem),c->memory_kib*1024);snprintf(tmp,sizeof(tmp),"%s · %s",c->version[0]?c->version:"Clash",mem);}
-  else if(s)line_cls=usage_text(tmp,sizeof(tmp),s);
+  else if(s){const char *uc=usage_text(tmp,sizeof(tmp),s);line_cls=!strcmp(uc,"bad")?"small bad":!strcmp(uc,"warn")?"small warn":"small muted";}
   else tmp[0]=0;
-  sbox(28,116,268,20,line_cls,tmp);
+  sbox(70,95,226,18,line_cls,tmp);
   int can=b->has&&c->has&&!blocked()&&(c->enabled?b->active==BK_CLASH:b->ready[1]);
   const char *label=pending&&pending_kind==JOB_BACKEND?L("Switching...","正在切换..."):c->enabled?L("Turn off Clash","关闭 Clash"):
     b->active==BK_WG?L("Switch to Clash","切换到 Clash"):L("Turn on Clash","开启 Clash");
-  linkbox(12,144,296,48,"ctoggle",label,can,c->enabled?DANGER:PRIMARY);
+  linkbox(12,135,296,48,"ctoggle",label,can,c->enabled?DANGER:PRIMARY);
+  seg_track(191,56);
   static const char *modes[]={"rule","global","direct"};
   for(int i=0;i<3;i++) {
     char id[8];snprintf(id,sizeof(id),"m%d",i);
     int on=c->has&&!strcmp(c->mode,modes[i]);
-    linkbox(12+100*i,196,96,48,id,mode_text(modes[i]),c->has&&!blocked()&&!on,on?CHOSEN:PLAIN);
+    seg_btn(16+96*i,195,96,48,id,mode_text(modes[i]),c->has&&!blocked(),on);
   }
-  nav_row(12,248,296,48,"nodes",L("Nodes","节点"),c->running?L("Groups, nodes and delay tests","分组、节点与测速"):
+  add("<div class=\"box card\" style=\"left:12px;top:254px;width:296px;height:198px\"></div>");
+  grp_icon_row(12,256,296,48,"nodes","proxy","globe",L("Nodes","节点"),c->running?L("Groups, nodes and delay tests","分组、节点与测速"):
           L("Available while Clash runs","Clash 运行时可用"),"",c->running&&reachable(NODES));
+  grp_sep(304);
   if(data.nsubs)snprintf(tmp,sizeof(tmp),L("%d saved · switch or update","已保存 %d 个 · 切换或更新"),data.nsubs);
   else snprintf(tmp,sizeof(tmp),"%s",L("Add subscriptions in OpenUI","请在 OpenUI 添加订阅"));
-  nav_row(12,300,296,48,"subs",L("Subscriptions","订阅"),tmp,"",reachable(SUBS));
+  grp_icon_row(12,305,296,48,"subs","net","layers",L("Subscriptions","订阅"),tmp,"",reachable(SUBS));
+  grp_sep(353);
   const struct core_info *k=&data.core;
-  /* Core and diagnostics share the last row, so the optimizer gets one of its own; half rows
-     carry short details. */
   if(k->available&&k->newer&&k->latest[0])snprintf(tmp,sizeof(tmp),"%s",L("Update ready","可更新"));
   else snprintf(tmp,sizeof(tmp),"%s",k->available&&k->version[0]?k->version:L("Geo data","GEO 数据"));
   const char *ccls;const char *cdetail=cfopt_summary(&ccls);
-  nav_row(12,352,296,48,"cfopt",L("CF IP optimizer","CF IP 优选"),cdetail,ccls,reachable(CFOPT));
-  nav_row(12,404,146,48,"core",L("Core","内核"),tmp,k->newer?"accent":"",reachable(CORE));
+  grp_icon_row(12,354,296,48,"cfopt","tool","speed",L("CF IP optimizer","CF IP 优选"),cdetail,ccls,reachable(CFOPT));
+  grp_sep(402);
+  grp_nav_row(12,403,147,48,"core",L("Core","内核"),tmp,k->newer?"accent":"",reachable(CORE));
+  rect(160,411,1,32,"kpi-sep",NULL);
   const char *dcls;const char *detail=diag_short(&dcls);
-  nav_row(162,404,146,48,"diag",L("Diagnostics","诊断"),detail,dcls,reachable(DIAG));
+  grp_nav_row(161,403,147,48,"diag",L("Diagnostics","诊断"),detail,dcls,reachable(DIAG));
   footer(456,20,b->has&&!b->ready[1]&&!c->enabled?reason_text(b->reason[1]):"",
-         b->has&&!b->ready[1]&&!c->enabled?"warn":"muted");
+         b->has&&!b->ready[1]&&!c->enabled?"small warn":"small muted");
 }
 static const char *mode_hint(void) {
   const char *m=data.clash.mode;
@@ -344,73 +366,89 @@ static const char *mode_hint(void) {
 static void render_nodes(void) {
   char tmp[512];
   header(L("Nodes","节点"));
-  const char *cls="muted";
+  const char *cls="small muted";
   if(groups.state==1)snprintf(tmp,sizeof(tmp),L("%d groups · mode: %s","%d 个分组 · 模式：%s"),groups.total,mode_text(data.clash.mode));
   else if(groups.state==0)snprintf(tmp,sizeof(tmp),"%s",L("Loading groups...","正在加载分组..."));
-  else {cls="bad";snprintf(tmp,sizeof(tmp),"%s",groups.state==2?L("Clash is not running.","Clash 未运行。"):L("The node list is unavailable.","无法读取节点列表。"));}
-  box(16,72,292,20,cls,tmp);
-  for(int i=0;groups.state==1&&i<groups.n;i++) {
-    const struct group_row *r=&groups.rows[i];
-    char id[8];snprintf(id,sizeof(id),"g%d",i);
-    snprintf(tmp,sizeof(tmp),"%s · %s",group_type(r->type),r->now_name[0]?r->now_name:"--");
-    nav_row(12,100+62*i,296,56,id,r->name[0]?r->name:"?",tmp,"",1);
-  }
-  if(groups.state==1&&!groups.total)box(28,180,264,40,"wrap muted center",L("No proxy groups","没有代理分组"));
-  linkbox(12,356,100,48,"prev",L("‹ Prev","‹ 上页"),groups.state==1&&group_offset>0,PLAIN);
-  linkbox(208,356,100,48,"next",L("Next ›","下页 ›"),groups.state==1&&group_offset+4<groups.total,PLAIN);
-  snprintf(tmp,sizeof(tmp),"%d / %d",group_offset/4+1,groups.total?(groups.total+3)/4:1);box(112,370,96,20,"muted center",tmp);
-  footer(416,40,mode_hint(),"muted");
+  else {cls="small bad";snprintf(tmp,sizeof(tmp),"%s",groups.state==2?L("Clash is not running.","Clash 未运行。"):L("The node list is unavailable.","无法读取节点列表。"));}
+  box(16,62,288,20,cls,tmp);
+  if(groups.state==1&&groups.n>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:88px;width:296px;height:%dpx\"></div>",groups.n*58+4);
+    for(int i=0;i<groups.n;i++) {
+      const struct group_row *r=&groups.rows[i];
+      char id[8];snprintf(id,sizeof(id),"g%d",i);
+      snprintf(tmp,sizeof(tmp),"%s · %s",group_type(r->type),r->now_name[0]?r->now_name:"--");
+      int y=90+58*i;
+      if(i>0)grp_sep(y);
+      grp_nav_row(12,y,296,57,id,r->name[0]?r->name:"?",tmp,"",1);
+    }
+  } else if(groups.state==1&&!groups.total) box(28,180,264,40,"wrap muted center",L("No proxy groups","没有代理分组"));
+  linkbox(12,340,100,48,"prev",L("‹ Prev","‹ 上页"),groups.state==1&&group_offset>0,PLAIN);
+  linkbox(208,340,100,48,"next",L("Next ›","下页 ›"),groups.state==1&&group_offset+4<groups.total,PLAIN);
+  snprintf(tmp,sizeof(tmp),"%d / %d",group_offset/4+1,groups.total?(groups.total+3)/4:1);box(112,354,96,20,"muted center",tmp);
+  footer(404,40,mode_hint(),"small muted");
 }
 static void render_group(void) {
   char tmp[512],d[24];
   header(page_title());
-  if(!nodes.ok)box(16,72,292,20,"muted",L("Loading nodes...","正在加载节点..."));
+  if(!nodes.ok)box(16,62,288,20,"small muted",L("Loading nodes...","正在加载节点..."));
   else {
     snprintf(tmp,sizeof(tmp),nodes.selectable?L("%s · %d nodes · tap to use","%s · %d 个节点，点击使用"):
              L("%s · %d nodes · automatic","%s · %d 个节点，自动选择"),group_type(nodes.type),nodes.total);
-    sbox(16,72,292,20,"muted",tmp);
+    sbox(16,62,288,20,"small muted",tmp);
   }
-  for(int i=0;nodes.ok&&i<nodes.n;i++) {
-    const struct node_row *r=&nodes.rows[i];
-    int current=r->index==nodes.now, tappable=nodes.selectable&&!current&&!blocked();
-    char id[8];snprintf(id,sizeof(id),"n%d",i);
-    add("<a id=\"%s\" href=\"act:%s\" class=\"box row%s\" style=\"left:12px;top:%dpx;width:296px;height:56px\">",id,tappable?id:"none",current?" current":"",100+62*i);
-    snprintf(tmp,sizeof(tmp),"%s%s",current?"✓ ":"",r->name[0]?r->name:"?");
-    add("<div class=\"name\" style=\"right:96px\">");shortened(tmp,186,16);
-    add("</div><div class=\"sub\" style=\"right:96px\">");escaped(r->type);add("</div>");
-    delay_text(d,sizeof(d),r->delay);
-    add("<div class=\"box head right %s\" style=\"left:196px;top:17px;width:86px;height:20px\">",delay_class(r->delay));escaped(d);add("</div></a>");
+  if(nodes.ok&&nodes.n>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:88px;width:296px;height:%dpx\"></div>",nodes.n*58+4);
+    for(int i=0;i<nodes.n;i++) {
+      const struct node_row *r=&nodes.rows[i];
+      int current=r->index==nodes.now, tappable=nodes.selectable&&!current&&!blocked();
+      char id[8];snprintf(id,sizeof(id),"n%d",i);
+      int y=90+58*i;
+      if(i>0)grp_sep(y);
+      if(current)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:50px\"></div>",y+4);
+      add("<a id=\"%s\" href=\"act:%s\" class=\"box grp\" style=\"left:12px;top:%dpx;width:296px;height:57px\">",id,tappable?id:"none",y);
+      snprintf(tmp,sizeof(tmp),"%s%s",current?"✓ ":"",r->name[0]?r->name:"?");
+      add("<div class=\"box head\" style=\"left:16px;top:8px;width:180px;height:20px\">");shortened(tmp,180,16);
+      add("</div><div class=\"box small muted\" style=\"left:16px;top:31px;width:180px;height:18px\">");escaped(r->type);add("</div>");
+      delay_text(d,sizeof(d),r->delay);
+      add("<div class=\"box head right %s\" style=\"left:198px;top:18px;width:84px;height:20px\">",delay_class(r->delay));escaped(d);add("</div></a>");
+    }
   }
-  linkbox(12,356,92,48,"prev",L("‹ Prev","‹ 上页"),nodes.ok&&node_offset>0,PLAIN);
-  linkbox(112,356,96,48,"test",pending&&pending_kind==JOB_DELAY?L("Testing","测速中"):L("Test","测速"),nodes.ok&&!blocked(),PRIMARY);
-  linkbox(216,356,92,48,"next",L("Next ›","下页 ›"),nodes.ok&&node_offset+4<nodes.total,PLAIN);
-  snprintf(tmp,sizeof(tmp),"%d / %d",node_offset/4+1,nodes.total?(nodes.total+3)/4:1);box(112,410,96,20,"muted center",tmp);
+  linkbox(12,342,92,48,"prev",L("‹ Prev","‹ 上页"),nodes.ok&&node_offset>0,PLAIN);
+  linkbox(112,342,96,48,"test",pending&&pending_kind==JOB_DELAY?L("Testing","测速中"):L("Test","测速"),nodes.ok&&!blocked(),PRIMARY);
+  linkbox(216,342,92,48,"next",L("Next ›","下页 ›"),nodes.ok&&node_offset+4<nodes.total,PLAIN);
+  snprintf(tmp,sizeof(tmp),"%d / %d",node_offset/4+1,nodes.total?(nodes.total+3)/4:1);box(112,400,96,20,"muted center",tmp);
   const char *hint=pending&&pending_kind==JOB_DELAY?L("Testing every node, up to 20 s.","正在测试全部节点，最多 20 秒。"):
     pending&&pending_kind==JOB_SELECT?L("Switching node...","正在切换节点..."):
     nodes.ok&&!nodes.selectable?L("This group picks its node itself.","此分组自动选择节点。"):"";
-  footer(436,40,hint,pending?"warn":"muted");
+  footer(430,40,hint,pending?"small warn":"small muted");
 }
 static void render_subs(void) {
   char tmp[256];
   header(L("Subscriptions","订阅"));
   snprintf(tmp,sizeof(tmp),L("%d / 5 saved · tap for actions","已保存 %d / 5 个，点击操作"),data.nsubs);
-  box(16,72,292,20,"muted",tmp);
-  for(int i=0;i<data.nsubs;i++) {
-    const struct sub_info *s=&data.subs[i];
-    char id[8];snprintf(id,sizeof(id),"s%d",i);
-    open_row(12,96+64*i,296,58,id,!stale(),s->active?"current":"");
-    add("<div class=\"box head\" style=\"left:14px;top:8px;width:%dpx;height:20px\">",s->active?200:236);shortened(s->name[0]?s->name:"?",s->active?200:236,16);add("</div>");
-    if(s->active)add("<div class=\"box badge\" style=\"right:12px;top:7px;width:56px;height:22px\">%s</div>",L("Active","当前"));
-    else chevron(58);
-    const char *cls="muted";
-    if(!s->downloaded){snprintf(tmp,sizeof(tmp),"%s",L("Not downloaded yet","尚未下载"));cls="warn";}
-    else if(s->failed){snprintf(tmp,sizeof(tmp),"%s",L("Last update failed","上次更新失败"));cls="bad";}
-    else cls=usage_text(tmp,sizeof(tmp),s);
-    add("<div class=\"box %s\" style=\"left:14px;top:31px;width:236px;height:20px\">",stale()?"":cls);shortened(tmp,236,16);add("</div></a>");
-  }
-  if(!data.nsubs)box(28,150,264,60,"wrap muted",L("Add subscriptions in the OpenUI webpage first.","请先在 OpenUI 网页中添加订阅。"));
-  footer(420,40,pending&&pending_kind==JOB_REFRESH?L("Updating the subscription...","正在更新订阅..."):
-         L("Adding and editing stay in OpenUI.","添加与编辑请在 OpenUI 中进行。"),pending?"warn":"muted");
+  box(16,62,288,20,"small muted",tmp);
+  if(data.nsubs>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:88px;width:296px;height:%dpx\"></div>",data.nsubs*60+4);
+    for(int i=0;i<data.nsubs;i++) {
+      const struct sub_info *s=&data.subs[i];
+      char id[8];snprintf(id,sizeof(id),"s%d",i);
+      int y=90+60*i;
+      if(i>0)grp_sep(y);
+      if(s->active)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:52px\"></div>",y+4);
+      add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:59px\">",
+          id,!stale()?id:"none",!stale()?"":" off",y);
+      add("<div class=\"box head\" style=\"left:16px;top:9px;width:%dpx;height:20px\">",s->active?196:234);shortened(s->name[0]?s->name:"?",s->active?196:234,16);add("</div>");
+      if(s->active)add("<div class=\"box badge\" style=\"right:14px;top:9px;width:54px;height:22px;line-height:22px\">%s</div>",L("Active","当前"));
+      else chevron(59);
+      const char *cls="muted";
+      if(!s->downloaded){snprintf(tmp,sizeof(tmp),"%s",L("Not downloaded yet","尚未下载"));cls="warn";}
+      else if(s->failed){snprintf(tmp,sizeof(tmp),"%s",L("Last update failed","上次更新失败"));cls="bad";}
+      else cls=usage_text(tmp,sizeof(tmp),s);
+      add("<div class=\"box small %s\" style=\"left:16px;top:32px;width:236px;height:18px\">",stale()?"":cls);shortened(tmp,236,15);add("</div></a>");
+    }
+  } else box(28,150,264,60,"wrap muted center",L("Add subscriptions in the OpenUI webpage first.","请先在 OpenUI 网页中添加订阅。"));
+  footer(412,40,pending&&pending_kind==JOB_REFRESH?L("Updating the subscription...","正在更新订阅..."):
+         L("Adding and editing stay in OpenUI.","添加与编辑请在 OpenUI 中进行。"),pending?"small warn":"small muted");
 }
 static void render_sub_dialog(void) {
   const struct sub_info *s=NULL;
@@ -477,37 +515,52 @@ static void render_core(void) {
   const struct core_info *c=&data.core;
   char tmp[256],a[32],b[32];
   header(L("Core & data","内核与数据"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:120px\"></div>");
-  kv_row(80,L("Installed","已安装"),c->version[0]?c->version:"--","");
-  kv_row(102,L("Source","来源"),source_text(c->source),"");
-  if(c->latest[0])snprintf(tmp,sizeof(tmp),"%s%s",c->latest,c->newer?L(" (new)","（新）"):" ✓");
-  else snprintf(tmp,sizeof(tmp),"%s",L("Not checked","未检查"));
-  kv_row(124,L("Latest","最新"),tmp,c->newer?"accent":"");
-  kv_row(146,L("Previous","上一版本"),c->previous[0]?c->previous:L("None","无"),"");
+  add("<div class=\"box %s\" style=\"left:12px;top:62px;width:296px;height:126px\"></div>",c->newer?"hero-net":"hero-proxy");
+  mini_chip(24,74,34,"proxy","layers");
+  sbox(68,72,140,22,"head",c->version[0]?c->version:"--");
+  snprintf(tmp,sizeof(tmp),L("Prev: %s","上一版：%s"),c->previous[0]?c->previous:L("None","无"));
+  sbox(68,94,154,18,"small muted",tmp);
+  if(c->latest[0])status_pill(216,74,80,c->newer?"accent":"good",c->newer?L("New","可更新"):L("Latest ✓","最新 ✓"));
+  else status_pill(216,74,80,"muted",L("Unchecked","未检查"));
+  rect(24,120,272,1,"sep",NULL);
+  box(16,129,94,16,"tiny muted center",L("Source","来源"));
+  sbox(16,149,94,20,"head center",source_text(c->source));
+  rect(112,134,1,34,"kpi-sep",NULL);
+  box(114,129,92,16,"tiny muted center",L("Latest","最新"));
+  sbox(114,149,92,20,c->newer?"head accent center":"head center",c->latest[0]?c->latest:"--");
+  rect(208,134,1,34,"kpi-sep",NULL);
+  box(210,129,94,16,"tiny muted center",L("Free","可用空间"));
   amount(a,sizeof(a),c->free);
-  kv_row(168,L("Free space","可用空间"),c->available?a:"--","");
+  sbox(210,149,94,20,"head center",c->available?a:"--");
   int running=!strcmp(c->state,"running");
-  const char *cls="muted";
+  const char *cls="small muted";
   if(!c->has)snprintf(tmp,sizeof(tmp),"%s",L("Loading status","正在加载状态"));
-  else if(!c->available){snprintf(tmp,sizeof(tmp),"%s",L("Core updates are not available.","不支持内核更新。"));cls="warn";}
+  else if(!c->available){snprintf(tmp,sizeof(tmp),"%s",L("Core updates are not available.","不支持内核更新。"));cls="small warn";}
   else if(!c->kind[0])snprintf(tmp,sizeof(tmp),"%s",L("No core job yet.","尚无内核任务。"));
   else {
     snprintf(tmp,sizeof(tmp),"%s: %s",job_kind_text(c->kind),running?job_step_text(c->step):
              !strcmp(c->state,"done")?L("done","完成"):L("failed","失败"));
-    cls=running?"warn":!strcmp(c->state,"done")?"good":"bad";
+    cls=running?"small warn":!strcmp(c->state,"done")?"small good":"small bad";
   }
-  sbox(16,200,292,20,cls,tmp);
-  tmp[0]=0;cls="muted";
-  if(running&&c->total){amount(a,sizeof(a),c->bytes);amount(b,sizeof(b),c->total);snprintf(tmp,sizeof(tmp),"%s / %s",a,b);}
-  else if(!running&&c->error[0]){snprintf(tmp,sizeof(tmp),"%s",c->error);cls="bad";}
-  else if(c->latest[0]&&c->published[0])snprintf(tmp,sizeof(tmp),L("Latest release: %s","最新发布：%s"),c->published);
-  sbox(16,222,292,20,cls,tmp);
+  sbox(16,198,288,20,cls,tmp);
+  tmp[0]=0;cls="small muted";
+  if(running&&c->total){
+    amount(a,sizeof(a),c->bytes);amount(b,sizeof(b),c->total);snprintf(tmp,sizeof(tmp),"%s / %s",a,b);
+    sbox(16,218,160,18,"small muted",tmp);
+    int pct=(int)(c->bytes*100/c->total);if(pct>100)pct=100;
+    rect(16,240,288,6,"bar-track",NULL);
+    if(pct>0)rect(16,240,pct*288/100,6,"fill-blue",NULL);
+  } else {
+    if(!running&&c->error[0]){snprintf(tmp,sizeof(tmp),"%s",c->error);cls="small bad";}
+    else if(c->latest[0]&&c->published[0])snprintf(tmp,sizeof(tmp),L("Latest release: %s","最新发布：%s"),c->published);
+    sbox(16,220,288,18,cls,tmp);
+  }
   int idle=core_idle();
-  linkbox(12,256,142,56,"ccheck",running&&!strcmp(c->kind,"check")?L("Checking","检查中"):L("Check update","检查更新"),idle,PLAIN);
-  linkbox(166,256,142,56,"cupdate",L("Update core","更新内核"),core_update_ok(),PRIMARY);
-  linkbox(12,320,142,56,"crollback",L("Roll back","回滚"),idle&&c->previous[0],DANGER);
-  linkbox(166,320,142,56,"cgeo",L("Update GEO","更新 GEO"),idle,PLAIN);
-  footer(392,60,L("New files are verified and test-run first; a running core restarts.","新文件会先校验并试运行；运行中的内核会重启。"),"muted");
+  linkbox(12,258,142,52,"ccheck",running&&!strcmp(c->kind,"check")?L("Checking","检查中"):L("Check update","检查更新"),idle,PLAIN);
+  linkbox(166,258,142,52,"cupdate",L("Update core","更新内核"),core_update_ok(),PRIMARY);
+  linkbox(12,320,142,52,"crollback",L("Roll back","回滚"),idle&&c->previous[0],DANGER);
+  linkbox(166,320,142,52,"cgeo",L("Update GEO","更新 GEO"),idle,PLAIN);
+  footer(390,60,L("New files are verified and test-run first; a running core restarts.","新文件会先校验并试运行；运行中的内核会重启。"),"small muted");
 }
 static const char *check_name(const char *id) {
   static const struct { const char *id, *en, *zh; } names[] = {
@@ -520,10 +573,10 @@ static const char *check_name(const char *id) {
 static const char *check_status(const char *s, const char **cls) {
   if(!strcmp(s,"pass")){*cls="good";return L("✓ Pass","✓ 通过");}
   if(!strcmp(s,"warn")){*cls="warn";return L("! Warning","! 注意");}
-  if(!strcmp(s,"fail")){*cls="bad";return L("✗ Fail","✗ 失败");}
+  if(!strcmp(s,"fail")){*cls="bad";return L("× Fail","× 失败");}
   *cls="muted";return L("- Skipped","- 跳过");
 }
-static const char *yes_no(long long v) { return v==NO_FIGURE?"?":v?"✓":"✗"; }
+static const char *yes_no(long long v) { return v==NO_FIGURE?"?":v?"✓":"×"; }
 /* The check's figures in words; the agent sends numbers, not English sentences. */
 static void check_detail(char *buf, size_t n, const struct check_info *c) {
   const long long *v=c->v;
@@ -541,7 +594,7 @@ static void check_detail(char *buf, size_t n, const struct check_info *c) {
     else {
       /* HTTP status codes; none means the request failed. */
       char code[2][24];
-      for(int i=0;i<2;i++){if(v[i]==NO_FIGURE)snprintf(code[i],sizeof(code[i]),"✗");else snprintf(code[i],sizeof(code[i]),"%lld",v[i]);}
+      for(int i=0;i<2;i++){if(v[i]==NO_FIGURE)snprintf(code[i],sizeof(code[i]),"×");else snprintf(code[i],sizeof(code[i]),"%lld",v[i]);}
       snprintf(buf,n,L("China %s · abroad %s","国内 %s · 国外 %s"),code[0],code[1]);
     }
   } else if(!strcmp(id,"nodes")) {
@@ -563,50 +616,58 @@ static void render_cfopt(void) {
   const struct cfopt_info *c=&data.cfopt;
   char tmp[128],ago[48];
   header(L("CF IP optimizer","CF IP 优选"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:76px\"></div>");
   const char *cls,*s=cfopt_summary(&cls);
-  snprintf(tmp,sizeof(tmp),"head %s",strcmp(cls,"muted")?cls:"");
-  sbox(28,78,268,20,tmp,s);
-  tmp[0]=0;
-  if(c->has&&c->ip[0]) {
+  add("<div class=\"box %s\" style=\"left:12px;top:62px;width:296px;height:88px\"></div>",hero_cls_for(cls,"hero-tool"));
+  mini_chip(24,74,34,!strcmp(cls,"good")?"power":"tool","speed");
+  if(c->has&&c->ip[0]&&!c->running&&!(pending&&pending_kind==JOB_CFOPT)) {
+    snprintf(tmp,sizeof(tmp),"head %s",strcmp(cls,"muted")?cls:"");
+    sbox(68,71,226,20,tmp,s);
     int n=snprintf(tmp,sizeof(tmp),"TLS %u ms",c->tls_ms);
     if(c->speed_kbps)snprintf(tmp+n,sizeof(tmp)-n," · %.1f Mbps",c->speed_kbps/1000.0);
+    sbox(68,94,226,18,"small muted",tmp);
+    if(c->last_run){ago_text(ago,sizeof(ago),c->last_run);snprintf(tmp,sizeof(tmp),L("Last run %s","上次运行 %s"),ago);}
+    else snprintf(tmp,sizeof(tmp),"%s",L("Not run yet","尚未运行"));
+    sbox(24,124,272,18,"tiny faint",tmp);
+  } else {
+    box(68,78,136,20,"head",L("CF IP optimizer","CF IP 优选"));
+    status_pill(208,77,86,cls,c->running?L("Running","运行中"):!c->enabled?L("Off","已关闭"):L("Standby","待命"));
+    snprintf(tmp,sizeof(tmp),"small %s",strcmp(cls,"muted")?cls:"muted");
+    sbox(24,118,272,20,tmp,s);
   }
-  sbox(28,100,268,20,"muted",tmp);
-  if(c->has&&c->last_run){ago_text(ago,sizeof(ago),c->last_run);snprintf(tmp,sizeof(tmp),L("Last run %s","上次运行 %s"),ago);}
-  else snprintf(tmp,sizeof(tmp),"%s",L("Not run yet","尚未运行"));
-  sbox(28,122,268,20,"muted",tmp);
   if(c->interval)snprintf(tmp,sizeof(tmp),L("Every %d h while Clash runs","Clash 运行时每 %d 小时"),c->interval);
   else snprintf(tmp,sizeof(tmp),"%s",L("Only when started here or in OpenUI","仅在此处或 OpenUI 手动运行"));
-  switch_row(12,156,296,56,"cfauto","cfauto",L("Auto optimize","自动优选"),tmp,c->has&&c->enabled,c->has&&!blocked());
-  linkbox(12,220,296,56,"cfrun",c->running||(pending&&pending_kind==JOB_CFOPT)?L("Optimizing, about 1 min","正在优选，约 1 分钟"):
+  add("<div class=\"box card\" style=\"left:12px;top:160px;width:296px;height:58px\"></div>");
+  grp_icon_switch_row(162,54,"cfauto","cfauto","tool","bolt",L("Auto optimize","自动优选"),tmp,c->has&&c->enabled,c->has&&!blocked());
+  linkbox(12,228,296,52,"cfrun",c->running||(pending&&pending_kind==JOB_CFOPT)?L("Optimizing, about 1 min","正在优选，约 1 分钟"):
           L("Optimize now","立即优选"),cfopt_can_run(),PRIMARY);
-  box(28,288,264,124,"wrap muted",L("Shortlists Cloudflare addresses, then measures the best ones through the node itself and uses the fastest. The runner-up and the domain stay as fallbacks. A full run at most once a day.",
+  box(20,292,280,118,"wrap small muted",L("Shortlists Cloudflare addresses, then measures the best ones through the node itself and uses the fastest. The runner-up and the domain stay as fallbacks. A full run at most once a day.",
       "先粗筛 Cloudflare 地址，再让最好的几个真实经过节点测量，使用最快的一个；第二名和原域名保留为备用。完整测试每天最多一次。"));
-  footer(418,40,notice[0]?"":L("Interval and speed test: OpenUI → Proxy → Clash","间隔与测速设置：OpenUI → 代理 → Clash"),"muted");
+  footer(418,40,notice[0]?"":L("Interval and speed test: OpenUI → Proxy → Clash","间隔与测速设置：OpenUI → 代理 → Clash"),"small faint");
 }
 static void render_diag(void) {
   const struct diag_info *d=&data.diag;
   char tmp[256],ago[48];
   header(L("Diagnostics","诊断"));
-  linkbox(12,72,296,56,"drun",d->running||(pending&&pending_kind==JOB_DIAG)?L("Running, up to 30 s","正在诊断，最多 30 秒"):L("Run diagnostics","运行诊断"),
+  linkbox(12,60,296,50,"drun",d->running||(pending&&pending_kind==JOB_DIAG)?L("Running, up to 30 s","正在诊断，最多 30 秒"):L("Run diagnostics","运行诊断"),
           d->has&&!d->running&&!blocked(),PRIMARY);
   const char *cls,*v=diag_summary(&cls);
   snprintf(tmp,sizeof(tmp),"head %s",strcmp(cls,"muted")?cls:"");
-  sbox(16,136,292,20,tmp,v);
-  if(notice[0]||stale())footer(158,20,"","muted");
-  else if(d->finished&&!d->running){ago_text(ago,sizeof(ago),d->finished);snprintf(tmp,sizeof(tmp),L("Finished %s","%s完成"),ago);box(16,158,292,20,"muted",tmp);}
-  for(int i=0;i<4&&diag_offset+i<d->n;i++) {
-    const struct check_info *c=&d->checks[diag_offset+i];
-    int y=184+54*i;
-    add("<div class=\"box card\" style=\"left:12px;top:%dpx;width:296px;height:50px\">",y);
-    box(14,5,150,20,"head",check_name(c->id));
-    const char *scls,*st=check_status(c->status,&scls);
-    snprintf(tmp,sizeof(tmp),"head right %s",scls);box(166,5,116,20,tmp,st);
-    check_detail(tmp,sizeof(tmp),c);sbox(14,26,268,20,"muted",tmp);
-    add("</div>");
-  }
-  if(d->has&&!d->n&&!d->running)box(28,240,264,60,"wrap muted center",L("Checks clock, core, DNS, nodes, web access, devices, routing and firewall.","检查时钟、内核、DNS、节点、外网访问、设备、路由与防火墙。"));
+  sbox(16,122,288,20,tmp,v);
+  if(notice[0]||stale())footer(144,18,"","small muted");
+  else if(d->finished&&!d->running){ago_text(ago,sizeof(ago),d->finished);snprintf(tmp,sizeof(tmp),L("Finished %s","%s完成"),ago);box(16,144,288,18,"small muted",tmp);}
+  int shown_c=d->n-diag_offset;if(shown_c>4)shown_c=4;if(shown_c<0)shown_c=0;
+  if(shown_c>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:170px;width:296px;height:%dpx\"></div>",shown_c*54+4);
+    for(int i=0;i<shown_c;i++) {
+      const struct check_info *c=&d->checks[diag_offset+i];
+      int y=172+54*i;
+      if(i>0)grp_sep(y);
+      box(26,y+7,172,20,"head",check_name(c->id));
+      const char *scls,*st=check_status(c->status,&scls);
+      status_pill(216,y+6,78,scls,st);
+      check_detail(tmp,sizeof(tmp),c);sbox(26,y+29,268,18,"small muted",tmp);
+    }
+  } else if(d->has&&!d->n&&!d->running) box(28,240,264,60,"wrap muted center",L("Checks clock, core, DNS, nodes, web access, devices, routing and firewall.","检查时钟、内核、DNS、节点、外网访问、设备、路由与防火墙。"));
   linkbox(12,404,100,48,"prev",L("‹ Prev","‹ 上页"),diag_offset>0,PLAIN);
   linkbox(208,404,100,48,"next",L("Next ›","下页 ›"),diag_offset+4<d->n,PLAIN);
   snprintf(tmp,sizeof(tmp),"%d / %d",diag_offset/4+1,d->n?(d->n+3)/4:1);box(112,418,96,20,"muted center",tmp);
@@ -670,42 +731,48 @@ static void render_esim(void) {
   const struct esim_info *e=&data.esim;
   char tmp[256];
   header("eSIM");
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:68px\"></div>");
   const char *cls,*card=esim_card_text(e,&cls);
-  if(!strcmp(e->card,"euicc"))snprintf(tmp,sizeof(tmp),L("%s · %d profiles","%s · %d 个配置文件"),card,e->total);
-  else snprintf(tmp,sizeof(tmp),"%s",card);
+  add("<div class=\"box %s\" style=\"left:12px;top:60px;width:296px;height:64px\"></div>",!strcmp(cls,"bad")?"hero-bad":!strcmp(cls,"warn")?"hero-tool":"hero-net");
+  mini_chip(24,74,34,!strcmp(cls,"bad")?"bad":!strcmp(cls,"warn")?"tool":"net","sim");
   char c[24];snprintf(c,sizeof(c),"head %s",cls);
-  sbox(28,78,268,20,c,tmp);
-  /* The running or last job, or what to do. */
+  sbox(68,70,136,20,c,card);
+  if(!strcmp(e->card,"euicc")){snprintf(tmp,sizeof(tmp),L("%d profiles","%d 个配置"),e->total);status_pill(212,69,84,"accent",tmp);}
   int running=!strcmp(e->state,"running");
-  const char *line_cls="muted";
-  if(running){snprintf(tmp,sizeof(tmp),"%s: %s",esim_kind_text(e->kind),esim_step_text(e->step));line_cls="warn";}
-  else if(e->reboot){snprintf(tmp,sizeof(tmp),"%s",L("Restart the device to finish switching.","请重启设备以完成切换。"));line_cls="warn";}
-  else if(!strcmp(e->state,"failed")&&e->error[0]){snprintf(tmp,sizeof(tmp),"%s",esim_error_text(e->error));line_cls="bad";}
-  else if(!strcmp(e->card,"error")&&e->error[0]){snprintf(tmp,sizeof(tmp),"%s",esim_error_text(e->error));line_cls="bad";}
-  else if(!strcmp(e->state,"done")&&!strcmp(e->kind,"enable")&&e->firmware_ready==1){snprintf(tmp,sizeof(tmp),"%s",L("Switched. Mobile data reconnects shortly.","已切换，移动数据稍后恢复。"));line_cls="good";}
+  const char *line_cls="small muted";
+  if(running){snprintf(tmp,sizeof(tmp),"%s: %s",esim_kind_text(e->kind),esim_step_text(e->step));line_cls="small warn";}
+  else if(e->reboot){snprintf(tmp,sizeof(tmp),"%s",L("Restart the device to finish switching.","请重启设备以完成切换。"));line_cls="small warn";}
+  else if(!strcmp(e->state,"failed")&&e->error[0]){snprintf(tmp,sizeof(tmp),"%s",esim_error_text(e->error));line_cls="small bad";}
+  else if(!strcmp(e->card,"error")&&e->error[0]){snprintf(tmp,sizeof(tmp),"%s",esim_error_text(e->error));line_cls="small bad";}
+  else if(!strcmp(e->state,"done")&&!strcmp(e->kind,"enable")&&e->firmware_ready==1){snprintf(tmp,sizeof(tmp),"%s",L("Switched. Mobile data reconnects shortly.","已切换，移动数据稍后恢复。"));line_cls="small good";}
   else if(!strcmp(e->card,"euicc"))snprintf(tmp,sizeof(tmp),"%s",e->n?L("Tap a profile to switch to it.","点击配置文件即可切换。"):L("Add profiles in OpenUI.","请在 OpenUI 中添加配置文件。"));
   else if(!strcmp(e->card,"sim"))snprintf(tmp,sizeof(tmp),"%s",L("Profiles need an eUICC card.","配置文件需要 eUICC 卡。"));
   else tmp[0]=0;
-  sbox(28,104,268,20,line_cls,tmp);
-  for(int i=0;i<4&&esim_offset+i<e->n;i++) {
-    const struct esim_row *r=&e->rows[esim_offset+i];
-    char id[8];snprintf(id,sizeof(id),"e%d",i);
-    int on=r->enabled;
-    open_row(12,148+56*i,296,52,id,!on&&esim_idle(),on?"current":"");
-    add("<div class=\"box head\" style=\"left:14px;top:5px;width:%dpx;height:20px\">",on?200:236);shortened(r->name[0]?r->name:"?",on?200:236,16);add("</div>");
-    if(on)add("<div class=\"box badge\" style=\"right:12px;top:14px;width:56px;height:22px\">%s</div>",L("Active","当前"));
-    else chevron(52);
-    snprintf(tmp,sizeof(tmp),"ICCID …%s%s%s",r->tail,!strcmp(r->cls,"test")?L(" · test"," · 测试"):"",!strcmp(r->cls,"provisioning")?L(" · provisioning"," · 预置"):"");
-    add("<div class=\"box muted\" style=\"left:14px;top:27px;width:236px;height:20px\">");shortened(tmp,236,16);add("</div></a>");
+  sbox(68,94,228,18,line_cls,tmp);
+  int shown_e=e->n-esim_offset;if(shown_e>4)shown_e=4;if(shown_e<0)shown_e=0;
+  if(shown_e>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:134px;width:296px;height:%dpx\"></div>",shown_e*52+4);
+    for(int i=0;i<shown_e;i++) {
+      const struct esim_row *r=&e->rows[esim_offset+i];
+      char id[8];snprintf(id,sizeof(id),"e%d",i);
+      int on=r->enabled,y=136+52*i;
+      if(i>0)grp_sep(y);
+      if(on)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:44px\"></div>",y+4);
+      add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:51px\">",
+          id,!on&&esim_idle()?id:"none",on?"":!esim_idle()?" off":"",y);
+      add("<div class=\"box head\" style=\"left:16px;top:6px;width:%dpx;height:20px\">",on?196:234);shortened(r->name[0]?r->name:"?",on?196:234,16);add("</div>");
+      if(on)add("<div class=\"box badge\" style=\"right:14px;top:14px;width:54px;height:22px;line-height:22px\">%s</div>",L("Active","当前"));
+      else chevron(51);
+      snprintf(tmp,sizeof(tmp),"ICCID …%s%s%s",r->tail,!strcmp(r->cls,"test")?L(" · test"," · 测试"):"",!strcmp(r->cls,"provisioning")?L(" · provisioning"," · 预置"):"");
+      add("<div class=\"box small muted\" style=\"left:16px;top:27px;width:236px;height:18px\">");shortened(tmp,236,15);add("</div></a>");
+    }
   }
   if(e->n>4) {
-    linkbox(12,370,100,48,"prev",L("‹ Prev","‹ 上页"),esim_offset>0,PLAIN);
-    linkbox(208,370,100,48,"next",L("Next ›","下页 ›"),esim_offset+4<e->n,PLAIN);
-    snprintf(tmp,sizeof(tmp),"%d / %d",esim_offset/4+1,(e->n+3)/4);box(112,384,96,20,"muted center",tmp);
-  } else footer(384,20,L("Download, rename and delete in OpenUI.","下载、改名和删除请在 OpenUI 中进行。"),"muted");
-  linkbox(12,422,142,50,"escan",running&&!strcmp(e->kind,"scan")?L("Reading","读取中"):L("Read again","重新读取"),esim_idle(),PLAIN);
-  linkbox(166,422,142,50,"ereboot",L("Restart device","重启设备"),e->reboot&&!blocked(),DANGER);
+    linkbox(12,354,100,48,"prev",L("‹ Prev","‹ 上页"),esim_offset>0,PLAIN);
+    linkbox(208,354,100,48,"next",L("Next ›","下页 ›"),esim_offset+4<e->n,PLAIN);
+    snprintf(tmp,sizeof(tmp),"%d / %d",esim_offset/4+1,(e->n+3)/4);box(112,368,96,20,"muted center",tmp);
+  } else footer(366,20,L("Download, rename and delete in OpenUI.","下载、改名和删除请在 OpenUI 中进行。"),"small muted");
+  linkbox(12,414,142,50,"escan",running&&!strcmp(e->kind,"scan")?L("Reading","读取中"):L("Read again","重新读取"),esim_idle(),PLAIN);
+  linkbox(166,414,142,50,"ereboot",L("Restart device","重启设备"),e->reboot&&!blocked(),DANGER);
 }
 /* The Wi-Fi uplink switch needs fresh status, no job, and a saved network to turn on. */
 static int uplink_switch_ok(void) {
@@ -782,57 +849,56 @@ static void render_uplink(void) {
   const struct uplink_info *u=&data.uplink;
   char tmp[256],rx[32],tx[32];
   header(L("Wi-Fi relay","无线中继"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:86px\"></div>");
   const char *cls=uplink_class();
-  dot(28,87,tone_color(cls));
-  snprintf(tmp,sizeof(tmp),"head %s",strcmp(cls,"muted")?cls:"");
-  sbox(46,82,250,20,tmp,!data.stamp||stale()||uplink_applying()?uplink_summary():uplink_state_text(u->has?u->state:'u'));
+  add("<div class=\"box %s\" style=\"left:12px;top:60px;width:296px;height:86px\"></div>",hero_cls_for(cls,"hero-teal"));
+  mini_chip(24,74,34,!strcmp(cls,"good")?"power":"teal","wifi_tether");
+  const char *st=!data.stamp||stale()||uplink_applying()?uplink_summary():u->has&&u->state=='n'?L("Connected","已连接"):uplink_state_text(u->has?u->state:'u');
+  sbox(68,70,136,20,"head",u->ssid[0]?u->ssid:L("Wi-Fi relay","无线中继"));
+  status_pill(208,69,88,cls,st);
   /* Report uplink status, not proxy or per-device routing policy. */
-  const char *line=uplink_reason_text(u->reason),*line_cls="muted";
+  const char *line=uplink_reason_text(u->reason),*line_cls="small muted";
   if(!u->has)line=L("This agent has no Wi-Fi relay.","此 Agent 不支持 无线中继。");
   else if(u->state=='o')line=u->saved?L("Wi-Fi upstream is off.","Wi-Fi 上游已关闭。"):data.relay.has?L("Add a manual SSID or scan nearby.","可手动添加 SSID 或扫描附近网络。"):L("Add networks in OpenUI first.","请先在 OpenUI 中添加网络。");
   else if(u->state=='n')line=L("Wi-Fi upstream connected.","Wi-Fi 上游已连接。");
   else if(u->state=='g')line=L("Sign in on a connected device.","请在已连接的设备上登录。");
-  else if(line[0])line_cls=u->state=='u'||u->state=='i'||!strcmp(u->reason,"password")?"bad":"warn";
+  else if(line[0])line_cls=u->state=='u'||u->state=='i'||!strcmp(u->reason,"password")?"small bad":"small warn";
   else line=L("Looking for saved networks.","正在寻找已保存的网络。");
-  sbox(28,108,268,20,line_cls,line);
-  sbox(28,130,268,20,"muted",L("Routing policy: see OpenUI","分流策略请查看 OpenUI"));
-  add("<div class=\"box card\" style=\"left:12px;top:166px;width:296px;height:100px\"></div>");
-  kv_row(174,L("Network","网络"),u->ssid[0]?u->ssid:"--","");
+  sbox(68,94,226,18,line_cls,line);
+  sbox(24,122,272,18,"tiny faint",L("Routing policy: see OpenUI","分流策略请查看 OpenUI"));
+  add("<div class=\"box card\" style=\"left:12px;top:154px;width:296px;height:104px\"></div>");
+  kv_row(164,L("Network","网络"),u->ssid[0]?u->ssid:"--","");
   if(u->has_signal&&u->band[0])snprintf(tmp,sizeof(tmp),"%d dBm · %s GHz",u->signal,u->band);
   else if(u->has_signal)snprintf(tmp,sizeof(tmp),"%d dBm",u->signal);
   else snprintf(tmp,sizeof(tmp),"--");
-  kv_row(196,L("Signal","信号"),tmp,!u->has_signal?"":u->signal>=-65?"good":u->signal>=-75?"warn":"bad");
-  kv_row(218,L("Address","地址"),u->ip[0]?u->ip:"--","");
+  kv_row(186,L("Signal","信号"),tmp,!u->has_signal?"":u->signal>=-65?"good":u->signal>=-75?"warn":"bad");
+  kv_row(208,L("Address","地址"),u->ip[0]?u->ip:"--","");
   unsigned long long now=(unsigned long long)time(NULL),s=u->since&&now>u->since?now-u->since:0;
   if(!u->since||u->state!='n')snprintf(tmp,sizeof(tmp),"--");
   else if(s>=86400)snprintf(tmp,sizeof(tmp),L("%llud %lluh","%llu 天 %llu 时"),s/86400,s/3600%24);
   else if(s>=3600)snprintf(tmp,sizeof(tmp),L("%lluh %llum","%llu 时 %llu 分"),s/3600,s/60%60);
   else snprintf(tmp,sizeof(tmp),L("%llu min","%llu 分钟"),s/60);
-  kv_row(240,L("Online for","已连接"),tmp,"");
+  kv_row(230,L("Online for","已连接"),tmp,"");
   if(data.relay.has) {
-    linkbox(12,274,142,44,"rsaved",L("Saved networks","已保存网络"),1,PLAIN);
-    linkbox(166,274,142,44,"rmanual",L("Manual SSID","手动添加"),relay_ready(),PLAIN);
-    linkbox(12,326,142,44,"rdisconnect",L("Disconnect","断开连接"),relay_ready()&&u->enabled,DANGER);
-    linkbox(166,326,142,44,"rreconnect",L("Reconnect…","重新连接…"),relay_ready()&&u->saved>0,PRIMARY);
-    linkbox(12,378,142,44,"rnearby",L("Nearby / scan","附近 / 扫描"),1,PRIMARY);
-    linkbox(166,378,142,44,"ulogin",L("Start login","开始认证"),uplink_login_ok(),PLAIN);
+    linkbox(12,268,142,46,"rsaved",L("Saved networks","已保存网络"),1,PLAIN);
+    linkbox(166,268,142,46,"rmanual",L("Manual SSID","手动添加"),relay_ready(),PLAIN);
+    linkbox(12,322,142,46,"rdisconnect",L("Disconnect","断开连接"),relay_ready()&&u->enabled,DANGER);
+    linkbox(166,322,142,46,"rreconnect",L("Reconnect…","重新连接…"),relay_ready()&&u->saved>0,PRIMARY);
+    linkbox(12,376,142,46,"rnearby",L("Nearby / scan","附近 / 扫描"),1,PRIMARY);
+    linkbox(166,376,142,46,"ulogin",L("Start login","开始认证"),uplink_login_ok(),PLAIN);
     relay_warning(430);return;
   }
   amount(rx,sizeof(rx),u->rx);amount(tx,sizeof(tx),u->tx);
-  add("<div class=\"box card\" style=\"left:12px;top:274px;width:142px;height:62px\"></div><div class=\"box card\" style=\"left:166px;top:274px;width:142px;height:62px\"></div>");
-  box(26,280,120,20,"muted",L("↓ Downloaded","↓ 下载"));box(180,280,120,20,"muted",L("↑ Uploaded","↑ 上传"));
-  box(26,300,124,32,"title",rx);box(180,300,124,32,"title",tx);
+  traffic_duo(268,rx,tx);
   /* A network that wants a web login: login mode next to the switch. */
   if(uplink_login_ok()||u->state=='g') {
-    linkbox(12,348,142,56,"ulogin",u->state=='g'?L("Logging in","认证中"):L("Start login","开始认证"),uplink_login_ok(),PRIMARY);
-    linkbox(166,348,142,56,"utoggle",uplink_applying()?L("Applying","正在应用"):L("Turn off","关闭中继"),uplink_switch_ok(),DANGER);
-    footer(416,40,L("Then open the login page on a phone or computer on this hotspot.","然后用连着本热点的手机或电脑打开登录页。"),"muted");
+    linkbox(12,346,142,54,"ulogin",u->state=='g'?L("Logging in","认证中"):L("Start login","开始认证"),uplink_login_ok(),PRIMARY);
+    linkbox(166,346,142,54,"utoggle",uplink_applying()?L("Applying","正在应用"):L("Turn off","关闭中继"),uplink_switch_ok(),DANGER);
+    footer(414,40,L("Then open the login page on a phone or computer on this hotspot.","然后用连着本热点的手机或电脑打开登录页。"),"small muted");
     return;
   }
-  linkbox(12,348,296,56,"utoggle",uplink_applying()?L("Applying","正在应用"):u->enabled?L("Turn off Wi-Fi relay","关闭 无线中继"):L("Turn on Wi-Fi relay","开启 无线中继"),
+  linkbox(12,346,296,54,"utoggle",uplink_applying()?L("Applying","正在应用"):u->enabled?L("Turn off Wi-Fi relay","关闭 无线中继"):L("Turn on Wi-Fi relay","开启 无线中继"),
           uplink_switch_ok(),u->enabled?DANGER:PRIMARY);
-  footer(416,40,L("Manage networks in OpenUI. Shared radio may interrupt connections.","网络与密码请在 OpenUI 中管理；共享射频可能中断连接。"),"muted");
+  footer(414,40,L("Manage networks in OpenUI. Shared radio may interrupt connections.","网络与密码请在 OpenUI 中管理；共享射频可能中断连接。"),"small muted");
 }
 static void format_rate(char *buf, size_t n, unsigned long long kbps) {
   if(kbps>=100000)snprintf(buf,n,"%.0fM",(double)kbps/1000.0);
@@ -846,52 +912,65 @@ static void connected_for(char *buf, size_t n, unsigned long long s) {
   if(s>=3600)snprintf(buf,n,L("%lluh %llum","%llu 时 %llu 分"),s/3600,s/60%60);
   else snprintf(buf,n,L("%llu min","%llu 分"),s/60);
 }
-/* One device row with its action button on the right (Kick / Unblock). */
+/* One device row inside a grouped card, with its action button on the right (Kick / Unblock). */
 static void device_row(int y, const char *title, const char *detail, const char *id, const char *label, int enabled, int tone) {
-  add("<div class=\"box row\" style=\"left:12px;top:%dpx;width:296px;height:60px\">",y);
-  add("<div class=\"name\" style=\"top:7px;right:96px\">");shortened(title,196,16);
-  add("</div><div class=\"sub\" style=\"top:31px;right:96px\">");shortened(detail,196,16);add("</div></div>");
-  linkbox(222,y+6,80,48,id,label,enabled,tone);
+  add("<div class=\"box grp\" style=\"left:12px;top:%dpx;width:296px;height:61px\">",y);
+  add("<div class=\"name\" style=\"top:9px;right:96px\">");shortened(title,188,16);
+  add("</div><div class=\"sub\" style=\"top:33px;right:96px\">");shortened(detail,188,15);add("</div></div>");
+  linkbox(220,y+7,80,48,id,label,enabled,tone);
 }
 static void render_wifi_devices(void) {
   char title[64],detail[96],age[32],id[8];
   int can=!blocked();
   header(L("Connected devices","已连接设备"));
+  int shown_w=data.nwsta-wifi_offset;if(shown_w>4)shown_w=4;if(shown_w<0)shown_w=0;
   if(!data.nwsta)box(28,150,264,40,"wrap muted center",L("No Wi-Fi devices connected","暂无连接 Wi-Fi 的设备"));
-  for(int k=0;k<4&&wifi_offset+k<data.nwsta;k++) {
-    const struct wifi_sta *w=&data.wsta[wifi_offset+k];
-    snprintf(title,sizeof(title),"%s",named(w->name)?w->name:w->mac);
-    connected_for(age,sizeof(age),w->secs);
-    /* About 20 characters fit: the address and band; without an address, signal and age. */
-    if(named(w->ip))snprintf(detail,sizeof(detail),"%s · %s",w->ip,w->band==5?"5G":"2.4G");
-    else if(w->signal)snprintf(detail,sizeof(detail),"%s · %lld dBm · %s",w->band==5?"5G":"2.4G",w->signal,age);
-    else snprintf(detail,sizeof(detail),"%s · %s",w->band==5?"5G":"2.4G",age);
-    snprintf(id,sizeof(id),"kick%d",k);
-    device_row(72+k*66,title,detail,id,L("Kick","踢出"),can,DANGER);
+  else if(shown_w>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:64px;width:296px;height:%dpx\"></div>",shown_w*62+4);
+    for(int k=0;k<shown_w;k++) {
+      const struct wifi_sta *w=&data.wsta[wifi_offset+k];
+      snprintf(title,sizeof(title),"%s",named(w->name)?w->name:w->mac);
+      connected_for(age,sizeof(age),w->secs);
+      /* About 20 characters fit: the address and band; without an address, signal and age. */
+      if(named(w->ip))snprintf(detail,sizeof(detail),"%s · %s",w->ip,w->band==5?"5G":"2.4G");
+      else if(w->signal)snprintf(detail,sizeof(detail),"%s · %lld dBm · %s",w->band==5?"5G":"2.4G",w->signal,age);
+      else snprintf(detail,sizeof(detail),"%s · %s",w->band==5?"5G":"2.4G",age);
+      snprintf(id,sizeof(id),"kick%d",k);
+      int y=66+k*62;
+      if(k>0)grp_sep(y);
+      device_row(y,title,detail,id,L("Kick","踢出"),can,DANGER);
+    }
   }
-  linkbox(12,338,100,48,"wprev",L("‹ Prev","‹ 上页"),wifi_offset>0,PLAIN);
-  linkbox(208,338,100,48,"wnext",L("Next ›","下页 ›"),wifi_offset+4<data.nwsta,PLAIN);
-  snprintf(detail,sizeof(detail),"%d / %d",wifi_offset/4+1,data.nwsta?(data.nwsta+3)/4:1);box(112,352,96,20,"muted center",detail);
+  linkbox(12,328,100,48,"wprev",L("‹ Prev","‹ 上页"),wifi_offset>0,PLAIN);
+  linkbox(208,328,100,48,"wnext",L("Next ›","下页 ›"),wifi_offset+4<data.nwsta,PLAIN);
+  snprintf(detail,sizeof(detail),"%d / %d",wifi_offset/4+1,data.nwsta?(data.nwsta+3)/4:1);box(112,342,96,20,"muted center",detail);
   snprintf(detail,sizeof(detail),L("%d blocked","%d 台"),data.nwblk);
-  nav_row(12,394,296,48,"wblocked",L("Blocked devices","已拉黑设备"),detail,"muted",1);
-  footer(448,24,pending&&pending_kind==JOB_TOOL?L("Applying…","正在应用…"):L("Kick = block, even under a new MAC","踢出即拉黑，换 MAC（同名）也会被拦"),pending?"warn":"faint");
+  add("<div class=\"box card\" style=\"left:12px;top:388px;width:296px;height:52px\"></div>");
+  grp_icon_row(12,389,296,50,"wblocked","tool","shield",L("Blocked devices","已拉黑设备"),detail,"muted",1);
+  footer(448,22,pending&&pending_kind==JOB_TOOL?L("Applying…","正在应用…"):L("Kick = block, even under a new MAC","踢出即拉黑，换 MAC（同名）也会被拦"),pending?"small warn":"small faint");
 }
 static void render_wifi_blocked(void) {
   char title[64],id[8],tmp[32];
   int can=!blocked();
   header(L("Blocked devices","已拉黑设备"));
+  int shown_b=data.nwblk-wifi_offset;if(shown_b>4)shown_b=4;if(shown_b<0)shown_b=0;
   if(!data.nwblk)box(28,150,264,40,"wrap muted center",L("No blocked devices","没有被拉黑的设备"));
-  for(int k=0;k<4&&wifi_offset+k<data.nwblk;k++) {
-    const struct wifi_blocked *b=&data.wblk[wifi_offset+k];
-    snprintf(title,sizeof(title),"%s",named(b->name)?b->name:L("Unknown device","未知设备"));
-    snprintf(id,sizeof(id),"unb%d",k);
-    device_row(72+k*66,title,b->mac,id,L("Unblock","解除"),can,PLAIN);
+  else if(shown_b>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:64px;width:296px;height:%dpx\"></div>",shown_b*62+4);
+    for(int k=0;k<shown_b;k++) {
+      const struct wifi_blocked *b=&data.wblk[wifi_offset+k];
+      snprintf(title,sizeof(title),"%s",named(b->name)?b->name:L("Unknown device","未知设备"));
+      snprintf(id,sizeof(id),"unb%d",k);
+      int y=66+k*62;
+      if(k>0)grp_sep(y);
+      device_row(y,title,b->mac,id,L("Unblock","解除"),can,PLAIN);
+    }
   }
-  linkbox(12,338,100,48,"wprev",L("‹ Prev","‹ 上页"),wifi_offset>0,PLAIN);
-  linkbox(208,338,100,48,"wnext",L("Next ›","下页 ›"),wifi_offset+4<data.nwblk,PLAIN);
-  snprintf(tmp,sizeof(tmp),"%d / %d",wifi_offset/4+1,data.nwblk?(data.nwblk+3)/4:1);box(112,352,96,20,"muted center",tmp);
-  footer(400,48,pending&&pending_kind==JOB_TOOL?L("Applying…","正在应用…"):
-         L("Unblock also clears entries with the same name; the device can join again.","解除会一并解除同名的记录，设备可重新连接 Wi-Fi。"),pending?"warn":"muted");
+  linkbox(12,328,100,48,"wprev",L("‹ Prev","‹ 上页"),wifi_offset>0,PLAIN);
+  linkbox(208,328,100,48,"wnext",L("Next ›","下页 ›"),wifi_offset+4<data.nwblk,PLAIN);
+  snprintf(tmp,sizeof(tmp),"%d / %d",wifi_offset/4+1,data.nwblk?(data.nwblk+3)/4:1);box(112,342,96,20,"muted center",tmp);
+  footer(392,48,pending&&pending_kind==JOB_TOOL?L("Applying…","正在应用…"):
+         L("Unblock also clears entries with the same name; the device can join again.","解除会一并解除同名的记录，设备可重新连接 Wi-Fi。"),pending?"small warn":"small muted");
 }
 static void render_wifi(void) {
   if(wifi_view==1){render_wifi_devices();return;}
@@ -900,27 +979,34 @@ static void render_wifi(void) {
   char tmp[128];
   int can=!blocked()&&h->has;
   header(L("Wi-Fi","Wi-Fi"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:40px\"></div>");
-  kv_row(82,L("Wi-Fi name","网络名称"),h->wifi_ssid[0]?h->wifi_ssid:"--","");
+  add("<div class=\"box hero-net\" style=\"left:12px;top:60px;width:296px;height:104px\"></div>");
+  mini_chip(24,71,32,"net","wifi");
+  box(66,68,140,16,"tiny muted",L("Hotspot SSID","热点名称"));
+  sbox(66,85,154,20,"head",h->wifi_ssid[0]?h->wifi_ssid:"--");
+  status_pill(224,74,72,(h->wifi_2g_on||h->wifi_5g_on)?"good":"muted",
+      (h->wifi_2g_on&&h->wifi_5g_on)?"2.4 · 5G":h->wifi_5g_on?"5 GHz":h->wifi_2g_on?"2.4 GHz":L("Off","已关闭"));
+  grp_sep(110);
   if(data.nwblk)snprintf(tmp,sizeof(tmp),L("%d online · %d blocked","%d 台在线 · %d 台已拉黑"),data.nwsta,data.nwblk);
   else snprintf(tmp,sizeof(tmp),L("%d online · tap to kick","%d 台在线 · 点击查看与踢出"),data.nwsta);
-  nav_row(12,120,296,52,"wclients",L("Connected devices","已连接设备"),tmp,data.nwsta?"good":"muted",1);
-  section(184,L("Bands","频段"));
-  switch_row(12,208,296,60,"w2",h->wifi_2g_on?"w2off":"w2on","2.4 GHz",h->wifi_2g_on?L("On · wider range","已开启 · 覆盖更远"):L("Off","已关闭"),h->wifi_2g_on,can);
-  switch_row(12,276,296,60,"w5",h->wifi_5g_on?"w5off":"w5on","5 GHz",h->wifi_5g_on?L("On · faster nearby","已开启 · 近距离更快"):L("Off","已关闭"),h->wifi_5g_on,can);
-  /* Transmit power for both bands; a level is marked only when both bands are on it. */
+  grp_icon_row(12,112,296,50,"wclients","teal","users",L("Connected devices","已连接设备"),tmp,data.nwsta?"good":"muted",1);
+  section(174,L("Bands","频段"));
+  add("<div class=\"box card\" style=\"left:12px;top:196px;width:296px;height:118px\"></div>");
+  grp_icon_switch_row(198,57,"w2",h->wifi_2g_on?"w2off":"w2on","net","wifi","2.4 GHz",h->wifi_2g_on?L("On · wider range","已开启 · 覆盖更远"):L("Off","已关闭"),h->wifi_2g_on,can);
+  grp_sep(255);
+  grp_icon_switch_row(256,56,"w5",h->wifi_5g_on?"w5off":"w5on","teal","wifi","5 GHz",h->wifi_5g_on?L("On · faster nearby","已开启 · 近距离更快"):L("Off","已关闭"),h->wifi_5g_on,can);
   static const int levels[]={100,80,50,20};
   const char *names[]={L("Max","最大"),L("High","高"),L("Mid","中"),L("Low","低")};
   if(!h->has_wifi_power)snprintf(tmp,sizeof(tmp),"%s",L("Power · unknown","发射功率 · 未知"));
   else snprintf(tmp,sizeof(tmp),L("Power · 2.4G %llu · 5G %llu dBm","发射功率 · 2.4G %llu dBm · 5G %llu dBm"),h->wifi_dbm_2g,h->wifi_dbm_5g);
-  section(344,tmp);
+  section(326,tmp);
+  seg_track(348,56);
   for(int i=0;i<4;i++) {
     char id[8];snprintf(id,sizeof(id),"wpw%d",i);
     int now=h->has_wifi_power&&h->wifi_pct_2g==(unsigned long long)levels[i]&&h->wifi_pct_5g==(unsigned long long)levels[i];
-    linkbox(12+i*76,366,68,48,id,names[i],can&&h->has_wifi_power,now?CHOSEN:PLAIN);
+    seg_btn(16+i*72,352,72,48,id,names[i],can&&h->has_wifi_power,now);
   }
-  footer(422,48,pending&&pending_kind==JOB_TOOL?L("Applying Wi-Fi changes...","正在应用 Wi-Fi 设置..."):
-         L("Lower = less range and interference. No disconnects.","降低功率覆盖变小、干扰更少；设置时设备不会断开。"),pending?"warn":"muted");
+  footer(414,48,pending&&pending_kind==JOB_TOOL?L("Applying Wi-Fi changes...","正在应用 Wi-Fi 设置..."):
+         L("Lower = less range and interference. No disconnects.","降低功率覆盖变小、干扰更少；设置时设备不会断开。"),pending?"small warn":"small muted");
 }
 /* The chart's full height: the smallest 1/2/5 step at or above the peak, at least 1 Mbit/s. */
 static unsigned long long chart_scale(const struct speed_chart *c) {
@@ -954,54 +1040,73 @@ static void render_signal(void) {
   char tmp[128],d_rate[24],u_rate[24];
   int can=!blocked()&&h->has;
   header(L("Signal","信号"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:108px\"></div>");
-  if(h->sim==0)snprintf(tmp,sizeof(tmp),"%s",L("No SIM","无 SIM 卡"));
-  else snprintf(tmp,sizeof(tmp),"%s · %s",h->radio[0]?h->radio:"--",h->band[0]?h->band:"--");
-  kv_row(80,L("Network","网络"),tmp,h->sim==0?"warn":"accent");
+  /* Luminous Deep-Blue RF Hero Card + 3-column RF KPI strip */
+  add("<div class=\"box hero-net\" style=\"left:12px;top:60px;width:296px;height:110px\"></div>");
+  if(h->sim==0)status_pill(24,69,92,"warn",L("No SIM","无 SIM 卡"));
+  else {
+    snprintf(tmp,sizeof(tmp),"%s · %s",h->radio[0]?h->radio:"--",h->band[0]?h->band:"--");
+    status_pill(24,69,112,"accent",tmp);
+  }
   if(h->rsrp==NO_FIGURE)snprintf(tmp,sizeof(tmp),"--");
-  else if(h->sinr==NO_FIGURE)snprintf(tmp,sizeof(tmp),"%lld dBm / --",h->rsrp);
-  else snprintf(tmp,sizeof(tmp),"%lld dBm / %lld dB",h->rsrp,h->sinr);
-  kv_row(104,"RSRP / SINR",tmp,h->rsrp==NO_FIGURE?"":h->rsrp>-95?"good":h->rsrp>-110?"warn":"bad");
-  if(h->rsrq==NO_FIGURE)snprintf(tmp,sizeof(tmp),"-- · PCI %s",h->pci[0]?h->pci:"-");
-  else snprintf(tmp,sizeof(tmp),"%lld dB · PCI %s",h->rsrq,h->pci[0]?h->pci:"-");
-  kv_row(128,"RSRQ / PCI",tmp,"");
+  else snprintf(tmp,sizeof(tmp),"%lld dBm",h->rsrp);
+  box(144,68,150,24,h->rsrp==NO_FIGURE?"head right muted":h->rsrp>-95?"head right good":h->rsrp>-110?"head right warn":"head right bad",tmp);
+  /* 3-column RF KPI strip */
+  box(16,97,94,15,"tiny muted center","SINR");
+  if(h->sinr==NO_FIGURE)snprintf(tmp,sizeof(tmp),"--");else snprintf(tmp,sizeof(tmp),"%lld dB",h->sinr);
+  sbox(16,113,94,18,h->sinr==NO_FIGURE?"head center muted":h->sinr>=15?"head center good":"head center",tmp);
+  rect(112,100,1,28,"kpi-sep",NULL);
+  box(114,97,92,15,"tiny muted center","RSRQ");
+  if(h->rsrq==NO_FIGURE)snprintf(tmp,sizeof(tmp),"--");else snprintf(tmp,sizeof(tmp),"%lld dB",h->rsrq);
+  sbox(114,113,92,18,"head center",tmp);
+  rect(208,100,1,28,"kpi-sep",NULL);
+  box(210,97,94,15,"tiny muted center","PCI");
+  sbox(210,113,94,18,"head center",h->pci[0]?h->pci:"-");
+  rect(24,137,272,1,"sep",NULL);
   snprintf(tmp,sizeof(tmp),"LTE %s · NR %s",h->lte_bands[0]?h->lte_bands:"-",h->nr_bands[0]?h->nr_bands:"-");
-  kv_row(152,L("Carriers","载波"),tmp,"");
-  /* The chart's newest point is two seconds old at most; H's speed is up to ten. */
-  add("<div class=\"box card\" style=\"left:12px;top:188px;width:296px;height:104px\"></div>");
+  box(24,144,58,18,"tiny muted",L("Carriers","载波"));
+  sbox(82,143,214,18,"small head right",tmp);
+  /* Live Sparkline card with HOME_DASH circular Material speed badges */
+  add("<div class=\"box card\" style=\"left:12px;top:178px;width:296px;height:104px\"></div>");
   format_rate(d_rate,sizeof(d_rate),c->n?c->down[c->n-1]:h->kbps_down);
   format_rate(u_rate,sizeof(u_rate),c->n?c->up[c->n-1]:h->kbps_up);
-  snprintf(tmp,sizeof(tmp),"↓ %s  ↑ %s",d_rate,u_rate);
-  kv_row(196,L("Speed","实时速率"),tmp,"");
-  if(c->n)draw_speed_chart(24,222,272,60);
-  else box(28,240,264,20,"faint center",L("Collecting speed...","正在收集速率..."));
-  section(300,L("Network mode","网络制式"));
+  add("<div class=\"box arrow-dl\" style=\"left:24px;top:188px;width:20px;height:20px\">");
+  ico("down","4da6ff",3,3,14);add("</div>");
+  sbox(48,189,76,20,"head",d_rate);
+  add("<div class=\"box arrow-ul\" style=\"left:128px;top:188px;width:20px;height:20px\">");
+  ico("up","30d158",3,3,14);add("</div>");
+  sbox(152,189,76,20,"head good",u_rate);
+  if(c->n>=2){snprintf(tmp,sizeof(tmp),"%lluM",chart_scale(c)/1000);box(232,190,64,18,"tiny faint right",tmp);}
+  else if(c->n==1)draw_speed_chart(24,214,272,58);
+  else box(28,232,264,20,"faint center",L("Collecting speed...","正在收集速率..."));
+  section(290,L("Network mode","网络制式"));
   int is_sa=!strcmp(h->net_select,"Only_5G");
   int is_nsa=!strcmp(h->net_select,"LTE_AND_5G");
   int is_4g=!strcmp(h->net_select,"Only_LTE");
   int is_auto=!is_sa&&!is_nsa&&!is_4g;
-  /* One row of four, so the speed chart above and the IMEI row below both fit. */
-  linkbox(12,322,68,48,"net0",L("Auto","自动"),can,is_auto?CHOSEN:PLAIN);
-  linkbox(88,322,68,48,"net1","SA",can,is_sa?CHOSEN:PLAIN);
-  linkbox(164,322,68,48,"net2","NSA",can,is_nsa?CHOSEN:PLAIN);
-  linkbox(240,322,68,48,"net3","4G",can,is_4g?CHOSEN:PLAIN);
-  nav_row(12,378,296,48,"imei","IMEI / NV550",L("Guarded · explicit check","受保护 · 需手动检查"),"warn",1);
-  footer(434,40,pending&&pending_kind==JOB_TOOL?L("Switching the network mode...","正在切换网络制式..."):
-         L("Band and cell locking are in OpenUI.","锁频段与锁小区请在 OpenUI 中操作。"),pending?"warn":"muted");
+  seg_track(310,56);
+  seg_btn(16,314,72,48,"net0",L("Auto","自动"),can,is_auto);
+  seg_btn(88,314,72,48,"net1","SA",can,is_sa);
+  seg_btn(160,314,72,48,"net2","NSA",can,is_nsa);
+  seg_btn(232,314,72,48,"net3","4G",can,is_4g);
+  add("<div class=\"box card\" style=\"left:12px;top:376px;width:296px;height:52px\"></div>");
+  grp_icon_row(12,377,296,50,"imei","tool","shield","IMEI / NV550",L("Guarded · explicit check","受保护 · 需手动检查"),"warn",1);
+  footer(438,36,pending&&pending_kind==JOB_TOOL?L("Switching the network mode...","正在切换网络制式..."):
+         L("Band and cell locking are in OpenUI.","锁频段与锁小区请在 OpenUI 中操作。"),pending?"small warn":"small muted");
 }
-/* One USB mode to pick: name (and "now" on the active one), what it is for, a radio mark.
- * Picking only marks it; Apply sends the switch. */
+/* One USB mode to pick inside a grouped card. */
 static void usb_mode_row(int i, int y, int cur, int pick, int can) {
   static const char *const names[]={"RNDIS","ECM"};
   const char *about[]={L("Windows built-in · boot default","Windows 免驱 · 开机默认"),
-                       L("Mac/Linux/Win10+ built-in · for Mac","Mac/Linux/Win10+ 免驱 · Mac 用这个")};
+                       L("Mac / Linux / Win10+ built-in","Mac / Linux / Win10+ 免驱")};
   char id[8],title[48];snprintf(id,sizeof(id),"usb%d",i);
   snprintf(title,sizeof(title),"%s%s",names[i],i==cur?L(" · now"," · 当前"):"");
-  add("<a id=\"%s\" href=\"act:%s\" class=\"box row%s\" style=\"left:12px;top:%dpx;width:296px;height:54px\">",id,can?id:"none",!can?" off":i==pick?" current":"",y);
-  add("<div class=\"name\" style=\"top:5px;right:44px\">");escaped(title);
-  add("</div><div class=\"sub\" style=\"top:28px;right:44px\">");shortened(about[i],240,16);add("</div>");
-  add("<div class=\"box\" style=\"left:262px;top:17px;width:16px;height:16px;border-radius:10px;border:2px solid %s\"></div>",i==pick?"#4cc97a":"#5a6270");
-  if(i==pick)add("<div class=\"box\" style=\"left:267px;top:22px;width:10px;height:10px;border-radius:5px;background:#4cc97a\"></div>");
+  if(i==pick)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:46px\"></div>",y+4);
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:54px\">",id,can?id:"none",!can?" off":"",y);
+  mini_chip(14,13,28,i==pick?"tool":"sys","usb");
+  add("<div class=\"name\" style=\"left:52px;top:6px;right:44px\">");escaped(title);
+  add("</div><div class=\"sub\" style=\"left:52px;top:28px;right:44px\">");shortened(about[i],202,15);add("</div>");
+  add("<div class=\"box\" style=\"left:262px;top:17px;width:18px;height:18px;border-radius:99px;border:2px solid %s\"></div>",i==pick?"#30d158":"#5a6270");
+  if(i==pick)add("<div class=\"box\" style=\"left:269px;top:24px;width:8px;height:8px;border-radius:99px;background:#30d158\"></div>");
   add("</a>");
 }
 static void render_usb(void) {
@@ -1011,80 +1116,94 @@ static void render_usb(void) {
   int cur=usb_mode_index(h->usb_mode),pick=switching?usb_target:usb_draft>=0?usb_draft:cur;
   header(L("USB & TTL","USB 与 TTL"));
   snprintf(tmp,sizeof(tmp),L("USB mode · now %s","USB 模式 · 当前 %s"),h->usb_mode[0]?h->usb_mode:"--");
-  section(66,tmp);
-  for(int i=0;i<2;i++)usb_mode_row(i,88+i*58,cur,pick,can&&!switching);
-  linkbox(12,206,296,48,"usbapply",switching?L("Switching, about 10 s","正在切换，约 10 秒"):
+  section(60,tmp);
+  add("<div class=\"box card\" style=\"left:12px;top:82px;width:296px;height:112px\"></div>");
+  usb_mode_row(0,84,cur,pick,can&&!switching);
+  grp_sep(138);
+  usb_mode_row(1,139,cur,pick,can&&!switching);
+  linkbox(12,204,296,48,"usbapply",switching?L("Switching, about 10 s","正在切换，约 10 秒"):
           pending&&pending_kind==JOB_TOOL?L("Applying","正在应用"):L("Apply","应用"),
           can&&!switching&&pick>=0&&pick!=cur,PRIMARY);
   if(h->ttl_val)snprintf(tmp,sizeof(tmp),L("TTL for shared devices · %llu","共享设备的 TTL · %llu"),h->ttl_val);
   else snprintf(tmp,sizeof(tmp),"%s",L("TTL for shared devices · off","共享设备的 TTL · 关"));
-  section(258,tmp);
-  /* Presets are highlighted only against the applied value; while a custom value is being
-   * dialed the stepper box below carries the current choice instead. */
+  section(264,tmp);
   int sel=ttl_draft<0?(int)h->ttl_val:-1;
-  linkbox(12,280,52,48,"ttl0",L("Off","关"),can,sel==0?CHOSEN:PLAIN);
-  linkbox(73,280,52,48,"ttl64","64",can,sel==64?CHOSEN:PLAIN);
-  linkbox(134,280,52,48,"ttl65","65",can,sel==65?CHOSEN:PLAIN);
-  linkbox(195,280,52,48,"ttl117","117",can,sel==117?CHOSEN:PLAIN);
-  linkbox(256,280,52,48,"ttl128","128",can,sel==128?CHOSEN:PLAIN);
-  /* Custom value: -/+ nudge a draft, the middle box shows it, Set applies. */
+  seg_track(282,56);
+  seg_btn(16,286,56,48,"ttl0",L("Off","关"),can,sel==0);
+  seg_btn(74,286,56,48,"ttl64","64",can,sel==64);
+  seg_btn(132,286,56,48,"ttl65","65",can,sel==65);
+  seg_btn(190,286,56,48,"ttl117","117",can,sel==117);
+  seg_btn(248,286,56,48,"ttl128","128",can,sel==128);
   int shown=ttl_draft>0?ttl_draft:(int)h->ttl_val;
   char num[12];
   if(shown>0)snprintf(num,sizeof(num),"%d",shown);
   else snprintf(num,sizeof(num),"%s",L("Off","关"));
-  linkbox(12,334,52,48,"ttlm","−",can,PLAIN);
-  linkbox(72,334,78,48,"ttlval",num,can,CHOSEN);
-  linkbox(158,334,52,48,"ttlp","+",can,PLAIN);
-  linkbox(218,334,90,48,"ttlset",pending&&pending_kind==JOB_TOOL?L("Setting","应用中"):L("Set","设定"),
+  linkbox(12,348,52,48,"ttlm","−",can,PLAIN);
+  linkbox(72,348,78,48,"ttlval",num,can,CHOSEN);
+  linkbox(158,348,52,48,"ttlp","+",can,PLAIN);
+  linkbox(218,348,90,48,"ttlset",pending&&pending_kind==JOB_TOOL?L("Setting","应用中"):L("Set","设定"),
           can&&ttl_draft>0&&(unsigned long long)ttl_draft!=h->ttl_val,PRIMARY);
-  footer(390,80,switching?L("Switching the USB mode… USB drops for a few seconds, then reconnects with ADB.","正在切换 USB 模式… USB 会断开几秒，随后连同 ADB 一起恢复。"):
+  footer(404,70,switching?L("Switching the USB mode… USB drops for a few seconds, then reconnects with ADB.","正在切换 USB 模式… USB 会断开几秒，随后连同 ADB 一起恢复。"):
          pending&&pending_kind==JOB_TOOL?L("Applying… USB drops for a few seconds, then reconnects with ADB.","正在应用… USB 会断开几秒，随后连同 ADB 一起恢复。"):
          pick>=0&&pick!=cur?L("Apply switches the USB mode: USB drops for a few seconds and comes back with ADB. A reboot returns to RNDIS.","点「应用」切换：USB 断开几秒后恢复，ADB 保持可用。重启后回到 RNDIS。"):
-         L("Tap a preset, or dial a custom TTL with − / + and Set. A fixed TTL makes shared devices look like the router.","点预设，或用 − / + 调出自定义 TTL 再点「设定」。固定 TTL 可让共享设备看起来与本机相同。"),pending||switching?"warn":"muted");
+         L("Tap a preset, or dial a custom TTL with − / + and Set. A fixed TTL makes shared devices look like the router.","点预设，或用 − / + 调自定义 TTL 后点设定。固定 TTL 可让共享设备与本机一致。"),pending||switching?"small warn":"small muted");
 }
 static void render_power(void) {
   const struct toolbox_info *h=&data.toolbox;
   char tmp[128];
   int can=!blocked()&&h->has;
   header(L("Battery","电池与充电"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:104px\"></div>");
-  if(data.battery>=0&&data.temperature>-900)snprintf(tmp,sizeof(tmp),"%d%% · %.1f °C",data.battery,data.temperature/10.0);
-  else if(data.battery>=0)snprintf(tmp,sizeof(tmp),"%d%%",data.battery);
-  else snprintf(tmp,sizeof(tmp),"--");
-  kv_row(80,L("Level","电量"),tmp,data.battery<0?"":data.battery<=20?"bad":"good");
-  snprintf(tmp,sizeof(tmp),"%llu mV · %lld mA",h->batt_mv,h->batt_ma);
-  kv_row(102,L("Power","电压 / 电流"),tmp,"");
-  if(h->chg_limit_on)snprintf(tmp,sizeof(tmp),L("%llu%% · on at %llu%%","%llu%% 停 · %llu%% 复充"),h->chg_stop,h->chg_start);
-  else snprintf(tmp,sizeof(tmp),"%s",L("Charge to 100%","充满 100%"));
-  kv_row(124,L("Limit","充电上限"),tmp,"");
-  kv_row(146,L("Health","电池健康"),h->batt_health[0]?h->batt_health:"--","");
-  switch_row(12,188,296,60,"chg",h->chg_enabled?"chgoff":"chgon",L("Charging","充电"),
+  int low=data.battery>=0&&data.battery<=20&&data.charging!=1;
+  add("<div class=\"box %s\" style=\"left:12px;top:60px;width:296px;height:126px\"></div>",low?"hero-bad":"hero-good");
+  mini_chip(24,72,36,low?"bad":"power","battery");
+  if(data.battery>=0)snprintf(tmp,sizeof(tmp),"%d%%",data.battery);else snprintf(tmp,sizeof(tmp),"--%%");
+  box(70,71,114,36,"big",tmp);
+  status_pill(196,70,98,!strcmp(h->batt_health,"Good")?"good":"muted",h->batt_health[0]?h->batt_health:"--");
+  if(data.temperature>-900)snprintf(tmp,sizeof(tmp),"%.1f °C",data.temperature/10.0);else snprintf(tmp,sizeof(tmp),"-- °C");
+  box(196,95,98,18,"small muted right",tmp);
+  rect(24,119,272,1,"sep",NULL);
+  box(16,128,94,16,"tiny muted center",L("Voltage","电压"));
+  snprintf(tmp,sizeof(tmp),"%llu mV",h->batt_mv);
+  sbox(16,148,94,20,"head center",tmp);
+  rect(112,133,1,34,"kpi-sep",NULL);
+  box(114,128,92,16,"tiny muted center",L("Current","电流"));
+  snprintf(tmp,sizeof(tmp),"%lld mA",h->batt_ma);
+  sbox(114,148,92,20,"head center",tmp);
+  rect(208,133,1,34,"kpi-sep",NULL);
+  box(210,128,94,16,"tiny muted center",L("Limit","停充上限"));
+  if(h->chg_limit_on)snprintf(tmp,sizeof(tmp),"%llu%%",h->chg_stop);else snprintf(tmp,sizeof(tmp),"100%%");
+  sbox(210,148,94,20,"head accent center",tmp);
+  add("<div class=\"box card\" style=\"left:12px;top:196px;width:296px;height:60px\"></div>");
+  grp_icon_switch_row(198,56,"chg",h->chg_enabled?"chgoff":"chgon","power","bolt",L("Charging","充电"),
              h->chg_enabled?L("Allowed","允许充电"):L("Paused · runs from the charger","已暂停 · 由充电器直接供电"),h->chg_enabled,can);
-  section(262,L("Stop charging at","充到多少停止"));
+  section(268,L("Stop charging at","充到多少停止"));
   int lim = h->chg_limit_on ? (int)h->chg_stop : 100;
-  linkbox(12,286,68,52,"lim70","70%",can,lim==70?CHOSEN:PLAIN);
-  linkbox(88,286,68,52,"lim80","80%",can,lim==80?CHOSEN:PLAIN);
-  linkbox(164,286,68,52,"lim90","90%",can,lim==90?CHOSEN:PLAIN);
-  linkbox(240,286,68,52,"lim100","100%",can,lim>=100?CHOSEN:PLAIN);
-  footer(354,40,pending&&pending_kind==JOB_TOOL?L("Updating charging...","正在更新充电设置..."):
-         L("A limit of 80% keeps the battery cooler when always plugged in.","长期插电时，80% 上限可减少发热和电池损耗。"),pending?"warn":"muted");
+  seg_track(290,56);
+  seg_btn(16,294,72,48,"lim70","70%",can,lim==70);
+  seg_btn(88,294,72,48,"lim80","80%",can,lim==80);
+  seg_btn(160,294,72,48,"lim90","90%",can,lim==90);
+  seg_btn(232,294,72,48,"lim100","100%",can,lim>=100);
+  footer(360,48,pending&&pending_kind==JOB_TOOL?L("Updating charging...","正在更新充电设置..."):
+         L("A limit of 80% keeps the battery cooler when always plugged in.","长期插电时，80% 上限可减少发热和电池损耗。"),pending?"small warn":"small muted");
 }
 static void render_booster(void) {
   const struct toolbox_info *h=&data.toolbox;
   char tmp[128];
   header(L("Booster","加速清理"));
-  add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:138px\"></div>");
+  add("<div class=\"box hero-net\" style=\"left:12px;top:62px;width:296px;height:148px\"></div>");
   snprintf(tmp,sizeof(tmp),"%.1f%%",data.cpu);
-  stat_row(82,"CPU",tmp,data.cpu);
+  stat_row(74,"CPU",tmp,data.cpu);
   if(data.memory>=0)snprintf(tmp,sizeof(tmp),"%.1f%%",data.memory);else strcpy(tmp,"--");
-  stat_row(124,L("Memory","内存"),tmp,data.memory);
-  snprintf(tmp,sizeof(tmp),L("%llu running","%llu 个在运行"),h->bloat_cnt);
-  kv_row(172,L("Optional services","可选服务"),tmp,h->bloat_cnt?"warn":"good");
-  linkbox(12,222,296,56,"killbloat",L("Stop optional services","停止可选服务"),!blocked(),PRIMARY);
-  linkbox(12,288,296,56,"dropcache",L("Free cached memory","释放内存缓存"),!blocked(),PLAIN);
-  linkbox(12,354,296,52,"stock",L("Return to the stock UI","返回原厂界面"),1,PLAIN);
+  stat_row(118,L("Memory","内存"),tmp,data.memory);
+  rect(24,164,272,1,"sep",NULL);
+  box(26,176,154,20,"muted",L("Optional services","可选服务"));
+  snprintf(tmp,sizeof(tmp),L("%llu running","%llu 个运行"),h->bloat_cnt);
+  status_pill(200,175,94,h->bloat_cnt?"warn":"good",tmp);
+  linkbox(12,224,296,52,"killbloat",L("Stop optional services","停止可选服务"),!blocked(),PRIMARY);
+  linkbox(12,288,296,52,"dropcache",L("Free cached memory","释放内存缓存"),!blocked(),PLAIN);
+  linkbox(12,352,296,52,"stock",L("Return to the stock UI","返回原厂界面"),1,PLAIN);
   footer(418,40,pending&&pending_kind==JOB_TOOL?L("Freeing resources...","正在清理..."):
-         L("Stops vendor services the router does not need.","停止路由器用不到的厂商服务。"),pending?"warn":"muted");
+         L("Stops vendor services the router does not need.","停止路由器用不到的厂商服务。"),pending?"small warn":"small muted");
 }
 static void render_confirm(void) {
   if(confirm_what==CF_KICK) {
@@ -1214,14 +1333,14 @@ static void render_power_dialog(void) {
   rect(0,0,W,H,"shade",NULL);
   int off=power_choice==2;
   if(dialog==DLG_POWER) {
-    add("<div class=\"box card\" style=\"left:12px;top:72px;width:296px;height:356px\"></div>");
-    box(28,88,264,32,"title",L("Power","电源"));
-    if(power_error[0])box(28,124,264,40,"wrap bad",power_error);
-    else box(28,124,264,40,"wrap muted",L("Shutting down or restarting goes through the stock UI.","关机和重启会先回到原厂界面。"));
-    linkbox(24,172,272,56,"poff",L("Shut down","关机"),1,DANGER);
-    linkbox(24,236,272,56,"preboot",L("Restart","重启"),1,DANGER);
-    linkbox(24,300,272,52,"stock",L("Return to the stock UI","返回原厂界面"),1,PLAIN);
-    linkbox(24,360,272,52,"dismiss",L("Cancel","取消"),1,PLAIN);
+    add("<div class=\"box card\" style=\"left:12px;top:64px;width:296px;height:366px\"></div>");
+    box(28,82,264,30,"title",L("Power","电源"));
+    if(power_error[0])box(28,118,264,40,"wrap small bad",power_error);
+    else box(28,118,264,40,"wrap small muted",L("Shutting down or restarting goes through the stock UI.","关机和重启会先回到原厂界面。"));
+    linkbox(24,168,272,52,"poff",L("Shut down","关机"),1,DANGER);
+    linkbox(24,232,272,52,"preboot",L("Restart","重启"),1,DANGER);
+    linkbox(24,296,272,50,"stock",L("Return to the stock UI","返回原厂界面"),1,PLAIN);
+    linkbox(24,358,272,50,"dismiss",L("Cancel","取消"),1,PLAIN);
   } else if(dialog==DLG_POWER_CONFIRM) {
     add("<div class=\"box card\" style=\"left:12px;top:112px;width:296px;height:244px\"></div>");
     box(28,128,264,32,"title",off?L("Shut down?","关机？"):L("Restart the device?","重启设备？"));

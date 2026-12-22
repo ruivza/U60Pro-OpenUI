@@ -83,7 +83,7 @@ static int digit_id(const char *a, char c, char max) { return a[0]==c&&a[1]>='0'
 /* The power menu: a long press opens it over any page or dialog, but never twice while
  * the device is already going down. */
 static void power_menu(void) {
-  if(dialog==DLG_POWERING)return;
+  if(pin_locked||dialog==DLG_POWERING)return;
   relay_editor_clear();relay_view=RV_STATUS;imei_clear();
   dialog=DLG_POWER;power_error[0]=0;need_draw=1;
 }
@@ -146,6 +146,56 @@ static void dialog_tap(const char *a) {
   } else if(!strcmp(a,"back"))dialog=0;
 }
 #include "imei_actions.h"
+static void swipe_horiz(int dir) {
+  if (pin_locked || dialog || dirty) return;
+  if (dir < 0) {
+    if (page == HOME_DASH) { menu_slide = 0; go(MENU); }
+    else if (page == MENU && menu_slide == 0 && menu_total_tiles() > 8) { menu_slide = 1; need_draw = 1; }
+  } else if (dir > 0) {
+    if (page == MENU && menu_slide > 0) { menu_slide = 0; need_draw = 1; }
+    else if (page == MENU) { go(HOME_DASH); }
+  }
+}
+static void pin_tap(const char *a) {
+  if (pin_lockout_remaining_s() > 0) return;
+  if (!strcmp(a, "pkclr")) {
+    pin_len = 0; relay_wipe(pin_buf, sizeof(pin_buf)); pin_msg[0] = 0; return;
+  }
+  if (!strcmp(a, "pkdel")) {
+    if (pin_len > 0) pin_buf[--pin_len] = 0;
+    pin_msg[0] = 0;
+    return;
+  }
+  if (!strncmp(a, "pk", 2) && a[2] >= '0' && a[2] <= '9' && !a[3]) {
+    if (pin_len >= 4) return;
+    pin_buf[pin_len++] = a[2];
+    pin_buf[pin_len] = 0;
+    pin_msg[0] = 0;
+    if (pin_len == 4) {
+      char req[32], reply[128] = "";
+      snprintf(req, sizeof(req), "pin verify %s\n", pin_buf);
+      int rc = exchange(req, reply, sizeof(reply));
+      relay_wipe(req, sizeof(req));
+      relay_wipe(pin_buf, sizeof(pin_buf));
+      pin_len = 0;
+      if (rc == 0 && !strncmp(reply, "OK", 2)) {
+        pin_locked = 0;
+        pin_msg[0] = 0;
+        pin_lockout_until_ms = 0;
+      } else if (rc == 0 && !strncmp(reply, "ERR Wrong ", 10)) {
+        int rem = atoi(reply + 10);
+        snprintf(pin_msg, sizeof(pin_msg), L("Wrong PIN (%d left)", "PIN 错误，还可尝试 %d 次"), rem > 0 ? rem : 1);
+      } else if (rc == 0 && !strncmp(reply, "ERR Locked ", 11)) {
+        unsigned long long secs = strtoull(reply + 11, NULL, 10);
+        if (secs < 1) secs = 300;
+        pin_lockout_until_ms = monotonic_ms() + (long long)secs * 1000;
+        pin_msg[0] = 0;
+      } else {
+        snprintf(pin_msg, sizeof(pin_msg), "%s", L("Agent did not answer", "验证失败，请重试"));
+      }
+    }
+  }
+}
 static void tap(int x,int y) {
   char action[96];
   snprintf(action,sizeof(action),"%s",html_view_click((float)x,(float)y));
@@ -153,7 +203,30 @@ static void tap(int x,int y) {
   const char *a=action+4;
   if(!strcmp(a,"none"))return;
   need_draw=1;
+  if(pin_locked){pin_tap(a);return;}
   if(dialog){dialog_tap(a);return;}
+  if(!strcmp(a,"lockbtn")) {
+    if(data.pin_lock.has && data.pin_lock.enabled) {
+      char reply[64]="";
+      if(exchange("pin lock\n",reply,sizeof(reply))==0 && !strncmp(reply,"OK",2)) {
+        pin_locked=1; pin_len=0; relay_wipe(pin_buf,sizeof(pin_buf)); pin_msg[0]=0;
+      }
+    }
+    return;
+  }
+  if(!strcmp(a,"gopage")){menu_slide=0;go(MENU);return;}
+  if(!strcmp(a,"gohome")){go(HOME_DASH);return;}
+  if(!strcmp(a,"mslide")){menu_slide=(menu_slide==0&&menu_total_tiles()>8)?1:0;return;}
+  if(!strcmp(a,"dashproxy")) {
+    int to=reachable(PROXY)?PROXY:reachable(CLASH)?CLASH:reachable(WG)?WG:-1;
+    if(to>=0)go(to);
+    return;
+  }
+  if(!strcmp(a,"dashwifi")) {
+    int to=reachable(WIFI_PAGE)?WIFI_PAGE:reachable(OVERVIEW)?OVERVIEW:-1;
+    if(to>=0)go(to);
+    return;
+  }
   if(!strcmp(a,"stock")) { imei_clear();relay_editor_clear();quitting=1;return; }
   if(imei_tap(a))return;
   if(!strcmp(a,"imei")&&page==SIGNAL_PAGE){go(IMEI_PAGE);return;}

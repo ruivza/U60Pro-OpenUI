@@ -89,6 +89,8 @@ struct snapshot {
   int nwsta, nwblk;
   struct admin_info admin;
   struct imei_info imei;
+  struct pin_lock_info pin_lock;
+  struct doh_info doh;
   char failure[97]; /* the agent's message for failed_job */
   struct row rows[MAX_ROWS];
 };
@@ -99,15 +101,18 @@ static int screen_awake = 1;
 #endif
 /* Menu features first (their numbers are the settings record's page bits), then pages
  * reached from them. */
-enum { WG, DEVICES, MENU, PROFILES, OVERVIEW, PROXY, CLASH, ESIM, UPLINK, WIFI_PAGE, SIGNAL_PAGE, USB_PAGE, POWER_PAGE, BOOSTER_PAGE, TAILSCALE, NODES, GROUP, SUBS, CORE, DIAG, CFOPT, IMEI_PAGE };
+enum { WG, DEVICES, MENU, PROFILES, OVERVIEW, PROXY, CLASH, ESIM, UPLINK, WIFI_PAGE, SIGNAL_PAGE, USB_PAGE, POWER_PAGE, BOOSTER_PAGE, TAILSCALE, NODES, GROUP, SUBS, CORE, DIAG, CFOPT, IMEI_PAGE, HOME_DASH };
 #define LEGACY_PAGES 27  /* features of a C record: WireGuard, devices, profiles, overview */
 #define MENU_PAGES 123   /* features of a V record: the above plus proxy and Clash */
 #define ESIM_MENU_PAGES 251 /* features of a W record: the above plus eSIM */
 #define UPLINK_MENU_PAGES 507 /* features of a Y record: the above plus the Wi-Fi uplink */
 #define TAILSCALE_MENU_PAGES 32763
 #define TOOLBOX_MENU_PAGES 16379 /* features of a Z record: the above plus Pocket OS toolbox pages */
-static int page = MENU, offset, dialog, dirty, quitting, need_draw = 1,
-                                                  return_after_save;
+static int page = MENU, menu_slide, offset, dialog, dirty, quitting, need_draw = 1,
+                                                   return_after_save;
+static int pin_locked, pin_len;
+static char pin_buf[5], pin_msg[64];
+static long long pin_lockout_until_ms;
 static unsigned long long settings_revision;
 /* Until the first record: overview, proxy, WireGuard and Clash. */
 static int settings_idle = 120, settings_brightness = 128, settings_home = MENU, settings_menu = 113;
@@ -117,7 +122,15 @@ static int settings_zh = 1;
  * the stock UI (also with older agents, whose W records end at the language). */
 static int settings_sleep = 0;
 #define L(en, zh) (settings_zh ? (zh) : (en))
-static int visible_page(int p) { return p == MENU || (p <= TAILSCALE && (settings_menu & (1 << p))); }
+static int visible_page(int p) { return p == HOME_DASH || p == MENU || (p <= TAILSCALE && (settings_menu & (1 << p))); }
+static int menu_visible_count(void) {
+  static const int all[14] = {OVERVIEW,UPLINK,PROXY,WG,CLASH,ESIM,WIFI_PAGE,SIGNAL_PAGE,USB_PAGE,POWER_PAGE,BOOSTER_PAGE,TAILSCALE,PROFILES,DEVICES};
+  int c = 0;
+  for (int i = 0; i < 14; i++) if (visible_page(all[i])) c++;
+  return c;
+}
+static int menu_total_tiles(void) { return menu_visible_count() + 1; }
+static int menu_total_slides(void) { return menu_total_tiles() > 8 ? 3 : 2; }
 /* Saved profiles and device routing belong to WireGuard; node, subscription and core
  * pages to Clash; diagnostics to Clash and Proxy; the Wi-Fi uplink also to Overview,
  * which shows it when the agent reports one. */
@@ -167,6 +180,12 @@ static long long monotonic_ms(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static unsigned long long pin_lockout_remaining_s(void) {
+  long long now = monotonic_ms();
+  if (pin_lockout_until_ms > now)
+    return (unsigned long long)((pin_lockout_until_ms - now + 999) / 1000);
+  return 0;
 }
 /* How long a job's outcome may take: a switch can wait minutes for a backend's lock and
  * start, a download or core restart too; a node choice, delay test (20 s at most) or
@@ -345,7 +364,7 @@ static int parse_snapshot(char *buf, struct snapshot *out) {
     else if (!strncmp(line,"I1",2)) {
       if(imei_seen++ || !parse_imei(line,&s.imei))imei_bad=1;
     }
-    else if (line[0] && strchr("ABKkUMXxEQqRHGTthLlwIi", line[0]) && line[1] == '\t') {
+    else if (line[0] && strchr("ABKkUMXxEQqRHGTthLlwIipd", line[0]) && line[1] == '\t') {
       char *f[48]; /* H has 41 fields */
       int n = split_tabs(line, f, 48);
       switch (f[0][0]) {
@@ -371,6 +390,8 @@ static int parse_snapshot(char *buf, struct snapshot *out) {
       case 'G': parse_speed_chart(f, n, &s.chart); break;
       case 'I': if (s.nwsta < 16 && parse_wifi_sta(f, n, &s.wsta[s.nwsta])) s.nwsta++; break;
       case 'i': if (s.nwblk < 32 && parse_wifi_blocked(f, n, &s.wblk[s.nwblk])) s.nwblk++; break;
+      case 'p': parse_pin_lock(f, n, &s.pin_lock); break;
+      case 'd': parse_doh(f, n, &s.doh); break;
       }
     }
     else if (line[0] == 'O')
@@ -621,9 +642,30 @@ static void track_status(int changed) {
   int relay_total=relay_view==RV_SCAN?data.relay.nw:data.relay.ns;
   if(relay_offset>=relay_total)relay_offset=relay_total?(relay_total-1)/4*4:0;
   if (changed == 2) {
+#ifndef SCREEN_PREVIEW
+    page = settings_home == MENU ? HOME_DASH : settings_home;
+#else
     page = settings_home;
+#endif
     if (page == DEVICES) enter_devices();
     else refresh_page();
+  }
+  if (menu_visible_count() <= 8) menu_slide = 0;
+  if (data.pin_lock.has) {
+    if (!data.pin_lock.enabled) {
+      pin_locked = 0; pin_len = 0; relay_wipe(pin_buf, sizeof(pin_buf));
+      pin_msg[0] = 0; pin_lockout_until_ms = 0;
+    } else {
+      pin_locked = data.pin_lock.locked;
+      if (!pin_locked) {
+        pin_len = 0; relay_wipe(pin_buf, sizeof(pin_buf));
+        pin_msg[0] = 0; pin_lockout_until_ms = 0;
+      } else if (data.pin_lock.lockout_secs > 0) {
+        pin_lockout_until_ms = monotonic_ms() + (long long)data.pin_lock.lockout_secs * 1000;
+      } else {
+        pin_lockout_until_ms = 0;
+      }
+    }
   }
   if (page == DEVICES && !dirty && !pending && !dialog) {
     draft = data;
@@ -894,7 +936,7 @@ static int restore(void) {
 struct input_touch {
   int fd, slot, id[2], x, y, xok, yok;
   struct input_absinfo ax, ay;
-  int down, sx, sy, moved, multi, dropped, suppress, wait_clean, resync_failed;
+  int down, sx, sy, lx, ly, moved, multi, dropped, suppress, wait_clean, resync_failed;
 };
 /* MT-B axes are state, not per-contact fields: the input core can omit an
  * unchanged X or Y even after a new tracking ID. Query slot zero on open/resync
@@ -995,15 +1037,26 @@ static int input_event(struct input_touch *t, struct input_event *e) {
       t->down = 1;
       t->sx = x;
       t->sy = y;
+      t->lx = x;
+      t->ly = y;
       t->moved = 0;
       t->multi = t->id[1] >= 0;
     }
+    t->lx = x;
+    t->ly = y;
     if (!screen_awake || t->suppress) t->multi = 1;
     if (abs(x - t->sx) > 12 || abs(y - t->sy) > 12)
       t->moved = 1;
   } else if (t->down && t->id[0] < 0) {
-    if (screen_awake && !t->suppress && !t->multi && !t->moved)
-      tap(t->sx, t->sy);
+    if (screen_awake && !t->suppress && !t->multi) {
+      if (!t->moved) {
+        tap(t->sx, t->sy);
+      } else {
+        int dx = t->lx - t->sx, dy = t->ly - t->sy;
+        if (abs(dx) >= 48 && abs(dx) > abs(dy) * 2)
+          swipe_horiz(dx > 0 ? 1 : -1);
+      }
+    }
     t->down = 0;
     return 1;
   }
@@ -1017,7 +1070,12 @@ static int input_self_test(void) {
   struct drm_buf frame = {.pitch = W * 2, .map = calloc(W * H, 2)};
   assert(frame.map);
   page = MENU;
+  menu_slide = menu_total_tiles() > 8 ? 1 : 0;
   render(&frame);
+  int sx = 0, sy = 0, sw = 0, sh = 0;
+  assert(html_view_rect("#stock", &sx, &sy, &sw, &sh));
+  int tx = sx + sw / 2, ty = sy + sh / 2;
+  rotate_point(&tx, &ty);
   int x = 0, y = 0;
   rotate_point(&x, &y);
   assert(x == 319 && y == 479);
@@ -1030,10 +1088,9 @@ static int input_self_test(void) {
   const struct input_event events[] = {
       {.type = EV_ABS, .code = ABS_MT_SLOT, .value = 0},
       {.type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = 1},
-      /* The panel is mounted upside down: this is (68, 450) on screen, the middle of
-       * the home screen's Stock UI button in its bottom bar. */
-      {.type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 251},
-      {.type = EV_ABS, .code = ABS_MT_POSITION_Y, .value = 29},
+      /* The panel is mounted upside down: tap the centre of the Stock UI menu tile. */
+      {.type = EV_ABS, .code = ABS_MT_POSITION_X, .value = tx},
+      {.type = EV_ABS, .code = ABS_MT_POSITION_Y, .value = ty},
       {.type = EV_SYN, .code = SYN_REPORT},
       {.type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = -1},
       {.type = EV_SYN, .code = SYN_REPORT}};
@@ -1114,6 +1171,25 @@ static int input_self_test(void) {
     input_event(&t, &e);
   }
   assert(!quitting);
+  /* The horizontal drag above swiped from MENU back to HOME_DASH; swipe left to return to MENU. */
+  assert(page == HOME_DASH);
+  {
+    const struct input_event swipe_left[] = {
+      {.type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = 9},
+      {.type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 80},
+      {.type = EV_ABS, .code = ABS_MT_POSITION_Y, .value = 240},
+      {.type = EV_SYN, .code = SYN_REPORT},
+      {.type = EV_ABS, .code = ABS_MT_POSITION_X, .value = 240},
+      {.type = EV_SYN, .code = SYN_REPORT},
+      {.type = EV_ABS, .code = ABS_MT_TRACKING_ID, .value = -1},
+      {.type = EV_SYN, .code = SYN_REPORT}
+    };
+    for (size_t i = 0; i < sizeof(swipe_left) / sizeof(swipe_left[0]); i++) {
+      struct input_event e = swipe_left[i];
+      input_event(&t, &e);
+    }
+    assert(page == MENU);
+  }
   /* A second contact still suppresses a tap, including with cached axes. */
   struct input_event second={.type=EV_ABS,.code=ABS_MT_SLOT,.value=1};input_event(&t,&second);
   second=(struct input_event){.type=EV_ABS,.code=ABS_MT_TRACKING_ID,.value=3};input_event(&t,&second);
@@ -1158,7 +1234,8 @@ static int input_self_test(void) {
   return 0;
 }
 static int panel(int heartbeat, int idle_seconds) {
-  page = MENU;
+  page = HOME_DASH;
+  menu_slide = 0;
   struct qpic_ctx drm;
   struct input_touch input;
   int result = 1;
@@ -1181,12 +1258,29 @@ static int panel(int heartbeat, int idle_seconds) {
   if (on_level <= 0) on_level = 128;
   screen_awake = 1;
   long long started = monotonic_ms();
-  long long last = monotonic_ms(), next = 0, beat = 0, contact = last, charge_at = 0;
+  long long last = monotonic_ms(), next = 0, beat = 0, contact = last, charge_at = 0, lock_tick_at = 0;
   int first = 1, settling = 0;
   long long settle_at = 0;
   char reply[49152];
   while (!g_stop && !quitting) {
     long long now = monotonic_ms();
+    /* Auto-lock DevUI when PIN protection is enabled and touch idle exceeds timeout. */
+    if (data.pin_lock.has && data.pin_lock.enabled && !pin_locked &&
+        data.pin_lock.timeout_secs > 0 &&
+        now - last >= (long long)data.pin_lock.timeout_secs * 1000) {
+      char lr[32];
+      if (exchange("pin lock\n", lr, sizeof(lr)) == 0 && !strncmp(lr, "OK", 2)) {
+        pin_locked = 1;
+        pin_len = 0;
+        relay_wipe(pin_buf, sizeof(pin_buf));
+        pin_msg[0] = 0;
+        need_draw = 1;
+      }
+    }
+    if (pin_locked && pin_lockout_remaining_s() > 0 && screen_awake && now >= lock_tick_at) {
+      lock_tick_at = now + 1000;
+      need_draw = 1;
+    }
     /* Idle: back to the stock UI, or with the owner's choice the screen goes dark and DevUI
      * stays. An explicit --supervise time, as the recovery check uses, always ends. */
     if (now - last >= (long long)(idle_seconds ? idle_seconds : settings_idle) * 1000) {
@@ -1889,8 +1983,8 @@ static void esim_tests(struct drm_buf *b,const char *dir) {
   assert(!settings_sleep);
   char sleep_w[]="V 44 90 200 2 80 zh\nW 44 90 200 2 208 zh 1\n.\n",bad_sleep[]="V 45 90 200 2 80 zh\nW 45 90 200 2 208 zh 2\n.\n";
   assert(parse_snapshot(sleep_w,&prefs)&&update_settings(&prefs)&&settings_sleep&&settings_zh&&settings_menu==208);
-  page=MENU;capture(b,dir,"menu-sleep");assert(strstr(html,"空闲 90 秒后熄屏"));
-  settings_zh=0;capture(b,dir,"en-menu-sleep");assert(strstr(html,"Sleeps after 90 s idle"));settings_zh=1;
+  page=MENU;capture(b,dir,"menu-sleep");assert(settings_sleep&&strstr(html,"原厂界面"));
+  settings_zh=0;capture(b,dir,"en-menu-sleep");assert(settings_sleep&&strstr(html,"Stock UI"));settings_zh=1;
   assert(parse_snapshot(bad_sleep,&prefs)&&update_settings(&prefs)&&!settings_sleep&&settings_menu==80);
   settings_zh=1;settings_menu=208;
   page=MENU;capture_both(b,dir,"menu-esim");assert(strstr(html,"act:esim")&&strstr(html,"Hong Kong"));
@@ -2181,7 +2275,7 @@ static void toolbox_tests(struct drm_buf *b, const char *dir) {
     snprintf(g,sizeof(g),"G\t2\t%s\t%s",down,up);
     n=split_tabs(g,f,8);parse_speed_chart(f,n,&data.chart);
     assert(data.chart.n==45&&data.chart.step==2&&data.chart.down[29]==319000&&chart_scale(&data.chart)==500000);
-    build_html();assert(strstr(html,">500M<")&&strstr(html,"↓ 60.0M")&&!strstr(html,"正在收集速率")&&!strstr(html,"Collecting speed"));
+    build_html();assert(strstr(html,">500M<")&&strstr(html,"icon:down")&&strstr(html,"60.0M")&&!strstr(html,"正在收集速率")&&!strstr(html,"Collecting speed"));
     capture_both(b,dir,"toolbox-signal-chart");
   }
   press_id(b,"net1");expect_request("tool net_mode Only_5G\n");reset_job();
@@ -2241,8 +2335,9 @@ static void toolbox_tests(struct drm_buf *b, const char *dir) {
   stub_job=NULL;press_id(b,"preboot");press_id(b,"confirm");assert(dialog==DLG_POWER&&strstr(power_error,"没有响应"));stub_job="OK 1\n";
   press_id(b,"stock");assert(quitting);quitting=0;dialog=0;power_error[0]=0;data.stamp=(unsigned long long)time(NULL);page=MENU;reset_job();
   /* An unchanged page is not laid out or drawn again; a change on it, or a forced frame, is. */
-  drawn_valid=0;page=MENU;assert(render_changed(b,0)&&!render_changed(b,0));
+  drawn_valid=0;page=HOME_DASH;assert(render_changed(b,0)&&!render_changed(b,0));
   data.toolbox.kbps_down+=1000;assert(render_changed(b,0)&&!render_changed(b,0)&&render_changed(b,1));
+  page=MENU;
   puts("PASS toolbox grid, Wi-Fi, signal, USB & TTL, battery and booster pages (zh/en); power menu, confirmation, wait and refusals; unchanged pages are not redrawn");
 }
 /* --replay <status stream> <page>…: how often a recorded stream of agent status replies
@@ -2379,9 +2474,9 @@ int main(int argc, char **argv) {
    assert(parse_snapshot(o6,&c)&&c.charging==1&&c.battery==9);assert(parse_snapshot(o5,&c)&&!c.charging);}
   data.charging=1;charge_frame=0;capture(&b,argv[1],"battery-charging");
   assert(strstr(html,"⚡充电中")&&!strstr(html,"12%⚡")&&!strstr(html,"background:#f06a6a;border-radius")&&!strstr(html,"background:#2f8a55;border-radius"));
-  {char frame0[16384];snprintf(frame0,sizeof(frame0),"%s",html);
+  {char frame0[sizeof(html)];snprintf(frame0,sizeof(frame0),"%s",html);
    charge_frame=2;render(&b);assert(strstr(html,"background:#2f8a55;border-radius")&&strcmp(frame0,html));}
-  page=MENU;charge_frame=3;capture(&b,argv[1],"menu-charging");assert(strstr(html,"12%⚡")&&strstr(html,"background:#2f8a55;border-radius"));
+  page=MENU;charge_frame=3;capture(&b,argv[1],"menu-charging");assert(strstr(html,"badge-ok")&&strstr(html,"icon:bolt")&&strstr(html,"12%"));
   data.battery=100;data.charging=2;page=OVERVIEW;capture_both(&b,argv[1],"battery-full");render(&b);assert(strstr(html,"⚡已充满")&&!strstr(html,"background:#2f8a55;border-radius"));
   data.charging=0;charge_frame=0;
   data.battery=-1;capture(&b,argv[1],"battery-unknown");assert(strstr(html,"--%"));
@@ -2412,6 +2507,84 @@ int main(int argc, char **argv) {
   usblan_tests(&b,argv[1]);
   wifi_tests(&b,argv[1]);
   imei_tests(&b,argv[1]);
+  /* Fluid 3-page swipeable DevUI + 4-digit PIN lock + security lockout tests. */
+  {
+    char text[4096];
+    unsigned long long now = (unsigned long long)time(NULL);
+    snprintf(text, sizeof(text),
+      "S 7 1 1 1 0 %llu 134217728 25165824 1 %llu\n"
+      "O 86 380 223200 42.0 18.0 1\n"
+      "B\tclash\t0\t7\t1\t-\t0\t12\t1\t-\t0\n"
+      "K\t12\t1\t1\t1\trule\t7200\t24576\t1\t1\tv1.19.14\t-\n"
+      "H\t-62\t-82\t-9\t24\t5G SA\tN78\tOnly_5G\tB1\tN78\t214\t428600\t64200\t18\t42\t38000\t0\t1\t1\t3\tU60Pro-5G\trndis\t0\t0\t1\t1\t80\t80\t70\t4180\t200\tGood\t1\t2\trndis0\t100\t100\t19\t19\tTelstra\t1\n"
+      "d\t1\t0\t1\n"
+      "p\t1\t0\t60\t1\t0\t0\t2\n"
+      "Z 51 90 200 2 16379 zh 1\nJ 0 6 6 0 6\n.\n", now - 5, now);
+    struct snapshot s;
+    assert(parse_snapshot(text, &s) && s.pin_lock.has && s.pin_lock.enabled && !s.pin_lock.locked && s.doh.has && s.doh.local_on);
+    data = s;
+    assert(update_settings(&data));
+    /* Populate realistic 60s wavy speed curve for the Status Home sparkline. */
+    static const unsigned dl_wave[30] = {
+      165000, 192000, 240000, 295000, 272000, 250000, 285000, 345000, 380000, 360000,
+      330000, 395000, 445000, 420000, 390000, 435000, 495000, 520000, 485000, 460000,
+      490000, 540000, 515000, 470000, 445000, 465000, 495000, 460000, 440000, 428600
+    };
+    static const unsigned ul_wave[30] = {
+      42000, 45000, 51000, 48000, 55000, 58000, 52000, 60000, 66000, 62000,
+      58000, 64000, 70000, 68000, 61000, 65000, 72000, 69000, 64000, 60000,
+      63000, 68000, 66000, 62000, 59000, 64000, 67000, 65000, 63000, 64200
+    };
+    data.chart.n = 30; data.chart.step = 2;
+    for (int i = 0; i < 30; i++) {
+      data.chart.down[i] = dl_wave[i];
+      data.chart.up[i] = ul_wave[i];
+    }
+    pin_locked = 0; pin_len = 0; pin_msg[0] = 0; pin_lockout_until_ms = 0;
+    page = HOME_DASH; menu_slide = 0; dialog = 0;
+    assert(menu_total_slides() == 3);
+    capture_both(&b, argv[1], "devui-home-dash");
+    assert(strstr(html, "Telstra") && strstr(html, "DoH") && strstr(html, "act:gopage") && strstr(html, "act:lockbtn"));
+
+    /* Tap bottom swipe capsule -> Controls Page 1 (Slide 1), then next -> Page 2 (Slide 2). */
+    press_id(&b, "gopage");
+    assert(page == MENU && menu_slide == 0);
+    capture_both(&b, argv[1], "devui-controls-p1");
+    press_id(&b, "mslide");
+    assert(page == MENU && menu_slide == 1);
+    capture_both(&b, argv[1], "devui-controls-p2");
+    assert(strstr(html, "act:stock"));
+    /* Swipe right -> back to Slide 0 -> swipe right again -> back to HOME_DASH. */
+    swipe_horiz(1); assert(page == MENU && menu_slide == 0);
+    swipe_horiz(1); assert(page == HOME_DASH);
+
+    /* Lock button -> PIN keypad, enter 4 digits -> wrong PIN -> lockout -> remote Web unlock. */
+    stub_job = "OK\n";
+    press_id(&b, "lockbtn");
+    assert(pin_locked == 1 && !strcmp(test_request, "pin lock\n"));
+    /* Power menu and swipes are refused while locked. */
+    power_menu(); assert(dialog == 0);
+    swipe_horiz(-1); assert(page == HOME_DASH && pin_locked == 1);
+    /* Enter 2 digits to capture filled dots, then finish wrong 4-digit PIN. */
+    press_id(&b, "pk2"); press_id(&b, "pk5");
+    assert(pin_len == 2);
+    capture_both(&b, argv[1], "devui-pin-lock");
+    stub_job = "ERR Wrong 4\n";
+    press_id(&b, "pk8"); press_id(&b, "pk0");
+    assert(pin_locked == 1 && pin_len == 0 && !strcmp(test_request, "pin verify 2580\n"));
+    assert(strstr(pin_msg, "4"));
+    /* 5th failure triggers lockout countdown screen. */
+    stub_job = "ERR Locked 298\n";
+    press_id(&b, "pk0"); press_id(&b, "pk0"); press_id(&b, "pk0"); press_id(&b, "pk0");
+    assert(pin_locked == 1 && pin_lockout_remaining_s() >= 295);
+    capture_both(&b, argv[1], "devui-pin-lockout");
+    assert(!strstr(html, "act:stock"));
+    /* Remote unlock via status p record clears lockout immediately. */
+    data.pin_lock.locked = 0; data.pin_lock.lockout_secs = 0;
+    track_status(0);
+    assert(pin_locked == 0 && pin_lockout_remaining_s() == 0);
+    puts("PASS Fluid 3-page swipeable DevUI, live sparkline, 4-digit PIN lock and lockout tests");
+  }
   free(b.map);
   return 0;
 }

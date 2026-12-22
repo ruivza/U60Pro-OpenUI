@@ -1,30 +1,49 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useContext, useMemo, type ReactNode } from 'react'
+import { createContext, useContext, useMemo, useState, type ReactNode } from 'react'
 import { api } from '../data/api'
 import { usePoll, type PollResult } from '../data/poll'
 import type { HomeData } from '../types'
 import { N_, t, tm } from '../i18n'
 
-/**
- * The home poll is the app's heartbeat: one batched request that feeds the
- * Home screen, the Signal group, the Modem data tab and the global alert
- * banner. Those screens read it instead of re-fetching the same ubus data.
- *
- * `fast` is set for the groups that render live radio data; elsewhere the poll
- * only feeds the alert banner, so it idles. Changing the interval does not
- * restart the loop (see `usePoll`), so switching groups costs no extra request.
- */
+export interface SpeedSample {
+  rx: number
+  tx: number
+}
+
+const MAX_SPEED_SAMPLES = 24
 const HomeContext = createContext<PollResult<HomeData> | null>(null)
+const SpeedHistoryContext = createContext<SpeedSample[]>([])
 
 export function HomeProvider({ fast, children }: { fast: boolean; children: ReactNode }) {
   const poll = usePoll('home', api.home, fast ? 3000 : 15000)
-  return <HomeContext.Provider value={poll}>{children}</HomeContext.Provider>
+  const [tracked, setTracked] = useState<{ src: HomeData | null; samples: SpeedSample[] }>({
+    src: null,
+    samples: [],
+  })
+
+  if (poll.data && poll.data !== tracked.src && poll.data.speed) {
+    const next = [...tracked.samples, { rx: poll.data.speed.rx_bps, tx: poll.data.speed.tx_bps }]
+    setTracked({
+      src: poll.data,
+      samples: next.length > MAX_SPEED_SAMPLES ? next.slice(next.length - MAX_SPEED_SAMPLES) : next,
+    })
+  }
+
+  return (
+    <HomeContext.Provider value={poll}>
+      <SpeedHistoryContext.Provider value={tracked.samples}>{children}</SpeedHistoryContext.Provider>
+    </HomeContext.Provider>
+  )
 }
 
 export function useHome(): PollResult<HomeData> {
   const ctx = useContext(HomeContext)
   if (!ctx) throw new Error('useHome outside HomeProvider') // i18n-ignore: programming error
   return ctx
+}
+
+export function useSpeedHistory(): SpeedSample[] {
+  return useContext(SpeedHistoryContext)
 }
 
 // ── Alerts derived from the home poll (no extra requests) ─────────────────────

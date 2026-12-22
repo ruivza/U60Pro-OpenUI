@@ -90,7 +90,7 @@ static int relay_keyboard_tap(const char *a) {
     /* Cancel never restores a password into memory: keeping an existing saved secret
      * is explicit on the form. Cancelling an SSID field restores its prior bytes. */
     relay_wipe(relay_input(),relay_input_limit()+1);
-    if(relay_edit.key==RK_SSID)snprintf(relay_edit.ssid,sizeof(relay_edit.ssid),"%s",relay_edit.before);
+    if(relay_edit.key==RK_SSID)snprintf(relay_edit.ssid,sizeof(relay_edit.ssid),"%.32s",relay_edit.before);
     else relay_edit.keep=relay_edit.saved&&relay_edit.has_secret&&relay_edit.security==relay_edit.original_security;
     relay_wipe(relay_edit.before,sizeof(relay_edit.before));relay_edit.show=0;relay_view=RV_EDIT;
   }

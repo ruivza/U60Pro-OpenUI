@@ -8,5 +8,7 @@ extern int html_view_text_width_px(const char *, int);
 extern void html_view_target_begin(uint16_t *, int);
 extern void html_view_target_end(void);
 extern void html_view_fill_rect(int, int, int, int, int, int, int, int);
+extern void html_view_fill_round_rect(int, int, int, int, int, int, int, int, int);
+extern void html_view_sparkline(int, int, int, int, const unsigned *, const unsigned *, int);
 extern void html_view_draw_text_px(int, int, const char *, int, int, int, int, int, int);
 extern void html_view_text_bounds_px(const char *, int, int *, int *, int *, int *);

@@ -69,7 +69,13 @@ static void linkbox(int x, int y, int w, int h, const char *id, const char *labe
 static void open_row(int x, int y, int w, int h, const char *id, int enabled, const char *extra) {
   add("<a id=\"%s\" href=\"act:%s\" class=\"box row %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",id,enabled?id:"none",enabled?extra:"off",x,y,w,h);
 }
-static void chevron(int h) { add("<div class=\"chev\" style=\"line-height:%dpx\">&#8250;</div>",h-2); }
+static void ico(const char *name, const char *hex, int x, int y, int sz) {
+  add("<img src=\"icon:%s?c=%s\" class=\"box\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",
+      name, hex, x, y, sz, sz);
+}
+static void chevron(int h) {
+  add("<img src=\"icon:chev_r?c=5c657a\" class=\"box\" style=\"right:10px;top:%dpx;width:16px;height:16px\">", (h - 16) / 2);
+}
 static void nav_row(int x, int y, int w, int h, const char *id, const char *title, const char *detail, const char *detail_cls, int enabled) {
   /* Rows under 52 px centre their two lines; taller ones keep the stylesheet's. */
   char top[2][32]={"",""};
@@ -108,42 +114,141 @@ static const char *active_profile(void) {
 static int selected_count(void) {
   int n=0;for(int i=0;i<data.n;i++) n+=data.rows[i].selected;return n;
 }
-/* The title bar: back at the top left, then the page title. Pages start below y 64. */
+static void grp_sep(int y) { rect(26, y, 268, 1, "sep", NULL); }
+static const char *page_chip_cls(int p) {
+  switch(p) {
+  case WIFI_PAGE: case SIGNAL_PAGE: case ESIM: case SUBS: return "net";
+  case UPLINK: case DIAG: return "teal";
+  case PROXY: case WG: case CLASH: case TAILSCALE: case NODES: case GROUP: return "proxy";
+  case POWER_PAGE: return "power";
+  case USB_PAGE: case BOOSTER_PAGE: case CFOPT: case IMEI_PAGE: return "tool";
+  default: return "sys";
+  }
+}
+static const char *page_icon_name(int p) {
+  switch (p) {
+  case OVERVIEW: return "home";
+  case UPLINK: return "wifi_tether";
+  case PROXY: return "hub";
+  case WG: case IMEI_PAGE: return "shield";
+  case CLASH: return "bolt";
+  case TAILSCALE: case NODES: case GROUP: return "globe";
+  case ESIM: return "sim";
+  case WIFI_PAGE: return "wifi";
+  case SIGNAL_PAGE: return "signal";
+  case USB_PAGE: return "usb";
+  case POWER_PAGE: return "battery";
+  case BOOSTER_PAGE: case CFOPT: case DIAG: return "speed";
+  case PROFILES: case SUBS: case CORE: return "layers";
+  default: return "users";
+  }
+}
+static void mini_chip(int x, int y, int sz, const char *cls, const char *icon_name) {
+  int isz = sz >= 36 ? 22 : sz >= 32 ? 20 : 16;
+  int pad = (sz - isz) / 2;
+  add("<div class=\"box chip%s %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",
+      sz <= 28 ? " chip-sm" : "", cls, x, y, sz, sz);
+  ico(icon_name, "ffffff", pad, pad, isz);
+  add("</div>");
+}
+static const char *badge_cls_for(const char *tone) {
+  if (!strcmp(tone, "good")) return "badge-ok";
+  if (!strcmp(tone, "warn")) return "badge-warn";
+  if (!strcmp(tone, "bad")) return "badge-bad";
+  if (!strcmp(tone, "accent")) return "badge";
+  return "badge-muted";
+}
+static void status_pill(int x, int y, int w, const char *tone, const char *text) {
+  add("<div class=\"box %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:22px;line-height:22px\">",
+      badge_cls_for(tone), x, y, w);
+  shortened(text, w - 10, 12);
+  add("</div>");
+}
+static const char *hero_cls_for(const char *tone, const char *fallback) {
+  if (!strcmp(tone, "good")) return "hero-good";
+  if (!strcmp(tone, "bad")) return "hero-bad";
+  if (!strcmp(tone, "warn")) return "hero-tool";
+  return fallback;
+}
+static void grp_nav_row(int x, int y, int w, int h, const char *id, const char *title, const char *detail, const char *detail_cls, int enabled) {
+  char top[2][32] = {"", ""};
+  if (h < 54) { snprintf(top[0], sizeof(top[0]), " style=\"top:%dpx\"", (h - 42) / 2); snprintf(top[1], sizeof(top[1]), " style=\"top:%dpx\"", (h - 42) / 2 + 21); }
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",
+      id, enabled ? id : "none", enabled ? "" : " off", x, y, w, h);
+  add("<div class=\"name\"%s>", top[0]); shortened(title, w - 44, 16);
+  add("</div><div class=\"sub %s\"%s>", enabled ? detail_cls : "", top[1]); shortened(detail, w - 44, 15);
+  add("</div>"); chevron(h); add("</a>");
+}
+static void grp_icon_row(int x, int y, int w, int h, const char *id, const char *ccls, const char *iname, const char *title, const char *detail, const char *detail_cls, int enabled) {
+  int t0 = (h - 42) / 2;
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx\">",
+      id, enabled ? id : "none", enabled ? "" : " off", x, y, w, h);
+  mini_chip(14, (h - 28) / 2, 28, enabled ? ccls : "off", iname);
+  add("<div class=\"name\" style=\"left:52px;top:%dpx;right:32px\">", t0); shortened(title, w - 84, 16);
+  add("</div><div class=\"sub %s\" style=\"left:52px;top:%dpx;right:32px\">", enabled ? detail_cls : "", t0 + 21); shortened(detail, w - 84, 13);
+  add("</div>"); chevron(h); add("</a>");
+}
+static void grp_switch_row(int y, int h, const char *id, const char *action, const char *title, const char *detail, int on, int enabled) {
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:%dpx\">",
+      id, enabled ? action : "none", enabled ? "" : " off", y, h);
+  add("<div class=\"name\" style=\"top:%dpx;right:70px\">", (h - 42) / 2); shortened(title, 212, 16);
+  add("</div><div class=\"sub\" style=\"top:%dpx;right:70px\">", (h - 42) / 2 + 21); shortened(detail, 212, 13); add("</div>");
+  add("<div class=\"box track%s\" style=\"left:%dpx;top:%dpx;width:44px;height:24px\"></div>", on ? " on" : "", 296 - 58, (h - 24) / 2);
+  add("<div class=\"box knob\" style=\"left:%dpx;top:%dpx;width:18px;height:18px\"></div></a>", 296 - 58 + (on ? 23 : 3), (h - 24) / 2 + 3);
+}
+static void grp_icon_switch_row(int y, int h, const char *id, const char *action, const char *ccls, const char *iname, const char *title, const char *detail, int on, int enabled) {
+  int t0 = (h - 42) / 2;
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:%dpx\">",
+      id, enabled ? action : "none", enabled ? "" : " off", y, h);
+  mini_chip(14, (h - 28) / 2, 28, enabled ? ccls : "off", iname);
+  add("<div class=\"name\" style=\"left:52px;top:%dpx;right:70px\">", t0); shortened(title, 178, 16);
+  add("</div><div class=\"sub\" style=\"left:52px;top:%dpx;right:70px\">", t0 + 21); shortened(detail, 178, 13); add("</div>");
+  add("<div class=\"box track%s\" style=\"left:%dpx;top:%dpx;width:44px;height:24px\"></div>", on ? " on" : "", 296 - 58, (h - 24) / 2);
+  add("<div class=\"box knob\" style=\"left:%dpx;top:%dpx;width:18px;height:18px\"></div></a>", 296 - 58 + (on ? 23 : 3), (h - 24) / 2 + 3);
+}
+/* Dual luminous RX/TX traffic cards reusing HOME_DASH circular Material arrow badges. */
+static void traffic_duo(int y, const char *rx, const char *tx) {
+  add("<div class=\"box card\" style=\"left:12px;top:%dpx;width:142px;height:66px\"></div>", y);
+  add("<div class=\"box arrow-dl\" style=\"left:24px;top:%dpx;width:20px;height:20px\">", y + 10);
+  ico("down", "4da6ff", 3, 3, 14);
+  add("</div>");
+  box(50, y + 11, 96, 18, "small muted", L("Downloaded", "下载"));
+  sbox(24, y + 34, 120, 26, "title", rx);
+  add("<div class=\"box card\" style=\"left:166px;top:%dpx;width:142px;height:66px\"></div>", y);
+  add("<div class=\"box arrow-ul\" style=\"left:178px;top:%dpx;width:20px;height:20px\">", y + 10);
+  ico("up", "30d158", 3, 3, 14);
+  add("</div>");
+  box(204, y + 11, 96, 18, "small muted", L("Uploaded", "上传"));
+  sbox(178, y + 34, 120, 26, "title", tx);
+}
+static void seg_track(int y, int h) {
+  add("<div class=\"box seg-track\" style=\"left:12px;top:%dpx;width:296px;height:%dpx\"></div>", y, h);
+}
+static void seg_btn(int x, int y, int w, int h, const char *id, const char *label, int enabled, int chosen) {
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box seg%s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx;line-height:%dpx\">",
+      id, enabled && !chosen ? id : "none", chosen ? " chosen" : !enabled ? " disabled" : "", x, y, w, h, h - 2);
+  shortened(label, w - 8, 15); add("</a>");
+}
+/* Title bar: luminous 34px circular back button + bold title + signature 28px colored page icon chip. */
 static void header(const char *title) {
-  rect(0,0,W,61,"bar",NULL);
-  /* A round 48 px target at the corner; the chevron alone says "back" in any language. */
-  add("<a id=\"back\" href=\"act:back\" class=\"box btn back\" style=\"left:8px;top:6px;width:48px;height:48px;line-height:42px\">&#8249;</a>");
-  add("<div class=\"box title\" style=\"left:68px;top:15px;width:240px;height:30px\">");shortened(title,240,22);add("</div>");
+  rect(0,0,W,56,"bar",NULL);
+  add("<a id=\"back\" href=\"act:back\" class=\"box\" style=\"left:5px;top:4px;width:48px;height:48px\">"
+      "<div class=\"box nav-circle\" style=\"left:7px;top:7px;width:34px;height:34px\">");
+  ico("chev_l", "d8e0ee", 7, 7, 18);
+  add("</div></a>");
+  add("<div class=\"box title\" style=\"left:58px;top:13px;width:210px;height:30px\">");shortened(title,210,21);add("</div>");
+  mini_chip(278, 14, 28, page_chip_cls(page), page_icon_name(page));
 }
 static void dot(int x, int y, const char *color) {
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:10px;height:10px;border-radius:5px;background:%s\"></div>",x,y,color);
+  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:10px;height:10px;border-radius:99px;background:%s\"></div>",x,y,color);
 }
-/* The battery: outline, tip, fill and level. Charging, it is green whatever the level, a
- * dimmer fill climbs from the level to full frame by frame, and a bolt follows the small level. */
-static void battery_badge(int x, int y, int large) {
-  int percent = data.battery < 0 ? 0 : data.battery > 100 ? 100 : data.battery;
-  int charging = data.battery >= 0 && data.charging == 1, plugged = data.battery >= 0 && data.charging;
-  const char *color = data.battery < 0 ? "#9aa1ac" : percent <= 20 && !charging ? "#f06a6a" : "#4cc97a";
-  int w=large?62:30, h=large?30:16, inner=w-8;
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx;border:2px solid %s;border-radius:%dpx\"></div>",x,y,w,h,color,large?6:3);
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:3px;height:%dpx;background:%s\"></div>",x+w+1,y+h/3,h-2*(h/3),color);
-  int climb=charging&&percent<100?inner*(percent+(100-percent)*charge_frame/(CHARGE_FRAMES-1))/100:0;
-  if(climb>inner*percent/100)
-    add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx;background:#2f8a55;border-radius:%dpx\"></div>",x+4,y+4,climb,h-8,large?3:1);
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:%dpx;height:%dpx;background:%s;border-radius:%dpx\"></div>",x+4,y+4,inner*percent/100,h-8,color,large?3:1);
-  char label[24];
-  if(data.battery<0)snprintf(label,sizeof(label),"--%%");else snprintf(label,sizeof(label),plugged&&!large?"%d%%⚡":"%d%%",percent);
-  /* The small level sits on the outline's centre line: the outline is 20 px tall with
-   * its border, and so is the text's box. */
-  if(large)box(x+w+14,y-3,120,36,"big",label);else box(x+w+10,y+1,60,20,"head",label);
-}
-/* Label, right-aligned value and an optional usage bar (percent < 0: no bar). */
+/* Label, right-aligned value and an optional gradient usage bar (percent < 0: no bar). */
 static void stat_row(int y, const char *label, const char *value, double percent) {
   box(26,y,130,20,"muted",label);box(156,y,138,20,"head right",value);
   if(percent<0)return;
   int fill=(int)(percent<0?0:percent>100?268:percent*268/100);
-  rect(26,y+26,268,6,"bar-track",NULL);
-  if(fill>0)rect(26,y+26,fill,6,"fill",percent>=85?"#f06a6a":percent>=60?"#eaa646":"#4c9eeb");
+  rect(26,y+26,268,8,"bar-track",NULL);
+  if(fill>0)rect(26,y+26,fill,8,percent>=85?"fill-bad":percent>=60?"fill-warn":"fill-blue",NULL);
 }
 /* A section label above a group of controls. */
 static void section(int y, const char *text) { sbox(16,y,292,20,"label",text); }
@@ -156,23 +261,25 @@ static void switch_row(int x, int y, int w, int h, const char *id, const char *a
   add("<div class=\"box track%s\" style=\"left:%dpx;top:%dpx;width:44px;height:24px\"></div>",on?" on":"",w-58,(h-24)/2);
   add("<div class=\"box knob\" style=\"left:%dpx;top:%dpx;width:18px;height:18px\"></div></a>",w-58+(on?23:3),(h-24)/2+3);
 }
-/* Four 48px targets on Overview; unknown is a label, never an OFF switch. */
+/* Four 48px grouped targets on Overview; unknown is a label, never an OFF switch. */
 static void admin_row(int row, int y) {
   const struct admin_info *a=&data.admin;
   const char *title=row==0?L("ADB now","ADB 即时开关"):row==1?L("ADB at boot","ADB 开机自启"):
                     row==2?L("SSH now","SSH 即时开关"):L("SSH at boot","SSH 开机自启");
+  const char *ccls=row<2?"net":"proxy", *iname=row<2?"usb":"lock";
   char id[16];snprintf(id,sizeof(id),"admin%d",row);
   int available=row<2?a->adb_available:a->ssh_available;
   if(!admin_fresh()||!available) {
-    add("<a id=\"%s\" href=\"act:none\" class=\"box row off\" style=\"left:12px;top:%dpx;width:296px;height:48px\">",id,y);
-    add("<div class=\"name\" style=\"top:3px;right:12px\">");escaped(title);add("</div>");
-    add("<div class=\"sub\" style=\"top:25px;right:12px\">");escaped(!admin_fresh()?L("Unknown / stale","未知 / 已过期"):L("Unavailable","不可用"));add("</div></a>");
+    add("<a id=\"%s\" href=\"act:none\" class=\"box grp off\" style=\"left:12px;top:%dpx;width:296px;height:48px\">",id,y);
+    mini_chip(14,10,28,"off",iname);
+    add("<div class=\"name\" style=\"left:52px;top:3px;right:12px\">");escaped(title);add("</div>");
+    add("<div class=\"sub\" style=\"left:52px;top:24px;right:12px\">");escaped(!admin_fresh()?L("Unknown / stale","未知 / 已过期"):L("Unavailable","不可用"));add("</div></a>");
     return;
   }
   const char *detail=(row&1)?(admin_value(row)?L("On · next boot only","开 · 仅影响下次启动"):L("Off · next boot only","关 · 仅影响下次启动")):
                            (admin_value(row)?L("On · runtime only","开 · 仅本次运行"):L("Off · runtime only","关 · 仅本次运行"));
   if(row==0&&!a->adb_exposed)detail=a->adb_running?L("Daemon on · USB hidden","进程已开 · USB 未暴露"):L("No ADB USB function","无 ADB USB 功能");
-  switch_row(12,y,296,48,id,id,title,detail,admin_value(row),admin_can(row));
+  grp_icon_switch_row(y,48,id,id,admin_value(row)?ccls:"sys",iname,title,detail,admin_value(row),admin_can(row));
 }
 /* USB modes in the USB page's order; -1 when the active one is none of them. The B31
  * firmware switches only these two (its composition script has no NCM). */
@@ -193,9 +300,10 @@ static void usb_lan_row(int y) {
   const struct toolbox_info *h=&data.toolbox;
   const char *title=L("USB LAN","USB 网络共享");
   if(!h->has||!h->has_usb_lan||stale()) {
-    add("<a id=\"ulan\" href=\"act:none\" class=\"box row off\" style=\"left:12px;top:%dpx;width:296px;height:48px\">",y);
-    add("<div class=\"name\" style=\"top:3px;right:12px\">");escaped(title);add("</div>");
-    add("<div class=\"sub\" style=\"top:25px;right:12px\">");escaped(L("Unknown / stale","未知 / 已过期"));add("</div></a>");
+    add("<a id=\"ulan\" href=\"act:none\" class=\"box grp off\" style=\"left:12px;top:%dpx;width:296px;height:48px\">",y);
+    mini_chip(14,10,28,"off","usb");
+    add("<div class=\"name\" style=\"left:52px;top:3px;right:12px\">");escaped(title);add("</div>");
+    add("<div class=\"sub\" style=\"left:52px;top:24px;right:12px\">");escaped(L("Unknown / stale","未知 / 已过期"));add("</div></a>");
     return;
   }
   char detail[96];
@@ -206,7 +314,7 @@ static void usb_lan_row(int y) {
   else if(h->usb_lan_state==2)snprintf(detail,sizeof(detail),L("On · %s connected","开 · %s 已连接"),h->usb_lan_iface);
   else if(h->usb_lan_state==1)snprintf(detail,sizeof(detail),L("On · waiting for USB host","开 · 等待 USB 设备连接"));
   else snprintf(detail,sizeof(detail),L("On · %s not up yet","开 · %s 尚未生效"),h->usb_lan_iface);
-  switch_row(12,y,296,48,"ulan",h->usb_lan_on?"ulan0":"ulan1",title,detail,h->usb_lan_on,usb_lan_can());
+  grp_icon_switch_row(y,48,"ulan",h->usb_lan_on?"ulan0":"ulan1","tool","usb",title,detail,h->usb_lan_on,usb_lan_can());
 }
 static void dialog_card(int y, int h) {
   rect(0,61,W,H-61,"shade",NULL);
@@ -236,46 +344,240 @@ static const char *menu_title(int p, int tile) {
 }
 /* The mark of a feature inside its 26 px chip on a home tile: a glyph the text face has,
  * or a few boxes (Wi-Fi arcs are two rings cut off at half height). */
-static const char *chip_class(int p) {
-  switch(p) {
-  case UPLINK: case WIFI_PAGE: case SIGNAL_PAGE: case ESIM: return "net";
-  case PROXY: case WG: case CLASH: case TAILSCALE: case PROFILES: case DEVICES: return "proxy";
-  case POWER_PAGE: return "power";
-  case USB_PAGE: case BOOSTER_PAGE: return "tool";
-  default: return "sys";
-  }
-}
-static void arcs(int x, int y, const char *color) {
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:20px;height:10px\">",x,y);
-  add("<div class=\"box\" style=\"left:0;top:0;width:20px;height:20px;border:2px solid %s;border-radius:10px\"></div>",color);
-  add("<div class=\"box\" style=\"left:5px;top:5px;width:10px;height:10px;border:2px solid %s;border-radius:5px\"></div></div>",color);
-  add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:4px;height:4px;border-radius:2px;background:%s\"></div>",x+8,y+12,color);
-}
+static const char *chip_class(int p) { return page_chip_cls(p); }
+static const char *tile_icon_name(int p) { return page_icon_name(p); }
 static void tile_chip(int p) {
-  add("<div class=\"box chip %s\" style=\"left:9px;top:8px;width:26px;height:26px\">",chip_class(p));
-  switch(p) {
-  case WIFI_PAGE: arcs(3,5,"#6cb0ff"); break;
-  case UPLINK:
-    /* The relay is Wi-Fi going up: the arcs, with an arrow. */
-    arcs(0,6,"#6cb0ff");
-    add("<div class=\"box tiny\" style=\"left:17px;top:1px;width:9px;height:16px;color:#6cb0ff\">&#8593;</div>");
-    break;
-  case SIGNAL_PAGE:
-    for(int i=0;i<4;i++)add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:3px;height:%dpx;border-radius:1px;background:#6cb0ff\"></div>",4+i*5,17-i*4,5+i*4);
-    break;
-  case POWER_PAGE:
-    add("<div class=\"box\" style=\"left:3px;top:8px;width:18px;height:11px;border:2px solid #4fd69a;border-radius:3px\"></div>");
-    add("<div class=\"box\" style=\"left:21px;top:11px;width:2px;height:5px;background:#4fd69a\"></div>");
-    add("<div class=\"box\" style=\"left:6px;top:11px;width:8px;height:5px;background:#4fd69a\"></div>");
-    break;
-  case TAILSCALE:
-    for(int i=0;i<9;i++)add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:4px;height:4px;border-radius:2px;background:%s\"></div>",4+(i%3)*7,4+(i/3)*7,i/3==1||i==7?"#b29bff":"#5a4d8f");
-    break;
-  default:
-    add("%s",p==PROXY?"&#8644;":p==CLASH?"&#9670;":p==WG?"&#9671;":p==ESIM?"&#9635;":p==USB_PAGE?"&#8645;":
-             p==BOOSTER_PAGE?"&#187;":p==PROFILES?"&#8801;":p==DEVICES?"&#8853;":"&#9673;");
+  add("<div class=\"box chip %s\" style=\"left:12px;top:11px;width:30px;height:30px\">", chip_class(p));
+  ico(tile_icon_name(p), "ffffff", 5, 5, 20);
+  add("</div>");
+}
+static void battery_pill(int x, int y) {
+  char bat[16];
+  if (data.battery >= 0) snprintf(bat, sizeof(bat), "%d%%", data.battery);
+  else snprintf(bat, sizeof(bat), "--%%");
+  int chg = data.battery >= 0 && data.charging;
+  int low = data.battery >= 0 && data.battery <= 20 && !chg;
+  const char *cls = low ? "badge-bad" : "badge-ok";
+  add("<div class=\"box %s\" style=\"left:%dpx;top:%dpx;width:60px;height:24px;line-height:24px\">", cls, x, y);
+  if (chg) {
+    ico("bolt", "4ee076", 7, 5, 14);
+    add("<div class=\"box\" style=\"left:21px;top:0;width:34px;height:24px;line-height:24px;text-align:left\">%s</div>", bat);
+  } else {
+    escaped(bat);
   }
   add("</div>");
+}
+static void rounded_signal_bars(int x, int y, long long rsrp, int no_sim) {
+  long long r = no_sim ? NO_FIGURE : rsrp;
+  int lit = r == NO_FIGURE ? 0 : r >= -80 ? 5 : r >= -90 ? 4 : r >= -100 ? 3 : r >= -110 ? 2 : r >= -118 ? 1 : 0;
+  const char *tone = r == NO_FIGURE ? "#323746" : r > -95 ? "#30d158" : r > -110 ? "#ff9f0a" : "#ff5b52";
+  static const int hs[5] = {5, 7, 10, 13, 16};
+  for (int i = 0; i < 5; i++)
+    add("<div class=\"box\" style=\"left:%dpx;top:%dpx;width:3px;height:%dpx;border-radius:2px;background:%s\"></div>",
+        x + i * 5, y + (16 - hs[i]), hs[i], i < lit ? tone : "#2c3140");
+}
+static void clock_hm(char *out, size_t n) {
+  time_t t = time(NULL);
+  struct tm tm_buf;
+  if (localtime_r(&t, &tm_buf))
+    snprintf(out, n, "%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min);
+  else
+    snprintf(out, n, "09:41");
+}
+static void render_carousel_dots(int x, int y, int current, int total) {
+  int cx = x;
+  for (int i = 0; i < total; i++) {
+    int w = i == current ? 18 : 6;
+    add("<div class=\"box %s\" style=\"left:%dpx;top:%dpx;width:%dpx;height:6px\"></div>",
+        i == current ? "dot-on" : "dot-off", cx, y, w);
+    cx += w + 5;
+  }
+}
+static void render_page_dots_hit(const char *id, int current, int total) {
+  /* Transparent 48px-tall tap target at the bottom edge; visually just minimal iOS page dots. */
+  int total_w = 18 + (total > 1 ? (total - 1) * 11 : 0);
+  int dx = (140 - total_w) / 2;
+  add("<a id=\"%s\" href=\"act:%s\" class=\"box\" style=\"left:90px;top:432px;width:140px;height:48px\">", id, id);
+  render_carousel_dots(dx, 24, current, total);
+  add("</a>");
+}
+static void render_status_bar(int allow_lock) {
+  const struct toolbox_info *tb = &data.toolbox;
+  const struct uplink_info *up = &data.uplink;
+  char hm[12];
+  clock_hm(hm, sizeof(hm));
+  box(14, 15, 48, 20, "head", hm);
+  const char *rtag = (up->has && up->state == 'n') ? "Wi-Fi"
+                   : (tb->has && tb->sim == 0) ? L("No SIM", "无卡")
+                   : (tb->has && tb->radio[0]) ? tb->radio : "5G";
+  add("<div class=\"box badge\" style=\"left:66px;top:14px;width:56px;height:22px;line-height:22px\">");
+  shortened(rtag, 50, 12);
+  add("</div>");
+  int show_lock = allow_lock && data.pin_lock.has && data.pin_lock.enabled;
+  rounded_signal_bars(show_lock ? 162 : 214, 17, tb->has ? tb->rsrp : NO_FIGURE, tb->has && tb->sim == 0);
+  battery_pill(show_lock ? 193 : 245, 13);
+  if (show_lock) {
+    add("<a id=\"lockbtn\" href=\"act:lockbtn\" class=\"box\" style=\"left:262px;top:1px;width:48px;height:48px\">"
+        "<div class=\"box lock-circle\" style=\"left:7px;top:7px;width:34px;height:34px\">");
+    ico("lock", "d8e0ee", 8, 8, 18);
+    add("</div></a>");
+  }
+}
+static void render_pin_lock_screen(void) {
+  render_status_bar(0);
+
+  unsigned long long rem = pin_lockout_remaining_s();
+  if (rem > 0) {
+    add("<div class=\"box warn-halo\" style=\"left:128px;top:64px;width:64px;height:64px\">");
+    ico("lock", "ff5b52", 18, 18, 28);
+    add("</div>");
+    box(16, 140, 288, 28, "title center", L("Screen locked", "触控屏已暂时锁定"));
+    box(16, 172, 288, 20, "small muted center", L("Too many failed PIN attempts", "连续输错 5 次 PIN 码"));
+    add("<div class=\"box card\" style=\"left:18px;top:208px;width:284px;height:112px\"></div>");
+    char tbuf[32];
+    snprintf(tbuf, sizeof(tbuf), "%02llu:%02llu", rem / 60, rem % 60);
+    box(18, 228, 284, 46, "timer-big", tbuf);
+    box(28, 284, 264, 20, "small muted center", L("Try again after countdown", "倒计时结束后可重新尝试解锁"));
+    add("<div class=\"box card\" style=\"left:18px;top:338px;width:284px;height:96px\"></div>");
+    box(28, 360, 264, 20, "small muted center", L("Unlock in OpenUI (192.168.0.1:8080)", "可在网页端 192.168.0.1:8080 立即解锁"));
+    box(28, 386, 264, 20, "small faint center", L("5G, proxy and Wi-Fi stay active", "当前 5G、代理与热点连接不受影响"));
+    return;
+  }
+
+  add("<div class=\"box pin-halo\" style=\"left:136px;top:52px;width:48px;height:48px\">");
+  ico("lock", "64b5ff", 13, 13, 22);
+  add("</div>");
+  box(16, 108, 288, 22, pin_msg[0] ? "small bad center" : "head center",
+      pin_msg[0] ? pin_msg : L("Enter 4-digit PIN", "输入 4 位 PIN 码"));
+  for (int i = 0; i < 4; i++) {
+    add("<div class=\"box pin-dot%s\" style=\"left:%dpx;top:138px;width:14px;height:14px\"></div>",
+        i < pin_len ? " filled" : "", 108 + i * 30);
+  }
+  static const char *keys[9] = {"1","2","3","4","5","6","7","8","9"};
+  for (int i = 0; i < 9; i++) {
+    int x = 40 + (i % 3) * 90, y = 174 + (i / 3) * 70;
+    add("<a id=\"pk%d\" href=\"act:pk%d\" class=\"box pin-key\" style=\"left:%dpx;top:%dpx;width:60px;height:60px;line-height:58px\">%s</a>",
+        i + 1, i + 1, x, y, keys[i]);
+  }
+  add("<a id=\"pkclr\" href=\"act:pkclr\" class=\"box pin-ghost\" style=\"left:40px;top:384px;width:60px;height:60px;line-height:60px\">%s</a>",
+      L("Clear", "清空"));
+  add("<a id=\"pk0\" href=\"act:pk0\" class=\"box pin-key\" style=\"left:130px;top:384px;width:60px;height:60px;line-height:58px\">0</a>");
+  add("<a id=\"pkdel\" href=\"act:pkdel\" class=\"box pin-ghost\" style=\"left:220px;top:384px;width:60px;height:60px\">");
+  ico("backspace", "9aa3b5", 18, 18, 24);
+  add("</a>");
+}
+static void render_home_dash(void) {
+  const struct backend_info *bk = &data.backend;
+  const struct toolbox_info *tb = &data.toolbox;
+  const struct uplink_info *up = &data.uplink;
+  char tmp[160];
+
+  /* Unified OS status bar */
+  render_status_bar(1);
+
+  /* Hero speed & link capsule (sparkline painted smoothly on top in draw_html) */
+  add("<div class=\"box hero\" style=\"left:12px;top:52px;width:296px;height:184px\"></div>");
+  int relay = up->has && up->state == 'n';
+  const char *ucls = relay ? "good" : (tb->has && tb->sim == 0) ? "warn" : tb->has ? "good" : "muted";
+  dot(26, 70, tone_color(ucls));
+  if (relay) snprintf(tmp, sizeof(tmp), L("Relay · %s", "中继 · %s"), up->ssid);
+  else if (tb->has && tb->sim == 0) snprintf(tmp, sizeof(tmp), "%s", L("No SIM card", "未插 SIM 卡"));
+  else if (tb->has && tb->carrier[0] && tb->band[0] && strcmp(tb->band, "-"))
+    snprintf(tmp, sizeof(tmp), "%s · %s", tb->carrier, tb->band);
+  else if (tb->has && tb->carrier[0]) snprintf(tmp, sizeof(tmp), "%s", tb->carrier);
+  else if (tb->has) snprintf(tmp, sizeof(tmp), L("Mobile · %s", "移动数据 · %s"), tb->radio[0] ? tb->radio : "5G");
+  else snprintf(tmp, sizeof(tmp), "%s", L("Loading status", "正在加载状态"));
+  sbox(42, 65, 178, 22, "head", tmp);
+  if (tb->has && tb->sim != 0 && tb->rsrp != NO_FIGURE) {
+    snprintf(tmp, sizeof(tmp), "%lld dBm", tb->rsrp);
+    box(222, 66, 74, 20, tb->rsrp > -95 ? "small good right" : tb->rsrp > -110 ? "small warn right" : "small bad right", tmp);
+  }
+  if (tb->has) {
+    char d_rate[24], u_rate[24], fig[24];
+    format_rate(d_rate, sizeof(d_rate), tb->kbps_down);
+    format_rate(u_rate, sizeof(u_rate), tb->kbps_up);
+    snprintf(fig, sizeof(fig), "%s", d_rate);
+    size_t len = strlen(fig);
+    const char *unit = len && fig[len - 1] == 'M' ? "Mbps" : "Kbps";
+    if (len) fig[len - 1] = 0;
+    int fw = html_view_text_width_px(fig, 36) + 5;
+    add("<div class=\"box arrow-dl\" style=\"left:24px;top:105px;width:24px;height:24px\">");
+    ico("down", "64b5ff", 5, 5, 14);
+    add("</div>");
+    box(54, 96, fw, 42, "speed", fig);
+    box(55 + fw, 114, 42, 18, "tiny muted", unit);
+    add("<div class=\"box arrow-ul\" style=\"left:212px;top:108px;width:20px;height:20px\">");
+    ico("up", "4ee076", 4, 4, 12);
+    add("</div>");
+    box(236, 109, 60, 20, "small good head", u_rate);
+  } else {
+    box(26, 108, 268, 24, "muted", L("Waiting for speed data", "等待实时速率数据"));
+  }
+  if (data.chart.n < 2) {
+    rect(24, 210, 272, 1, "line", NULL);
+    box(24, 182, 272, 18, "tiny faint center", L("Collecting live speed curve…", "正在采集实时速率曲线…"));
+  }
+
+  /* Middle 2 priority cards: Proxy+DoH & Hotspot+Temp */
+  int doh_on = data.doh.has && (data.doh.local_on || data.doh.remote_on || data.doh.healthy);
+  add("<a id=\"dashproxy\" href=\"act:dashproxy\" class=\"box card\" style=\"left:12px;top:246px;width:143px;height:100px\">");
+  add("<div class=\"box chip proxy\" style=\"left:12px;top:13px;width:32px;height:32px\">");
+  ico("hub", "ffffff", 6, 6, 20);
+  add("</div>");
+  if (doh_on) {
+    add("<div class=\"box badge\" style=\"left:90px;top:17px;width:40px;height:22px;line-height:22px\">DoH</div>");
+  } else if (bk->has && bk->active != BK_OFF) {
+    dot(120, 23, "#30d158");
+  }
+  const char *ptitle = !bk->has || bk->active == BK_OFF ? L("Proxy Off", "代理已关闭")
+                     : bk->active == BK_CLASH ? L("Clash", "Clash 规则")
+                     : bk->active == BK_WG ? "WireGuard" : "Tailscale";
+  const char *psub = bk->has ? proxy_summary() : summary();
+  add("<div class=\"box head\" style=\"left:12px;top:53px;width:120px;height:20px\">"); shortened(ptitle, 120, 15);
+  add("</div><div class=\"box tiny %s\" style=\"left:12px;top:75px;width:120px;height:16px\">",
+      bk->has && bk->active != BK_OFF ? "good" : "muted"); shortened(psub, 120, 12); add("</div></a>");
+
+  add("<a id=\"dashwifi\" href=\"act:dashwifi\" class=\"box card\" style=\"left:165px;top:246px;width:143px;height:100px\">");
+  add("<div class=\"box chip net\" style=\"left:12px;top:13px;width:32px;height:32px\">");
+  ico("wifi", "ffffff", 6, 6, 20);
+  add("</div>");
+  if (tb->has && (tb->wifi_2g_on || tb->wifi_5g_on)) dot(120, 23, "#30d158");
+  if (tb->has && !tb->wifi_2g_on && !tb->wifi_5g_on) snprintf(tmp, sizeof(tmp), "%s", L("Wi-Fi Off", "热点已关"));
+  else if (tb->has) snprintf(tmp, sizeof(tmp), L("%llu online", "%llu 台在线"), tb->wifi_clients);
+  else snprintf(tmp, sizeof(tmp), "%s", L("Hotspot", "Wi-Fi 热点"));
+  add("<div class=\"box head\" style=\"left:12px;top:53px;width:120px;height:20px\">"); shortened(tmp, 120, 15);
+  if (data.temperature != -999) snprintf(tmp, sizeof(tmp), "%s · %.0f°C", tb->wifi_5g_on ? "5GHz" : "2.4G", data.temperature / 10.0);
+  else snprintf(tmp, sizeof(tmp), "%s", tb->wifi_5g_on ? "5GHz Wi-Fi" : "2.4GHz Wi-Fi");
+  add("</div><div class=\"box tiny muted\" style=\"left:12px;top:75px;width:120px;height:16px\">"); shortened(tmp, 120, 12); add("</div></a>");
+
+  /* Bottom 3-metric capsule strip */
+  add("<div class=\"box card\" style=\"left:12px;top:356px;width:296px;height:72px\"></div>");
+  rect(110, 371, 1, 42, "line", NULL);
+  rect(209, 371, 1, 42, "line", NULL);
+  if (tb->has && tb->sim != 0 && tb->sinr != NO_FIGURE) {
+    box(16, 368, 90, 16, "tiny faint center", "SINR");
+    snprintf(tmp, sizeof(tmp), "%lld dB", tb->sinr);
+    box(16, 389, 90, 22, tb->sinr >= 12 ? "head good center" : tb->sinr >= 0 ? "head warn center" : "head bad center", tmp);
+  } else {
+    box(16, 368, 90, 16, "tiny faint center", "CPU");
+    snprintf(tmp, sizeof(tmp), "%.0f%%", data.cpu);
+    box(16, 389, 90, 22, "head center", tmp);
+  }
+  if (tb->has && tb->chg_limit_on) {
+    box(115, 368, 90, 16, "tiny faint center", L("Charge cap", "充电上限"));
+    snprintf(tmp, sizeof(tmp), "%llu%%", tb->chg_stop);
+    box(115, 389, 90, 22, "head center", tmp);
+  } else {
+    box(115, 368, 90, 16, "tiny faint center", L("Battery", "剩余电量"));
+    if (data.battery >= 0) snprintf(tmp, sizeof(tmp), "%d%%", data.battery); else snprintf(tmp, sizeof(tmp), "--");
+    box(115, 389, 90, 22, "head good center", tmp);
+  }
+  box(214, 368, 90, 16, "tiny faint center", L("Memory", "内存占用"));
+  if (data.memory >= 0) snprintf(tmp, sizeof(tmp), "%.0f%%", data.memory); else snprintf(tmp, sizeof(tmp), "--");
+  box(214, 389, 90, 22, "head center", tmp);
+
+  /* Minimal centered iOS page dots (no bulky card) */
+  render_page_dots_hit("gopage", 0, menu_total_slides());
 }
 static const char *menu_icon(int p) {
   switch(p) {
@@ -331,7 +633,10 @@ static void tile_state(int p, char *buf, size_t n, const char **cls) {
     if(data.esim.has&&!strcmp(data.esim.card,"euicc"))snprintf(buf,n,"%s",esim_summary());
     else snprintf(buf,n,"%s",data.esim.has&&!strcmp(data.esim.card,"sim")?L("SIM card","普通 SIM"):"--");
     return;
-  case UPLINK: *cls=uplink_class(); snprintf(buf,n,"%s",data.uplink.has?uplink_state_text(data.uplink.state):"--"); return;
+  case UPLINK: *cls=uplink_class();
+    if(data.uplink.has&&data.uplink.state=='n'&&data.uplink.ssid[0])snprintf(buf,n,"%s",data.uplink.ssid);
+    else snprintf(buf,n,"%s",data.uplink.has?uplink_state_text(data.uplink.state):"--");
+    return;
   case WIFI_PAGE:
     if(!h->wifi_2g_on&&!h->wifi_5g_on){*cls="warn";snprintf(buf,n,"%s",L("Off","已关闭"));}
     else snprintf(buf,n,L("%llu online","%llu 台在线"),h->wifi_clients);
@@ -361,7 +666,9 @@ static void build_html(void) {
   html_used=0;relay_wipe(html,sizeof(html));
   add("<!DOCTYPE html><html lang=\"%s\"><head><meta charset=\"UTF-8\"><style>%s</style></head><body>",L("en","zh"),style_asset);
   char tmp[256],rx[32],tx[32];
-  if (dialog>=DLG_POWER) render_power_dialog();
+  if (pin_locked) {
+    render_pin_lock_screen();
+  } else if (dialog>=DLG_POWER) render_power_dialog();
   else if (dialog) {
     header(page_title());
     if (dialog==5) render_confirm();
@@ -391,199 +698,195 @@ static void build_html(void) {
       /* WireGuard pages go back to WireGuard; the others reload where they are. */
       linkbox(24,284,272,56,"refresh",page==WG||page==PROFILES||page==DEVICES?L("Refresh and back","刷新并返回"):L("Refresh","刷新"),1,PRIMARY);
     }
-  } else if(page==MENU) {
-    /* Home is a dashboard: who carries the traffic, how fast, what the proxy does and
-     * how many devices are on, then the features. Nothing here needs a second page to
-     * answer "is it working". */
-    const struct backend_info *bk=&data.backend;
-    const struct toolbox_info *tb=&data.toolbox;
-    const struct uplink_info *up=&data.uplink;
-    /* Top bar: the cellular carrier with four bars; the battery on the right. Without a
-     * carrier name (older agent, no service) the radio type stands in; no SIM, unlit. */
-    if(tb->has&&(tb->sim==0||tb->rsrp!=NO_FIGURE)) {
-      long long r=tb->sim==0?NO_FIGURE:tb->rsrp;
-      int lit=r==NO_FIGURE?0:r>=-85?4:r>=-95?3:r>=-105?2:r>=-115?1:0;
-      const char *tone=tone_color(r>-95?"good":r>-110?"warn":"bad");
-      /* Everything in the bar is centred on y 24: the bars stand on y 32 and reach 16,
-       * capitals and digits of 16 px text in a box at y 15 span 18..30, and the battery
-       * outline, 20 px tall with its border, spans 14..34. */
-      for(int i=0;i<4;i++)rect(16+i*6,28-i*4,4,4+i*4,"",i<lit?tone:"#323a47");
-      if(tb->sim==0)sbox(46,15,150,20,"head warn",L("No SIM","无 SIM 卡"));
-      else sbox(46,15,150,20,"head",tb->carrier[0]?tb->carrier:tb->radio[0]?tb->radio:"5G");
-    } else box(16,9,180,30,"title","OpenUI");
-    battery_badge(222,14,0);
-    /* The status card. */
-    add("<div class=\"box card hero\" style=\"left:10px;top:50px;width:300px;height:126px\"></div>");
-    /* Line 1: the uplink in use. The Wi-Fi relay when it carries the traffic, else the
-     * cellular link; a relay that is trying or failing says so in its own colour. */
-    int relay=up->has&&up->state=='n', relay_busy=up->has&&up->enabled&&!relay&&up->state!='o';
-    const char *ucls=relay?"good":relay_busy?uplink_class():tb->has&&tb->sim==0?"warn":tb->has?"good":"muted";
-    if(relay)snprintf(tmp,sizeof(tmp),L("Wi-Fi relay · %s","Wi-Fi 中继 · %s"),up->ssid);
-    else if(relay_busy)snprintf(tmp,sizeof(tmp),L("Wi-Fi relay · %s","Wi-Fi 中继 · %s"),uplink_state_text(up->state));
-    else if(tb->has&&tb->sim==0)snprintf(tmp,sizeof(tmp),"%s",L("No uplink · no SIM","无上行 · 未插 SIM 卡"));
-    else if(tb->has)snprintf(tmp,sizeof(tmp),L("Mobile data · %s","移动数据 · %s"),tb->radio[0]?tb->radio:"5G");
-    else if(data.uptime) {
-      if(data.uptime>=86400)snprintf(tmp,sizeof(tmp),L("Up %llud %lluh","已运行 %llu 天 %llu 时"),data.uptime/86400,data.uptime/3600%24);
-      else snprintf(tmp,sizeof(tmp),L("Up %lluh %llum","已运行 %llu 时 %llu 分"),data.uptime/3600,data.uptime/60%60);
-    } else snprintf(tmp,sizeof(tmp),"%s",L("Loading status","正在加载状态"));
-    dot(24,65,tone_color(ucls));
-    snprintf(rx,sizeof(rx),"head %s",!strcmp(ucls,"good")||!strcmp(ucls,"muted")?"":ucls);
-    sbox(42,59,254,22,rx,tmp);
-    /* Line 2: the speed right now, large. */
-    if(tb->has) {
-      char d_rate[24],u_rate[24];
-      format_rate(d_rate,sizeof(d_rate),tb->kbps_down);format_rate(u_rate,sizeof(u_rate),tb->kbps_up);
-      /* The figure large, its unit small beside it: "256" "Mbps". */
-      const char *rates[2]={d_rate,u_rate};
-      for(int k=0;k<2;k++) {
-        char figure[24];snprintf(figure,sizeof(figure),"%s",rates[k]);
-        size_t len=strlen(figure);
-        const char *unit=len&&figure[len-1]=='M'?"Mbps":"Kbps";
-        if(len)figure[len-1]=0;
-        int x=k?168:24,width=html_view_text_width_px(figure,30)+3;
-        box(x,92,20,30,k?"arrow good":"arrow accent",k?"↑":"↓");
-        box(x+22,86,width,38,"speed",figure);
-        box(x+26+width,100,44,18,"small muted",unit);
-      }
-    } else box(24,92,272,26,"muted",L("Speed unavailable","暂无网速数据"));
-    rect(22,132,276,1,"line",NULL);
-    /* Line 3: the proxy on the left, devices on the hotspot on the right. The active
-     * backend when the agent reports it, else WireGuard as before. */
-    const char *cls=bk->has?proxy_class():summary_class();
-    dot(24,150,tone_color(cls));
-    int room=tb->has?168:254;
-    if(bk->has&&bk->active==BK_OFF)snprintf(tmp,sizeof(tmp),"%s",proxy_summary());
-    else {
-      snprintf(tmp,sizeof(tmp),"%s · %s",bk->has&&bk->active==BK_CLASH?"Clash":bk->has&&bk->active==BK_TS?"Tailscale":"WireGuard",bk->has?proxy_summary():summary());
-      if(html_view_text_width_px(tmp,16)>room)snprintf(tmp,sizeof(tmp),"%s",bk->has&&bk->active==BK_TS?"Tailscale":bk->has?proxy_summary():summary());
-    }
-    snprintf(rx,sizeof(rx),"head %s",strcmp(cls,"muted")?cls:"");
-    sbox(42,144,room,22,rx,tmp);
-    if(tb->has) {
-      snprintf(tx,sizeof(tx),L("%llu online","%llu 台在线"),tb->wifi_clients);
-      sbox(214,144,82,22,"muted right",tx);
-    }
+  } else if (page == HOME_DASH) {
+    render_home_dash();
+  } else if (page == MENU) {
+    /* Unified OS status bar + full-height 2x4 controls grid (Stock UI included as final option). */
     const int pages[] = {OVERVIEW,UPLINK,PROXY,WG,CLASH,ESIM,WIFI_PAGE,SIGNAL_PAGE,USB_PAGE,POWER_PAGE,BOOSTER_PAGE,TAILSCALE,PROFILES,DEVICES};
     const char *ids[] = {"overview","uplink","proxy","wireguard","clash","esim","wifi","signal","usb","power","booster","tailscale","profiles","devices"};
-    int vis_idx[14], vis_cnt=0;
-    for(int i=0;i<14;i++) if(visible_page(pages[i])) vis_idx[vis_cnt++]=i;
-    if(vis_cnt<=4) {
-      for(int r=0;r<vis_cnt;r++) {
-        int i=vis_idx[r];
-        nav_row(10,182+60*r,300,54,ids[i],menu_title(pages[i],0),menu_detail(pages[i]),"",1);
+    int vis_idx[15], total_items = 0;
+    for (int i = 0; i < 14; i++) if (visible_page(pages[i])) vis_idx[total_items++] = i;
+    vis_idx[total_items++] = -1; /* Stock UI integrated cleanly as the final menu option */
+    int total_slides = total_items > 8 ? 3 : 2;
+    if (total_items <= 8) menu_slide = 0;
+
+    render_status_bar(1);
+
+    if (total_items <= 4) {
+      for (int r = 0; r < total_items; r++) {
+        int i = vis_idx[r];
+        if (i < 0)
+          nav_row(12, 54 + 92 * r, 296, 80, "stock", L("Stock UI", "原厂界面"), L("Exit DevUI", "退出 DevUI"), "", 1);
+        else
+          nav_row(12, 54 + 92 * r, 296, 80, ids[i], menu_title(pages[i], 0), menu_detail(pages[i]), "", 1);
       }
     } else {
-      /* Up to nine tiles: a mark, the feature and its state in a word or two. */
-      int show=vis_cnt>9?9:vis_cnt;
-      for(int r=0;r<show;r++) {
-        int i=vis_idx[r],x=10+(r%3)*102,y=182+(r/3)*80;
-        const char *scls="muted";
-        tile_state(pages[i],tmp,sizeof(tmp),&scls);
-        add("<a id=\"%s\" href=\"act:%s\" class=\"box tile\" style=\"left:%dpx;top:%dpx;width:96px;height:74px\">",ids[i],ids[i],x,y);
-        tile_chip(pages[i]);
-        add("<div class=\"box head\" style=\"left:9px;top:36px;width:82px;height:20px\">");shortened(menu_title(pages[i],1),82,16);
-        add("</div><div class=\"box tiny %s\" style=\"left:9px;top:55px;width:82px;height:16px\">",scls);shortened(tmp,82,12);add("</div></a>");
+      int start = menu_slide * 8;
+      int show = total_items - start;
+      if (show > 8) show = 8;
+      for (int r = 0; r < show; r++) {
+        int i = vis_idx[start + r];
+        int x = 12 + (r % 2) * 152, y = 52 + (r / 2) * 95;
+        if (i < 0) {
+          add("<a id=\"stock\" href=\"act:stock\" class=\"box tile\" style=\"left:%dpx;top:%dpx;width:144px;height:86px\">", x, y);
+          add("<div class=\"box chip sys\" style=\"left:12px;top:12px;width:32px;height:32px\">");
+          ico("router", "ffffff", 6, 6, 20);
+          add("</div>");
+          ico("chev_r", "555f75", 118, 16, 16);
+          add("<div class=\"box head\" style=\"left:12px;top:48px;width:120px;height:20px\">");
+          shortened(L("Stock UI", "原厂界面"), 120, 15);
+          add("</div><div class=\"box tiny muted\" style=\"left:12px;top:67px;width:120px;height:15px\">");
+          shortened(L("Exit DevUI", "退出 DevUI"), 120, 12);
+          add("</div></a>");
+        } else {
+          const char *scls = "muted";
+          tile_state(pages[i], tmp, sizeof(tmp), &scls);
+          int active = !strcmp(scls, "good");
+          add("<a id=\"%s\" href=\"act:%s\" class=\"box tile%s\" style=\"left:%dpx;top:%dpx;width:144px;height:86px\">",
+              ids[i], ids[i], active ? " on" : "", x, y);
+          add("<div class=\"box chip %s\" style=\"left:12px;top:12px;width:32px;height:32px\">", chip_class(pages[i]));
+          ico(tile_icon_name(pages[i]), "ffffff", 6, 6, 20);
+          add("</div>");
+          if (active) dot(122, 18, "#30d158");
+          else ico("chev_r", "555f75", 118, 16, 16);
+          add("<div class=\"box head\" style=\"left:12px;top:48px;width:120px;height:20px\">");
+          shortened(menu_title(pages[i], 1), 120, 15);
+          add("</div><div class=\"box tiny %s\" style=\"left:12px;top:67px;width:120px;height:15px\">", scls);
+          shortened(tmp, 120, 12);
+          add("</div></a>");
+        }
       }
     }
-    /* Bottom bar: the way out, and what the power key and idling do. */
-    linkbox(10,426,116,48,"stock",L("Stock UI","原厂界面"),1,PLAIN);
-    box(138,431,172,18,"small muted",L("Power: sleep · hold: menu","电源键：短按息屏，长按菜单"));
-    if(settings_sleep) snprintf(tmp,sizeof(tmp),L("Sleeps after %d s idle","空闲 %d 秒后熄屏"),settings_idle);
-    else snprintf(tmp,sizeof(tmp),L("Stock UI after %d s idle","空闲 %d 秒后返回原厂界面"),settings_idle);
-    box(138,451,172,18,"small faint",tmp);
+
+    /* Minimal centered iOS page dots (no bulky footer bar) */
+    render_page_dots_hit(total_items > 8 ? "mslide" : "gohome", 1 + menu_slide, total_slides);
   } else if(page==WG) {
     header("WireGuard");
-    add("<div class=\"box card\" style=\"left:12px;top:76px;width:296px;height:92px\"></div>");
-    dot(28,91,summary_color());
-    snprintf(tmp,sizeof(tmp),"head %s",strcmp(summary_class(),"muted")?summary_class():"");
-    box(46,86,250,20,tmp,summary());
+    const char *scls=summary_class();
+    add("<div class=\"box %s\" style=\"left:12px;top:62px;width:296px;height:90px\"></div>",hero_cls_for(scls,"hero-proxy"));
+    mini_chip(24,76,36,data.enabled&&data.connected?"power":"proxy","shield");
+    box(70,73,134,20,"head",L("WireGuard","WireGuard"));
+    status_pill(204,72,92,scls,summary());
     if(!data.has)snprintf(tmp,sizeof(tmp),"%s",L("Import a config in OpenUI","请先在 OpenUI 中导入配置"));
     else if(data.enabled&&data.handshake)snprintf(tmp,sizeof(tmp),L("Last handshake: %llu s ago","上次握手：%llu 秒前"),(unsigned long long)time(NULL)>data.handshake?(unsigned long long)time(NULL)-data.handshake:0);
     else snprintf(tmp,sizeof(tmp),"%s",data.enabled?L("Waiting for the server","正在等待服务器响应"):L("Devices use normal internet","设备使用普通网络"));
-    box(28,112,268,20,"muted",tmp);
-    box(28,136,268,20,"muted",L("Internet access not verified","未验证互联网连通性"));
+    sbox(70,97,224,18,"small muted",tmp);
+    sbox(24,126,272,18,"tiny faint",L("Internet access not verified","未验证互联网连通性"));
     amount(rx,sizeof(rx),data.rx);amount(tx,sizeof(tx),data.tx);
-    add("<div class=\"box card\" style=\"left:12px;top:180px;width:142px;height:64px\"></div><div class=\"box card\" style=\"left:166px;top:180px;width:142px;height:64px\"></div>");
-    box(26,188,120,20,"muted",L("↓ Downloaded","↓ 下载"));box(180,188,120,20,"muted",L("↑ Uploaded","↑ 上传"));
-    box(26,208,124,32,"title",rx);box(180,208,124,32,"title",tx);
-    linkbox(12,256,296,56,"toggle",data.enabled?L("Disable WireGuard","关闭 WireGuard"):
+    traffic_duo(162,rx,tx);
+    linkbox(12,240,296,52,"toggle",data.enabled?L("Disable WireGuard","关闭 WireGuard"):
             data.backend.has&&data.backend.active==BK_CLASH?L("Switch to WireGuard","切换到 WireGuard"):L("Enable WireGuard","开启 WireGuard"),
             !blocked()&&data.has,data.enabled?DANGER:PRIMARY);
-    value_row(12,324,296,50,"profiles",L("Profile","当前配置"),active_profile(),reachable(PROFILES));
-    snprintf(tmp,sizeof(tmp),"%d / %d",selected_count(),data.n);
-    value_row(12,382,296,50,"devices",L("Device routing","设备分流"),tmp,reachable(DEVICES));
-    if(notice[0])box(16,446,292,20,"bad",notice);
-    else box(16,446,292,20,"muted",data.all?L("New devices: WireGuard","新设备：走 WireGuard"):L("New devices: normal network","新设备：走普通网络"));
+    add("<div class=\"box card\" style=\"left:12px;top:304px;width:296px;height:112px\"></div>");
+    grp_icon_row(12,306,296,53,"profiles","proxy","layers",L("Profile","当前配置"),active_profile(),"",reachable(PROFILES));
+    grp_sep(360);
+    snprintf(tmp,sizeof(tmp),L("%d / %d via WireGuard","%d / %d 台走隧道"),selected_count(),data.n);
+    grp_icon_row(12,361,296,53,"devices","teal","users",L("Device routing","设备分流"),tmp,"",reachable(DEVICES));
+    if(notice[0])box(16,432,292,20,"small bad",notice);
+    else box(16,432,292,20,"small muted",data.all?L("New devices: WireGuard","新设备：走 WireGuard"):L("New devices: normal network","新设备：走普通网络"));
   } else if(page==PROFILES) {
     header(L("Saved profiles","已保存配置"));
-    snprintf(tmp,sizeof(tmp),L("%d / 5 saved - tap to switch","已保存 %d / 5 个，点击切换"),data.np);
-    box(16,76,292,20,"muted",tmp);
-    for(int i=0;i<data.np;i++) {
-      char id[16];snprintf(id,sizeof(id),"p%d",i);
-      int active=data.profiles[i].active;
-      open_row(12,104+i*60,296,52,id,active||!blocked(),active?"current":"");
-      add("<div class=\"box head\" style=\"left:14px;top:15px;width:%dpx;height:20px\">",active?200:236);shortened(data.profiles[i].name,active?200:236,16);add("</div>");
-      if(active)add("<div class=\"box badge\" style=\"right:12px;top:14px;width:56px;height:22px\">%s</div>",L("Active","当前"));
-      else chevron(52);
-      add("</a>");
-    }
-    if(!data.np)box(28,150,264,60,"wrap muted",L("Import profiles in the OpenUI webpage first.","请先在 OpenUI 网页中导入配置。"));
-    if(stale())box(16,420,292,40,"wrap bad",L("Status is stale. Controls are disabled.","状态已过期，控制已停用。"));
+    snprintf(tmp,sizeof(tmp),L("%d / 5 saved · tap to switch","已保存 %d / 5 个，点击切换"),data.np);
+    box(16,64,292,20,"small muted",tmp);
+    if(data.np>0) {
+      add("<div class=\"box card\" style=\"left:12px;top:90px;width:296px;height:%dpx\"></div>",data.np*56+4);
+      for(int i=0;i<data.np;i++) {
+        char id[16];snprintf(id,sizeof(id),"p%d",i);
+        int active=data.profiles[i].active,y=92+i*56;
+        if(i>0)grp_sep(y);
+        if(active)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:48px\"></div>",y+4);
+        add("<a id=\"%s\" href=\"act:%s\" class=\"box grp%s\" style=\"left:12px;top:%dpx;width:296px;height:55px\">",
+            id,(active||!blocked())?id:"none",(active||!blocked())?"":" off",y);
+        add("<div class=\"box head\" style=\"left:16px;top:17px;width:%dpx;height:20px\">",active?196:234);shortened(data.profiles[i].name,active?196:234,16);add("</div>");
+        if(active)add("<div class=\"box badge\" style=\"right:14px;top:16px;width:54px;height:22px;line-height:22px\">%s</div>",L("Active","当前"));
+        else chevron(55);
+        add("</a>");
+      }
+    } else box(28,150,264,60,"wrap muted center",L("Import profiles in the OpenUI webpage first.","请先在 OpenUI 网页中导入配置。"));
+    if(stale())box(16,416,292,40,"wrap bad",L("Status is stale. Controls are disabled.","状态已过期，控制已停用。"));
     else {
-      box(16,420,292,20,"muted",L("Switching keeps device routing.","切换配置不会改变设备分流。"));
-      box(16,442,292,20,"muted",L("Manage names and keys in OpenUI.","名称与密钥请在 OpenUI 中管理。"));
+      box(16,416,292,20,"small muted",L("Switching keeps device routing.","切换配置不会改变设备分流。"));
+      box(16,438,292,20,"small faint",L("Manage names and keys in OpenUI.","名称与密钥请在 OpenUI 中管理。"));
     }
   } else if(page==DEVICES) {
     header(L("Device routing","设备分流"));
-    box(16,72,292,20,"muted",draft.all?L("New devices: WireGuard","新设备：走 WireGuard"):L("New devices: normal network","新设备：走普通网络"));
-    box(16,92,292,20,stale()?"bad":"muted",stale()?L("Status is stale; changes disabled.","状态已过期，无法修改。"):
+    box(16,60,292,18,"small muted",draft.all?L("New devices: WireGuard","新设备：走 WireGuard"):L("New devices: normal network","新设备：走普通网络"));
+    box(16,80,292,18,stale()?"small bad":"small faint",stale()?L("Status is stale; changes disabled.","状态已过期，无法修改。"):
         data.enabled?L("Checked: WireGuard. Others: direct.","勾选的走 WireGuard，其余直连。"):L("Changes take effect when WG is on.","WireGuard 开启后生效。"));
-    for(int i=0;i<4&&offset+i<draft.n;i++) {
-      struct row *r=&draft.rows[offset+i];
-      int dup=!strcmp(r->name,"-");
-      for(int j=0;j<draft.n;j++)if(j!=offset+i&&!strcmp(r->name,draft.rows[j].name))dup=1;
-      int y=120+i*60;
-      add("<a id=\"d%d\" href=\"act:d%d\" class=\"box row%s\" style=\"left:12px;top:%dpx;width:296px;height:54px\">",i,i,r->selected?" current":"",y);
-      add("<div class=\"box check%s\" style=\"left:12px;top:15px;width:24px;height:24px\">%s</div>",r->selected?" on":"",r->selected?"&#10003;":"");
-      add("<div class=\"name\" style=\"left:48px;right:10px;top:7px\">");
-      shortened(!strcmp(r->name,"-")?L("Unknown device","未知设备"):r->name,234,16);
-      add("</div><div class=\"sub\" style=\"left:48px;right:10px;top:29px\"><span class=\"%s\">&#9679;</span> ",r->online?"good":"muted");
-      snprintf(tmp,sizeof(tmp),"%s  %s%s%s",r->online?L("Online","在线"):L("Offline","离线"),strcmp(r->ip,"-")?r->ip:"",dup?"  ":"",dup?r->mac+9:"");
-      escaped(tmp);add("</div></a>");
-    }
-    if(!draft.n)box(28,180,264,40,"wrap muted center",L("No devices found","未发现设备"));
-    linkbox(12,364,100,48,"prev",L("‹ Prev","‹ 上页"),offset>0,PLAIN);
-    linkbox(208,364,100,48,"next",L("Next ›","下页 ›"),offset+4<draft.n,PLAIN);
-    snprintf(tmp,sizeof(tmp),"%d / %d",offset/4+1,draft.n?(draft.n+3)/4:1);box(112,378,96,20,"muted center",tmp);
-    linkbox(12,420,142,52,"back",L("Cancel","取消"),1,PLAIN);
-    linkbox(166,420,142,52,"save",pending?L("Applying","正在应用"):L("Save","保存"),dirty&&!blocked(),PRIMARY);
+    int shown_dev=draft.n-offset;if(shown_dev>4)shown_dev=4;if(shown_dev<0)shown_dev=0;
+    if(shown_dev>0) {
+      add("<div class=\"box card\" style=\"left:12px;top:106px;width:296px;height:%dpx\"></div>",shown_dev*54+4);
+      for(int i=0;i<shown_dev;i++) {
+        struct row *r=&draft.rows[offset+i];
+        int dup=!strcmp(r->name,"-");
+        for(int j=0;j<draft.n;j++)if(j!=offset+i&&!strcmp(r->name,draft.rows[j].name))dup=1;
+        int y=108+i*54;
+        if(i>0)grp_sep(y);
+        if(r->selected)add("<div class=\"box grp-hi\" style=\"left:16px;top:%dpx;width:288px;height:46px\"></div>",y+4);
+        add("<a id=\"d%d\" href=\"act:d%d\" class=\"box grp\" style=\"left:12px;top:%dpx;width:296px;height:53px\">",i,i,y);
+        add("<div class=\"box check%s\" style=\"left:14px;top:14px;width:24px;height:24px\">%s</div>",r->selected?" on":"",r->selected?"&#10003;":"");
+        add("<div class=\"name\" style=\"left:50px;right:12px;top:7px\">");
+        shortened(!strcmp(r->name,"-")?L("Unknown device","未知设备"):r->name,230,16);
+        add("</div><div class=\"sub\" style=\"left:50px;right:12px;top:29px\"><span class=\"%s\">&#9679;</span> ",r->online?"good":"muted");
+        snprintf(tmp,sizeof(tmp),"%s  %s%s%s",r->online?L("Online","在线"):L("Offline","离线"),strcmp(r->ip,"-")?r->ip:"",dup?"  ":"",dup?r->mac+9:"");
+        escaped(tmp);add("</div></a>");
+      }
+    } else box(28,180,264,40,"wrap muted center",L("No devices found","未发现设备"));
+    linkbox(12,340,100,48,"prev",L("‹ Prev","‹ 上页"),offset>0,PLAIN);
+    linkbox(208,340,100,48,"next",L("Next ›","下页 ›"),offset+4<draft.n,PLAIN);
+    snprintf(tmp,sizeof(tmp),"%d / %d",offset/4+1,draft.n?(draft.n+3)/4:1);box(112,354,96,20,"muted center",tmp);
+    linkbox(12,404,142,52,"back",L("Cancel","取消"),1,PLAIN);
+    linkbox(166,404,142,52,"save",pending?L("Applying","正在应用"):L("Save","保存"),dirty&&!blocked(),PRIMARY);
   } else if(page==OVERVIEW) {
     header(L("Overview","概览"));
-    /* Compact cards leave y=214..262 for USB LAN; the four admin rows keep their places. */
-    add("<div class=\"box card\" style=\"left:12px;top:68px;width:296px;height:48px\"></div>");
-    battery_badge(28,77,1);
-    /* State over temperature, right of the level: two short lines clear even "100%". The
-     * large level leaves no room for the bolt, so it leads the state instead. */
-    box(196,72,98,18,data.charging==1?"good right":"muted right",
+    /* Luminous Apple Watch Battery + 3-column KPI Hero card (y=60..202) + grouped switches (y=212..456). */
+    int pct=data.battery<0?0:data.battery>100?100:data.battery;
+    int chg=data.battery>=0&&data.charging==1;
+    int low=data.battery>=0&&pct<=20&&!chg;
+    add("<div class=\"box %s\" style=\"left:12px;top:60px;width:296px;height:142px\"></div>",low?"hero-bad":"hero-good");
+    mini_chip(24,72,36,low?"bad":"power","battery");
+    if(data.battery<0)snprintf(tmp,sizeof(tmp),"--%%");else snprintf(tmp,sizeof(tmp),"%d%%",pct);
+    box(70,71,116,36,"big",tmp);
+    status_pill(194,70,100,data.charging>=1?"good":low?"bad":"muted",
         data.charging==1?L("⚡Charging","⚡充电中"):data.charging==2?L("⚡Full","⚡已充满"):L("Battery","电池"));
     if(data.temperature!=-999)snprintf(tmp,sizeof(tmp),"%.1f °C",data.temperature/10.0);
     else snprintf(tmp,sizeof(tmp),"-- °C");
-    box(196,92,98,18,"muted right",tmp);
-    add("<div class=\"box card\" style=\"left:12px;top:122px;width:296px;height:86px\"></div>");
-    if(data.uptime>=86400)snprintf(tmp,sizeof(tmp),L("%llud %lluh %llum","%llu 天 %llu 时 %llu 分"),data.uptime/86400,data.uptime/3600%24,data.uptime/60%60);
-    else snprintf(tmp,sizeof(tmp),L("%lluh %llum","%llu 时 %llu 分"),data.uptime/3600,data.uptime/60%60);
-    stat_row(130,L("Uptime","运行时间"),tmp,-1);
-    snprintf(tmp,sizeof(tmp),"%.1f%%",data.cpu);stat_row(156,"CPU",tmp,-1);
+    box(194,95,100,18,"small muted right",tmp);
+    /* Animated horizontal battery fill bar (preserves charging-climb frame test). */
+    rect(24,119,272,7,"bar-track",NULL);
+    int climb=chg&&pct<100?272*(pct+(100-pct)*charge_frame/(CHARGE_FRAMES-1))/100:0;
+    if(climb>272*pct/100)
+      add("<div class=\"box\" style=\"left:24px;top:119px;width:%dpx;height:7px;background:#2f8a55;border-radius:99px\"></div>",climb);
+    if(data.battery>=0&&pct>0) {
+      if(low)add("<div class=\"box\" style=\"left:24px;top:119px;width:%dpx;height:7px;background:#f06a6a;border-radius:99px\"></div>",272*pct/100);
+      else rect(24,119,272*pct/100,7,"fill-good",NULL);
+    }
+    rect(24,137,272,1,"sep",NULL);
+    /* 3-column horizontal KPI strip matching HOME_DASH DNA */
+    box(16,145,96,16,"tiny muted center",L("Uptime","运行时间"));
+    if(data.uptime>=86400)snprintf(tmp,sizeof(tmp),"%llud %lluh",data.uptime/86400,data.uptime/3600%24);
+    else snprintf(tmp,sizeof(tmp),"%lluh %llum",data.uptime/3600,data.uptime/60%60);
+    sbox(16,164,96,20,"head center",tmp);
+    rect(114,150,1,34,"kpi-sep",NULL);
+    box(116,145,88,16,"tiny muted center","CPU");
+    snprintf(tmp,sizeof(tmp),"%.1f%%",data.cpu);
+    sbox(116,164,88,20,"head center",tmp);
+    rect(206,150,1,34,"kpi-sep",NULL);
+    box(208,145,96,16,"tiny muted center",L("Memory","内存"));
     if(data.memory>=0)snprintf(tmp,sizeof(tmp),"%.1f%%",data.memory);else strcpy(tmp,"--");
-    stat_row(182,L("Memory","内存"),tmp,-1);
+    sbox(208,164,96,20,"head center",tmp);
+    add("<div class=\"box card\" style=\"left:12px;top:212px;width:296px;height:244px\"></div>");
     usb_lan_row(214);
-    /* Proxy and relay remain independent menu pages, not duplicate Overview links. */
-    for(int row=0;row<4;row++)admin_row(row,264+row*48);
+    for(int row=0;row<4;row++){
+      int ry=263+row*48;
+      grp_sep(ry);
+      admin_row(row,ry);
+    }
     const char *status=!admin_fresh()||stale()?L("Service status unavailable / stale","服务状态不可用或已过期"):
       pending||data.admin.busy?L("Applying service change…","正在应用服务更改…"):
       !data.admin.adb_exposed?L("ADB USB not exposed · no USB switch","ADB USB 未暴露 · 不切换 USB"):
       L("Boot toggles affect next boot only","自启开关仅影响下次启动");
-    add("<div class=\"box small %s\" style=\"left:16px;top:459px;width:292px;height:18px\">",!admin_fresh()||stale()?"bad":"faint");shortened(status,292,13);add("</div>");
+    add("<div class=\"box small %s\" style=\"left:16px;top:460px;width:292px;height:18px\">",!admin_fresh()||stale()?"bad":"faint");shortened(status,292,13);add("</div>");
   }
   else if(page==PROXY) render_proxy();
   else if(page==CLASH) render_clash();
@@ -634,6 +937,17 @@ static void draw_html(struct drm_buf *b) {
   /* Any full render replaces the hit document and clears the logical pixels. */
   relay_keyboard_cache.valid=0;drawn_valid=0;
   int ok=html_view_render_to(pixels,html)>=0;
+  if (!pin_locked && !dialog && data.chart.n >= 2) {
+    if (page == HOME_DASH) {
+      html_view_target_begin(pixels, 0);
+      html_view_sparkline(24, 152, 272, 72, data.chart.down, data.chart.up, data.chart.n);
+      html_view_target_end();
+    } else if (page == SIGNAL_PAGE) {
+      html_view_target_begin(pixels, 0);
+      html_view_sparkline(24, 214, 272, 58, data.chart.down, data.chart.up, data.chart.n);
+      html_view_target_end();
+    }
+  }
   if(relay_keyboard_active()) {
     relay_keyboard_paint(pixels);relay_keyboard_scaffold_draws++;
     relay_keyboard_cache.valid=ok;relay_keyboard_cache.epoch=relay_key_epoch;

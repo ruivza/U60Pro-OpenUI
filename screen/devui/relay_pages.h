@@ -56,21 +56,25 @@ static void render_relay_list(void) {
   header(scan?L("Nearby Wi-Fi","附近 Wi-Fi"):L("Saved networks","已保存网络"));
   char tmp[128];int total=scan?r->nw:r->ns;
   snprintf(tmp,sizeof(tmp),L("%d networks%s","%d 个网络%s"),total,scan?(r->state==1?L(" · scanning"," · 扫描中"):r->state==3?L(" · scan failed"," · 扫描失败"):!relay_scan_fresh()?L(" · expired / not scanned"," · 过期 / 未扫描"):""):"");
-  sbox(12,70,296,24,"muted",tmp);
-  for(int i=0;i<4&&relay_offset+i<total;i++) {
-    int j=relay_offset+i;char id[12];snprintf(id,sizeof(id),"rr%d",i);
-    const char *ssid=scan?r->scan[j].ssid:r->saved[j].ssid;int sec=scan?r->scan[j].security:r->saved[j].security;
-    if(scan)snprintf(tmp,sizeof(tmp),"%d dBm · %s · %d MHz",r->scan[j].signal,relay_security_name(sec),r->scan[j].frequency);
-    else snprintf(tmp,sizeof(tmp),"%s%s",relay_security_name(sec),r->saved[j].preferred?L(" · preferred"," · 优先"):"");
-    nav_row(12,102+i*58,296,52,id,ssid,tmp,sec==4?"bad":"",relay_ready()&&(!scan||(relay_scan_fresh()&&sec<4)));
-  }
-  if(!total)box(16,136,288,60,"wrap muted",scan?L("Tap Scan. Nothing runs automatically. Unsupported security is read-only.","点击扫描，不会自动扫描。不支持的安全类型仅供查看。"):L("No saved networks. Add a manual SSID or scan nearby Wi-Fi.","尚无已保存网络。可手动添加 SSID 或扫描附近 Wi-Fi。"));
-  linkbox(12,342,92,44,"rprev",L("Previous","上一页"),relay_offset>0,PLAIN);
-  snprintf(tmp,sizeof(tmp),"%d / %d",total?relay_offset/4+1:0,(total+3)/4);box(112,354,96,20,"center muted",tmp);
-  linkbox(216,342,92,44,"rnext",L("Next","下一页"),relay_offset+4<total,PLAIN);
-  linkbox(12,396,142,48,"rmanual",L("Manual SSID","手动添加"),relay_ready(),PLAIN);
-  linkbox(166,396,142,48,"rscan",L("Scan…","扫描…"),relay_ready(),PRIMARY);
-  sbox(12,450,296,20,"warn",L("Shared radio: hotspot clients may disconnect","共享射频：热点客户端可能断开"));
+  sbox(16,62,288,20,"small muted",tmp);
+  int shown_r=total-relay_offset;if(shown_r>4)shown_r=4;if(shown_r<0)shown_r=0;
+  if(shown_r>0) {
+    add("<div class=\"box card\" style=\"left:12px;top:88px;width:296px;height:%dpx\"></div>",shown_r*54+4);
+    for(int i=0;i<shown_r;i++) {
+      int j=relay_offset+i,y=90+i*54;char id[12];snprintf(id,sizeof(id),"rr%d",i);
+      const char *ssid=scan?r->scan[j].ssid:r->saved[j].ssid;int sec=scan?r->scan[j].security:r->saved[j].security;
+      if(scan)snprintf(tmp,sizeof(tmp),"%d dBm · %s · %d MHz",r->scan[j].signal,relay_security_name(sec),r->scan[j].frequency);
+      else snprintf(tmp,sizeof(tmp),"%s%s",relay_security_name(sec),r->saved[j].preferred?L(" · preferred"," · 优先"):"");
+      if(i>0)grp_sep(y);
+      grp_nav_row(12,y,296,53,id,ssid,tmp,sec==4?"bad":"",relay_ready()&&(!scan||(relay_scan_fresh()&&sec<4)));
+    }
+  } else box(16,136,288,60,"wrap muted",scan?L("Tap Scan. Nothing runs automatically. Unsupported security is read-only.","点击扫描，不会自动扫描。不支持的安全类型仅供查看。"):L("No saved networks. Add a manual SSID or scan nearby Wi-Fi.","尚无已保存网络。可手动添加 SSID 或扫描附近 Wi-Fi。"));
+  linkbox(12,320,92,46,"rprev",L("Previous","上一页"),relay_offset>0,PLAIN);
+  snprintf(tmp,sizeof(tmp),"%d / %d",total?relay_offset/4+1:0,(total+3)/4);box(112,333,96,20,"center muted",tmp);
+  linkbox(216,320,92,46,"rnext",L("Next","下一页"),relay_offset+4<total,PLAIN);
+  linkbox(12,378,142,48,"rmanual",L("Manual SSID","手动添加"),relay_ready(),PLAIN);
+  linkbox(166,378,142,48,"rscan",L("Scan…","扫描…"),relay_ready(),PRIMARY);
+  sbox(16,440,288,20,"small warn",L("Shared radio: hotspot clients may disconnect","共享射频：热点客户端可能断开"));
 }
 static int render_relay_full(void) {
   if(!data.relay.has&&relay_view==RV_STATUS)return 0;

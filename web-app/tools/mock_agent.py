@@ -1316,8 +1316,9 @@ STATE["core"] = {"installed": {"version": "flclash-d0c8d44-openui-ca20260925", "
                                "source": "pinned"}, "previous": None, "latest": None, "job": None}
 STATE["core_run"] = None
 
-STATE["screen_settings"] = {"revision": 1, "shortcut_enabled": False, "brightness": 128, "idle_seconds": 120, "home_page": "menu", "menu_items": ["overview", "proxy", "wireguard", "clash"], "language": "zh", "open_at_boot": False, "idle_sleep": True}
-STATE["screen"] = {"available": True, "verified": True, "running": False, "state": "idle", "settings_revision": 1, "shortcut": {"available": True, "message": "Shortcut disabled"}}
+STATE["screen_settings"] = {"revision": 1, "shortcut_enabled": False, "brightness": 178, "idle_seconds": 120, "home_page": "menu", "menu_items": ["overview", "proxy", "clash", "esim", "wifi", "signal", "usb", "power"], "language": "zh", "open_at_boot": False, "idle_sleep": True}
+STATE["screen_lock"] = {"revision": 1, "enabled": True, "has_pin": True, "timeout_seconds": 60, "hide_sensitive": True, "locked": False, "failed_attempts": 0, "max_attempts": 5, "lockout_remaining_secs": 0}
+STATE["screen"] = {"available": True, "verified": True, "running": True, "state": "active", "settings_revision": 1, "shortcut": {"available": True, "message": "Shortcut disabled"}}
 
 # ── eSIM (agent/src/esim.rs): a removable eUICC with two profiles ───────────────
 ESIM_BUSY = "An eSIM job is already running"
@@ -1507,6 +1508,7 @@ ROUTES_GET = {
     "/api/esim": esim_status,
     "/api/screen": lambda: STATE["screen"],
     "/api/screen/settings": lambda: STATE["screen_settings"],
+    "/api/screen/lock": lambda: STATE["screen_lock"],
     "/api/dashboard": dashboard_batch,
     "/api/network/clients": clients,
     "/api/wifi/blocked": blocklist,
@@ -1568,8 +1570,23 @@ ROUTES_GET = {
     "/api/at/port": lambda: {"port": "/dev/at_mdm0", "available": True},
 }
 
+def screen_lock_state(body):
+    act = (body or {}).get("action")
+    lk = STATE["screen_lock"]
+    if act == "lock":
+        if not lk["enabled"] or not lk["has_pin"]:
+            raise ValueError("Enable DevUI PIN lock before locking")
+        lk["locked"] = True
+        return lk
+    if act == "unlock":
+        lk.update(locked=False, failed_attempts=0, lockout_remaining_secs=0)
+        return lk
+    raise ValueError("Unsupported lock action")
+
+
 ROUTES_POST = {
     "/api/dns/doh/test": dns_doh_test,
+    "/api/screen/lock/state": screen_lock_state,
     "/api/clash/subscription/refresh": lambda body: clash_status(),
     "/api/clash/delay": lambda body: (
         {n: STATE["clash_proxies"]["nodes"][n]["delay"] or 0 for g in STATE["clash_proxies"]["groups"] if g["name"] == body.get("name") for n in g["all"]}
@@ -1679,14 +1696,44 @@ class Handler(BaseHTTPRequestHandler):
                 old.update(language=body["language"], revision=old["revision"] + 1)
                 STATE["screen"]["settings_revision"] = old["revision"]
             return self._send({"ok": True, "data": old})
+        if path == "/api/screen/lock":
+            old = STATE["screen_lock"]
+            if body.get("expected_revision") != old["revision"]:
+                return self._send({"ok": False, "error": "DevUI lock settings changed. Reload before saving."}, 409)
+            nxt = dict(old)
+            nxt["revision"] = old["revision"] + 1
+            if body.get("clear_pin"):
+                nxt["has_pin"] = False
+                nxt["enabled"] = False
+                nxt["locked"] = False
+            elif "pin" in body and body["pin"] is not None:
+                p = str(body["pin"])
+                if len(p) != 4 or not p.isdigit():
+                    return self._send({"ok": False, "error": "PIN must be exactly 4 digits"}, 400)
+                nxt["has_pin"] = True
+            if "enabled" in body:
+                nxt["enabled"] = bool(body["enabled"])
+            if "timeout_seconds" in body:
+                ts = int(body["timeout_seconds"])
+                if ts != 0 and not 30 <= ts <= 600:
+                    return self._send({"ok": False, "error": "Auto-lock timeout must be 0 or between 30 and 600 seconds"}, 400)
+                nxt["timeout_seconds"] = ts
+            if "hide_sensitive" in body:
+                nxt["hide_sensitive"] = bool(body["hide_sensitive"])
+            if nxt["enabled"] and not nxt["has_pin"]:
+                return self._send({"ok": False, "error": "Set a 4-digit PIN before enabling screen lock"}, 400)
+            if not nxt["enabled"]:
+                nxt["locked"] = False
+            STATE["screen_lock"] = nxt
+            return self._send({"ok": True, "data": nxt})
         if path == "/api/screen/settings":
             old = STATE["screen_settings"]
             if body.get("expected_revision") != old["revision"]:
                 return self._send({"ok": False, "error": "DevUI settings changed. Reload before saving."}, 409)
             if not 20 <= body.get("brightness", 0) <= 255 or not 30 <= body.get("idle_seconds", 0) <= 600 or not body.get("menu_items"):
                 return self._send({"ok": False, "error": "Invalid DevUI settings"}, 400)
-            if len(body["menu_items"]) > 4:
-                return self._send({"ok": False, "error": "Choose at most four menu items"}, 400)
+            if len(body["menu_items"]) > 14:
+                return self._send({"ok": False, "error": "Too many menu items"}, 400)
             if any(k in body and not isinstance(body[k], bool) for k in ("open_at_boot", "idle_sleep")):
                 return self._send({"ok": False, "error": "Invalid DevUI settings"}, 400)
             STATE["screen_settings"] = {k: body.get(k, old[k]) for k in old if k != "revision"}

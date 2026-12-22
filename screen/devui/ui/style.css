@@ -1,74 +1,116 @@
 * { box-sizing: border-box; }
-/* DevUI's look. The text face is an outline font, so any size renders smoothly; rounded
- * corners are anti-aliased by the renderer.
- *
- * Palette (dark): three surface steps over the background, one accent, three state
- * colours. A colour always means the same thing: blue is "yours to tap or chosen",
- * green is "working", amber is "attention", red is "broken or destructive".
- *   background #0b0e13   surface #151a22   raised #1c232e   hairline #252d3a
- *   text #eef1f5         secondary #a3acb8  tertiary #717a87
- *   accent #4f9cf9       good #3fcf8e       warn #f0b04f     bad #f2706f */
-html, body { margin:0; padding:0; width:320px; height:480px; background:#0b0e13; color:#eef1f5; font-family: sans-serif; font-size:16px; line-height:20px; }
+/* DevUI Fluid OLED aesthetic (Apple HIG / Apple Watch inspired).
+ * Rendered by litehtml + FreeType NotoSansSC + native gradients & Material Symbols Rounded.
+ *   canvas #000000   card #1b2130->#131722   rim #242c3f
+ *   text #f7f9fc     secondary #9aa3b5       tertiary #6d768a
+ *   accent #0a84ff   good #30d158            warn #ff9f0a     bad #ff453a */
+html, body { margin:0; padding:0; width:320px; height:480px; background:#000000; color:#f7f9fc; font-family: sans-serif; font-size:16px; line-height:20px; }
 .box { position:absolute; overflow:hidden; white-space:nowrap; }
 .wrap { white-space:normal; }
-a { text-decoration:none; color:#eef1f5; }
-/* The title bar: a round back button, then the page title. */
-.bar { background:#0b0e13; border-bottom:1px solid #1b222c; }
-.btn { display:block; background:#1c232e; border:1px solid #2a3341; border-radius:14px; text-align:center; font-weight:bold; }
-/* After .btn, which it refines. */
-.back { font-size:28px; border-radius:24px; background:#151a22; border-color:#252d3a; color:#c9d1dc; font-weight:normal; }
-.primary { background:#2f7fe0; border-color:#2f7fe0; color:#ffffff; }
-.danger { background:#2a1517; border-color:#6e2b30; color:#ff9a98; }
-.disabled { background:#11151b; color:#4b5361; border-color:#1a2029; }
-/* The current choice among buttons (backend, proxy mode, presets): the accent, filled. */
-.chosen { background:#13294a; border-color:#3f86e0; color:#9ccbff; }
-.card { background:#151a22; border:1px solid #212935; border-radius:16px; }
-.title { font-size:22px; line-height:30px; font-weight:bold; }
+a { text-decoration:none; color:#f7f9fc; }
+/* Title bar */
+.bar { background:#000000; }
+/* Fluid tactile pill buttons matching PIN keypad lighting */
+.btn { display:block; background:linear-gradient(180deg, #252d3e 0%, #191f2d 100%); border:1px solid #303a52; border-radius:24px; text-align:center; font-weight:bold; }
+.back { font-size:26px; border-radius:99px; background:#1b202c; color:#d8e0ee; font-weight:normal; }
+.primary { background:linear-gradient(180deg, #2f9aff 0%, #0077ed 100%); border:1px solid #5cb2ff; color:#ffffff; }
+.danger { background:linear-gradient(180deg, #3f181f 0%, #260f13 100%); border:1px solid #6e2a34; color:#ff6e66; }
+.disabled { background:#11151f; border:1px solid #1c2231; color:#4b5364; }
+.chosen { background:linear-gradient(180deg, #1b3d70 0%, #12294d 100%); border:1px solid #3886f7; color:#99d0ff; }
+/* Elevated OLED glass cards (solid surface eliminates RGB565 tall-card banding) + tinted atmospheric Hero surfaces */
+.card { background:#161b26; border:1px solid #252e42; border-radius:22px; }
+.hero { background:linear-gradient(180deg, #17233a 0%, #111621 100%); border:1px solid #222f4a; border-radius:24px; }
+.hero-net { background:linear-gradient(180deg, #172947 0%, #111724 100%); border:1px solid #263e69; border-radius:22px; }
+.hero-proxy { background:linear-gradient(180deg, #202247 0%, #121524 100%); border:1px solid #343870; border-radius:22px; }
+.hero-good { background:linear-gradient(180deg, #132e22 0%, #101817 100%); border:1px solid #20523a; border-radius:22px; }
+.hero-teal { background:linear-gradient(180deg, #122d3c 0%, #101720 100%); border:1px solid #204f68; border-radius:22px; }
+.hero-tool { background:linear-gradient(180deg, #2e2214 0%, #171516 100%); border:1px solid #4f3a1f; border-radius:22px; }
+.hero-bad { background:linear-gradient(180deg, #36171c 0%, #181115 100%); border:1px solid #5e2730; border-radius:22px; }
+.title { font-size:21px; line-height:30px; font-weight:bold; }
 .head { font-weight:bold; }
 .big { font-size:32px; line-height:36px; font-weight:bold; }
 .right { text-align:right; }
 .center { text-align:center; }
-.row { display:block; background:#151a22; border:1px solid #212935; border-radius:14px; }
-.row.current { background:#13294a; border-color:#3f86e0; }
-.row.off { background:#0f1318; border-color:#191f28; color:#4b5361; }
-.tile { display:block; background:#151a22; border:1px solid #212935; border-radius:16px; }
-.tile.stock { background:#1d2538; border-color:#3b4d71; }
-.icon { color:#4f9cf9; font-weight:bold; }
-.pill { background:#1c232e; border:1px solid #2a3341; border-radius:8px; text-align:center; }
-/* Section label above a group of controls. */
-.label { color:#a3acb8; font-weight:bold; font-size:14px; }
+.row { display:block; background:linear-gradient(180deg, #1b2130 0%, #131722 100%); border:1px solid #242c3f; border-radius:18px; }
+.row.current { background:linear-gradient(180deg, #1a3866 0%, #12274a 100%); border:1px solid #3583f5; }
+.row.off { background:#10141d; border:1px solid #1a202e; color:#4d5566; }
+/* Apple Settings grouped rows inside a .card + inset hairline divider */
+.grp { display:block; background:transparent; border:none; border-radius:0; }
+.grp.off { color:#525a6e; }
+.grp-hi { background:#16315c; border:none; border-radius:14px; }
+.sep { background:#252e42; }
+.kpi-sep { background:#29344a; }
+/* Stadium-capsule Apple Segmented Control (concentric R_outer 28 = R_inner 24 + pad 4) */
+.seg-track { background:#111520; border:1px solid #232b3e; border-radius:28px; }
+.seg { display:block; background:transparent; border:none; border-radius:24px; text-align:center; font-weight:bold; color:#8f99ad; }
+.seg.chosen { background:linear-gradient(180deg, #2b4773 0%, #1d3254 100%); border:1px solid #4c7ec7; color:#ffffff; }
+.seg.disabled { color:#485063; }
+/* Control Center tiles */
+.tile { display:block; background:#161a24; border:none; border-radius:20px; }
+.tile.on { background:linear-gradient(180deg, #1f2738 0%, #171c28 100%); border:1px solid #28334c; }
+.tile.stock { background:#1c212d; border-radius:22px; }
+.icon { color:#4da6ff; font-weight:bold; }
+.pill { background:#1d2230; border:none; border-radius:99px; text-align:center; }
+.label { color:#8f98ab; font-weight:bold; font-size:13px; }
 .name { position:absolute; left:14px; top:9px; right:34px; font-weight:bold; overflow:hidden; white-space:nowrap; }
-.sub { position:absolute; left:14px; top:31px; right:34px; color:#a3acb8; font-size:14px; overflow:hidden; white-space:nowrap; }
-.chev { position:absolute; right:12px; top:0; color:#5d6673; font-size:22px; }
-.bar-track { background:#232b37; border-radius:3px; }
-.fill { border-radius:3px; }
-/* An on/off switch at the right of a row. */
-.track { background:#2a3341; border-radius:12px; }
-.track.on { background:#2fae74; }
-.knob { background:#f4f6f9; border-radius:9px; }
-.check { border:2px solid #4a5463; border-radius:7px; text-align:center; font-weight:bold; line-height:18px; color:#0b0e13; }
-.check.on { background:#3fcf8e; border-color:#3fcf8e; }
-.badge { border-radius:11px; text-align:center; font-weight:bold; font-size:13px; background:#13294a; color:#9ccbff; }
-.line { background:#212935; }
-.shade { background:#05070a; }
+.sub { position:absolute; left:14px; top:31px; right:34px; color:#9aa3b5; font-size:13px; overflow:hidden; white-space:nowrap; }
+.chev { position:absolute; right:12px; top:0; color:#5a6377; font-size:22px; }
+.bar-track { background:#222a3c; border-radius:99px; }
+.fill { border-radius:99px; }
+.fill-blue { background:linear-gradient(90deg, #0a84ff 0%, #5ac8fa 100%); border-radius:99px; }
+.fill-good { background:linear-gradient(90deg, #28cd41 0%, #5ce677 100%); border-radius:99px; }
+.fill-warn { background:linear-gradient(90deg, #ff9500 0%, #ffc04d 100%); border-radius:99px; }
+.fill-bad { background:linear-gradient(90deg, #ff3b30 0%, #ff6961 100%); border-radius:99px; }
+/* Authentic Apple-style pill toggle switch. */
+.track { background:#2d3548; border-radius:99px; }
+.track.on { background:#30d158; }
+.knob { background:#ffffff; border-radius:99px; }
+.check { border:2px solid #4a5468; border-radius:9px; text-align:center; font-weight:bold; line-height:18px; color:#000000; }
+.check.on { background:#30d158; border-color:#30d158; }
+/* Semantic status pills */
+.badge { border-radius:99px; text-align:center; font-weight:bold; font-size:12px; background:#142d52; color:#6cb8ff; }
+.badge-ok { border-radius:99px; text-align:center; font-weight:bold; font-size:12px; background:#12331f; color:#4ee076; }
+.badge-warn { border-radius:99px; text-align:center; font-weight:bold; font-size:12px; background:#36250e; color:#ffb340; }
+.badge-bad { border-radius:99px; text-align:center; font-weight:bold; font-size:12px; background:#38161a; color:#ff6e66; }
+.badge-muted { border-radius:99px; text-align:center; font-weight:bold; font-size:12px; background:#1f2636; color:#9aa3b5; }
+.line { background:#242b3a; }
+.shade { background:#020305; }
 /* State colours last so they win over .sub and .row. */
-.muted { color:#a3acb8; }
-.faint { color:#717a87; }
-.good { color:#3fcf8e; }
-.warn { color:#f0b04f; }
-.bad { color:#f2706f; }
-.accent { color:#4f9cf9; }
-/* Home: the status card, its large speed figures and the small print. */
-.hero { background:#101a2b; border-color:#1c3252; border-radius:18px; }
-.speed { font-size:30px; line-height:38px; font-weight:bold; }
-.arrow { font-size:20px; line-height:26px; font-weight:bold; }
+.muted { color:#9aa3b5; }
+.faint { color:#6e778c; }
+.good { color:#30d158; }
+.warn { color:#ff9f0a; }
+.bad { color:#ff5b52; }
+.accent { color:#4da6ff; }
+/* Status Home & Swipeable Controls */
+.speed { font-size:36px; line-height:40px; font-weight:bold; color:#ffffff; }
+.arrow-dl { background:#142e57; border-radius:99px; }
+.arrow-ul { background:#10301d; border-radius:99px; }
 .small { font-size:13px; line-height:18px; }
 .tiny { font-size:12px; line-height:16px; }
-/* Home tiles: a tinted chip carries the mark, coloured by what the feature is about. */
-.chip { border-radius:9px; text-align:center; font-size:16px; line-height:26px; }
-.chip.net { background:#12284a; color:#6cb0ff; }
-.chip.proxy { background:#271f47; color:#b29bff; }
-.chip.power { background:#0f2b21; color:#4fd69a; }
-.chip.tool { background:#30250f; color:#f0b04f; }
-.chip.sys { background:#1f2733; color:#b4bfcc; }
-.ring { border:2px solid #6cb0ff; }
+/* Apple Settings gradient squircle icon chips */
+.chip { border-radius:10px; }
+.chip-sm { border-radius:8px; }
+.chip.net { background:linear-gradient(180deg, #3b9bff 0%, #007aff 100%); }
+.chip.teal { background:linear-gradient(180deg, #5ac8fa 0%, #28a8c7 100%); }
+.chip.proxy { background:linear-gradient(180deg, #7c7aff 0%, #5856d6 100%); }
+.chip.power { background:linear-gradient(180deg, #4cd964 0%, #28cd41 100%); }
+.chip.tool { background:linear-gradient(180deg, #ffb340 0%, #ff9500 100%); }
+.chip.sys { background:linear-gradient(180deg, #687187 0%, #495062 100%); }
+.chip.bad { background:linear-gradient(180deg, #ff6961 0%, #d9382e 100%); }
+.chip.off { background:#252b3b; }
+.ring { border:2px solid #64b5ff; }
+/* Sleek circular nav buttons & floating swipe capsule */
+.swipe-bar { display:block; background:#141822; border:none; border-radius:99px; }
+.dot-on { background:#ffffff; border-radius:99px; }
+.dot-off { background:#3d4458; border-radius:99px; }
+.nav-circle { display:block; background:linear-gradient(180deg, #252d3e 0%, #181e2b 100%); border:1px solid #303a52; border-radius:99px; }
+.lock-circle { display:block; background:#1c212e; border:none; border-radius:99px; }
+/* PIN Lock & Security Lockout (borderless iOS circular keypad + perfect circular dots) */
+.pin-key { display:block; background:linear-gradient(180deg, #252b39 0%, #1a1f2b 100%); border:none; border-radius:99px; text-align:center; font-size:25px; font-weight:bold; color:#ffffff; }
+.pin-ghost { display:block; background:transparent; border:none; text-align:center; font-size:14px; font-weight:bold; color:#9aa3b5; }
+.pin-dot { border:2px solid #505a70; border-radius:99px; }
+.pin-dot.filled { background:#ffffff; border-color:#ffffff; border-radius:99px; }
+.pin-halo { background:radial-gradient(circle, #193866 0%, #0d1d38 100%); border:none; border-radius:99px; }
+.warn-halo { background:radial-gradient(circle, #4f1a1f 0%, #2b0f13 100%); border:none; border-radius:99px; }
+.timer-big { font-size:40px; line-height:44px; font-weight:bold; text-align:center; color:#ffffff; }

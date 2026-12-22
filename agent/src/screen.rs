@@ -99,6 +99,8 @@ struct Parts {
     wifi: String,
     tailscale: String,
     tailscale_pass: u64,
+    /// `d`: DoH encryption badge state for the DevUI status home.
+    doh: String,
     /// The pass that read `B`, `K`/`U` and `X`/`x`, and the one that read `M`.
     proxy_pass: u64,
     core_pass: u64,
@@ -121,6 +123,7 @@ impl Parts {
             toolbox: String::new(),
             tailscale: String::new(),
             tailscale_pass: 0,
+            doh: String::new(),
             proxy_pass: 0,
             core_pass: 0,
         }
@@ -239,6 +242,7 @@ pub fn open() -> (u16, Value) {
         .spawn()
     {
         Ok(mut child) => {
+            crate::screen_lock::arm_on_open();
             SUPERVISOR.store(child.id() as i32, Ordering::Release);
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -428,35 +432,13 @@ fn refresh_system(state: &AppState) {
         cpu.overall,
         charging
     );
-    // The chart is a copy of the sampler's ring: no extra reads, sent only when the
-    // Signal page can be opened.
-    let g_line = if signal_wanted() {
-        ipc::speed_record(system::HISTORY_STEP, &state.speed.history())
-    } else {
-        String::new()
-    };
+    // The chart is a copy of the sampler's ring: no extra reads, always sent while the
+    // panel is open so both the Status Home sparkline and the Signal page stay live.
+    let g_line = ipc::speed_record(system::HISTORY_STEP, &state.speed.history());
     PARTS.lock().unwrap().system = o_line + &g_line;
-    if !toolbox_wanted() {
-        let mut parts = PARTS.lock().unwrap();
-        parts.toolbox.clear();
-        parts.wifi.clear();
-    } else if mono().saturating_sub(TOOLBOX_AT.load(Ordering::Relaxed)) >= TOOLBOX_EVERY {
+    if mono().saturating_sub(TOOLBOX_AT.load(Ordering::Relaxed)) >= TOOLBOX_EVERY {
         refresh_toolbox(state, false);
     }
-}
-/// Menu features that read the `H` record (Overview for its USB LAN switch); without one
-/// of them it is never read.
-const TOOLBOX_PAGES: [&str; 6] = ["overview", "wifi", "signal", "usb", "power", "booster"];
-fn toolbox_wanted() -> bool {
-    let s = crate::screen_settings::current();
-    s.menu_items
-        .iter()
-        .chain(std::iter::once(&s.home_page))
-        .any(|p| TOOLBOX_PAGES.contains(&p.as_str()))
-}
-fn signal_wanted() -> bool {
-    let s = crate::screen_settings::current();
-    s.home_page == "signal" || s.menu_items.iter().any(|p| p == "signal")
 }
 /// How often the `H` record is read: it costs a dozen firmware and system calls, so it
 /// follows the panel's two-second status only every ten seconds (and right after an
@@ -629,10 +611,17 @@ fn refresh_proxy_parts() {
     } else {
         String::new()
     };
+    let (doh_code, doh_v) = crate::dns_doh::get();
+    let doh = if doh_code == 200 {
+        ipc::doh_record(&doh_v["data"])
+    } else {
+        String::new()
+    };
     {
         let mut p = PARTS.lock().unwrap();
         if newest(&mut p.tailscale_pass, pass) {
             p.tailscale = ts;
+            p.doh = doh;
         }
     }
     store_proxy_parts(pass, [backend, clash, diagnostics, esim]);
@@ -687,6 +676,8 @@ fn status() -> String {
     }
     // Cached private projection only. Polling never opens a diagnostic session.
     tail.push_str(&crate::imei::screen_records());
+    // DevUI PIN lock runtime & policy projection (never contains PIN or hash).
+    tail.push_str(&crate::screen_lock::ipc_record());
     if result != 0 && failure.0 == done {
         tail.push_str(&format!("E\t{done}\t{}\n", failure.1));
     }
@@ -716,6 +707,7 @@ fn status() -> String {
             &p.toolbox,
             &p.wifi,
             &p.tailscale,
+            &p.doh,
         ],
         &p.devices,
         &tail,
@@ -1073,6 +1065,20 @@ fn request(line: &str) -> String {
     INTEREST.store(mono(), Ordering::Relaxed);
     match ipc::parse(line) {
         Ok(Request::Status) => status(),
+        Ok(Request::PinLock) => {
+            crate::screen_lock::lock_now();
+            "OK\n".into()
+        }
+        Ok(Request::PinVerify(code)) => match crate::screen_lock::verify_pin(&code.0) {
+            Ok(()) | Err(crate::screen_lock::VerifyError::NotConfigured) => "OK\n".into(),
+            Err(crate::screen_lock::VerifyError::Wrong { remaining }) => {
+                format!("ERR Wrong {remaining}\n")
+            }
+            Err(crate::screen_lock::VerifyError::LockedOut { remaining_secs }) => {
+                format!("ERR Locked {remaining_secs}\n")
+            }
+        },
+        Ok(_) if crate::screen_lock::is_locked() => "ERR Locked\n".into(),
         Ok(Request::Groups { offset }) => {
             PROXY_INTEREST.store(mono(), Ordering::Relaxed);
             ipc::groups_page(&PROXIES.lock().unwrap().cache, offset)

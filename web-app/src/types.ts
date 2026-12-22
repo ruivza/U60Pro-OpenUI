@@ -865,6 +865,25 @@ export interface ScreenStatus {
   running: boolean
   state: string
 }
+export interface DevUILockStatus {
+  revision: number
+  enabled: boolean
+  has_pin: boolean
+  timeout_seconds: number
+  hide_sensitive: boolean
+  locked: boolean
+  failed_attempts: number
+  max_attempts: number
+  lockout_remaining_secs: number
+}
+export interface DevUILockUpdate {
+  expected_revision: number
+  enabled?: boolean
+  pin?: string
+  clear_pin?: boolean
+  timeout_seconds?: number
+  hide_sensitive?: boolean
+}
 
 // ── eSIM (agent/src/esim.rs) ──────────────────────────────────────────────────
 

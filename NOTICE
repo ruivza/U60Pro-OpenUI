@@ -33,6 +33,8 @@ scripts/lpac-patches/), deployed as /data/bin/lpac for eSIM management, is a sep
 program under AGPL-3.0-only (libeuicc LGPL-2.1-only, cJSON MIT); see licenses/lpac/.
 The MIT-licensed agent starts it and talks to it over standard input and output.
 The dashboard's QR decoder is jsQR (Apache-2.0), shipped with its licence.
+The dashboard's UI icons use selective offline SVGs from Google Material Symbols Rounded
+(https://github.com/google/material-design-icons, Apache-2.0).
 The eSIM root certificates in agent/certs/ are the public GSMA CI certificates.
 
 The core program attached to releases as `mihomo` is GPL-3.0. scripts/prepare-mihomo.py

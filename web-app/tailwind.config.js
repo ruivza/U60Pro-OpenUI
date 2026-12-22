@@ -19,9 +19,10 @@ export default {
         danger: 'rgb(var(--danger) / <alpha-value>)',
       },
       borderRadius: {
-        '2xl': '16px',
-        xl: '12px',
-        lg: '10px',
+        '3xl': '26px',
+        '2xl': '22px',
+        xl: '14px',
+        lg: '11px',
       },
       // Hairlines and tints: border-line/8, bg-danger/8 and the like.
       opacity: {
@@ -30,8 +31,9 @@ export default {
         12: '0.12',
       },
       boxShadow: {
-        card: '0 1px 2px rgb(var(--shadow) / 0.04), 0 1px 3px rgb(var(--shadow) / 0.06)',
-        pop: '0 12px 32px rgb(var(--shadow) / 0.18), 0 2px 6px rgb(var(--shadow) / 0.08)',
+        card: '0 2px 16px rgb(var(--shadow) / 0.045), 0 0 0 0.5px rgb(var(--line) / 0.055)',
+        float: '0 10px 28px rgb(var(--shadow) / 0.11), 0 0 0 0.5px rgb(var(--line) / 0.06)',
+        pop: '0 14px 36px rgb(var(--shadow) / 0.20), 0 2px 8px rgb(var(--shadow) / 0.08)',
       },
       maxWidth: {
         shell: '72rem',

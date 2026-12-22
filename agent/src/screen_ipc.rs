@@ -29,6 +29,20 @@ pub enum Request {
     /// `power reboot|off`, from the long-press power menu. Not a job: it is accepted while
     /// another job runs.
     Power(Power),
+    /// `pin lock`: locks DevUI immediately from the panel's lock button or idle timer.
+    PinLock,
+    /// `pin verify <4digits>`: verifies a 4-digit PIN synchronously over the root socket.
+    PinVerify(PinCode),
+}
+
+/// Redacted wrapper so a PIN never appears in Debug logs or panic output.
+#[derive(PartialEq, Eq)]
+pub struct PinCode(pub String);
+
+impl std::fmt::Debug for PinCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PinCode(****)")
+    }
 }
 
 /// What the long-press power menu asks for.
@@ -541,6 +555,11 @@ pub fn parse(line: &str) -> Result<Request, &'static str> {
         })),
         ["power", "reboot"] => Ok(Request::Power(Power::Reboot)),
         ["power", "off"] => Ok(Request::Power(Power::Off)),
+        ["pin", "lock"] => Ok(Request::PinLock),
+        ["pin", "verify", code] if crate::screen_lock::valid_pin_digits(code) => {
+            Ok(Request::PinVerify(PinCode((*code).to_owned())))
+        }
+        ["pin", ..] => Err("Invalid PIN request"),
         ["esim", "scan"] => job(Job::Esim(Esim::Scan)),
         ["esim", "reboot"] => job(Job::Esim(Esim::Reboot)),
         ["esim", "enable", g, i] => job(Job::Esim(Esim::Enable {
@@ -675,6 +694,23 @@ pub fn text_bytes(s: &str, max: usize) -> String {
         out
     }
 }
+/// `d`: DNS over HTTPS status for the DevUI status home badge.
+/// Fields: local_active, wg_remote_active, local_healthy.
+pub fn doh_record(v: &Value) -> String {
+    let b = |k: &str| u8::from(v[k] == true);
+    let enabled = v["enabled"] == true || v["local_active"] == true;
+    let remote = v["wg_remote_active"] == true || v["wireguard_remote_doh"] == true;
+    let healthy = v["local_healthy"] == true
+        || v["local_active"] == true
+        || v["clash_managed_active"] == true;
+    format!(
+        "d\t{}\t{}\t{}\n",
+        u8::from(enabled),
+        u8::from(remote),
+        u8::from(healthy || b("local_running") == 1)
+    )
+}
+
 /// `k`: Cloudflare IP optimization. revision, on, running, phase, address, data center,
 /// TLS ms, kbit/s, last run, interval hours, and what stopped the last run (`-` when
 /// nothing did): nonode, offline, clash or failed. The address is a shared Cloudflare edge.
@@ -2334,5 +2370,33 @@ mod tailscale_tests {
             &json!({"active":"tailscale","backends":[{"id":"tailscale","revision":7,"ready":true}]})
         )
         .starts_with("B\ttailscale\t"));
+    }
+
+    #[test]
+    fn pin_and_doh_ipc_records() {
+        assert_eq!(parse("pin lock"), Ok(Request::PinLock));
+        let req = parse("pin verify 4821").unwrap();
+        assert_eq!(req, Request::PinVerify(PinCode("4821".into())));
+        assert!(!format!("{req:?}").contains("4821"));
+        for bad in [
+            "pin",
+            "pin unlock",
+            "pin verify",
+            "pin verify 123",
+            "pin verify 12a4",
+            "pin verify 12345",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            doh_record(&json!({"enabled": true, "local_healthy": true, "wg_remote_active": false})),
+            "d\t1\t0\t1\n"
+        );
+        assert_eq!(
+            doh_record(
+                &json!({"enabled": false, "wg_remote_active": true, "clash_managed_active": true})
+            ),
+            "d\t0\t1\t1\n"
+        );
     }
 }
