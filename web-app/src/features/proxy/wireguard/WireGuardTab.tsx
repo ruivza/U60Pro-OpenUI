@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../data/api'
+import { ApiError } from '../../../data/client'
 import type { Client, WireGuardStatus, WireGuardProfileAction } from '../../../types'
 import { Button, Input, Select } from '../../../ui/controls'
 import { Card, Chip, Stat } from '../../../ui/primitives'
@@ -17,9 +18,10 @@ function bytes(n: number) {
 
 /** WireGuard's settings on the Proxy page; turning it on or off is the backend selector's job. */
 export default function WireGuardTab() {
-  const { epoch, refresh: refreshProxy, status: proxy, switchTo, pending, settingsBusy } = useProxy()
+  const { epoch, refresh: refreshProxy, status: proxy, switchTo, pending, settingsBusy, beginSettingsUpdate, endSettingsUpdate } = useProxy()
   const [section, setSection] = useState<Section>('status')
   const [status, setStatus] = useState<WireGuardStatus | null>(null)
+  const latestStatus = useRef<WireGuardStatus | null>(null)
   const [clients, setClients] = useState<Client[]>([])
   const [error, setError] = useState('')
   const [mode, setMode] = useState<'all' | 'selected'>('all')
@@ -29,6 +31,7 @@ export default function WireGuardTab() {
   const [profileId, setProfileId] = useState('')
   const [renameDraft, setRenameDraft] = useState<{id: number; name: string; revision: number} | null>(null)
   const [busy, setBusy] = useState(false)
+  const [staleConflict, setStaleConflict] = useState(false)
   const initialized = useRef(false)
   const editing = useRef(false)
   const editRevision = useRef(0)
@@ -44,9 +47,9 @@ export default function WireGuardTab() {
     try {
       const [s, c] = await Promise.all([api.wireguard(), api.clients()])
       if (!mounted.current || busyRef.current || current !== generation.current) return
-      setStatus(s); setClients(c); setError('')
+      latestStatus.current = s; setStatus(s); setClients(c); setError('')
       if (!initialized.current || !editing.current) {
-        setMode(s.mode); setMacs(s.macs); editRevision.current = s.revision; initialized.current = true
+        setMode(s.mode); setMacs(s.macs); editRevision.current = s.revision; initialized.current = true; setStaleConflict(false)
       }
     } catch (e) {
       if (mounted.current && current === generation.current) setError(e instanceof Error ? tm(e.message) : t('Unable to load WireGuard'))
@@ -68,38 +71,62 @@ export default function WireGuardTab() {
   }, [epoch, refresh])
 
   async function save() {
-    if (!status || busyRef.current) return
+    if (!latestStatus.current || busyRef.current || !beginSettingsUpdate()) return
     generation.current += 1
     busyRef.current = true; setBusy(true); setError('')
+    let conflict = false
     try {
       const s = await api.wireguardSet({ mode, macs, expected_revision: editRevision.current })
-      void refreshProxy()
       if (!mounted.current) return
-      setStatus(s); setMode(s.mode); setMacs(s.macs); editRevision.current = s.revision; editing.current = false
+      latestStatus.current = s; setStatus(s); setMode(s.mode); setMacs(s.macs); editRevision.current = s.revision; editing.current = false; setStaleConflict(false)
       toast(s.enabled ? t('WireGuard policy applied. Waiting for peer handshake.') : t('Device choices saved. WireGuard remains off.'))
-    } catch (e) { if (mounted.current) { setError(e instanceof Error ? tm(e.message) : t('Unable to apply configuration')); toastError(e, t('WireGuard update failed')) } }
-    finally { busyRef.current = false; if (mounted.current) setBusy(false) }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        conflict = true
+        if (mounted.current && editing.current) setStaleConflict(true)
+      }
+      if (mounted.current) { setError(e instanceof Error ? tm(e.message) : t('Unable to apply configuration')); toastError(e, t('WireGuard update failed')) }
+    } finally {
+      busyRef.current = false
+      endSettingsUpdate()
+      if (mounted.current) setBusy(false)
+      void refreshProxy()
+      if (conflict) void refresh()
+    }
   }
   async function changeProfile(action: WireGuardProfileAction, expectedRevision?: number) {
-    if (!status || busyRef.current) return
-    if (action.action === 'activate' && status.enabled && !(await confirm({title:t('Switch WireGuard profile?'),body:t('Tunnel traffic will briefly pause. Device routing choices will be preserved.'),confirmLabel:t('Switch & apply')}))) return
+    const before = latestStatus.current
+    if (!before || busyRef.current) return
+    if (action.action === 'activate' && before.enabled && !(await confirm({title:t('Switch WireGuard profile?'),body:t('Tunnel traffic will briefly pause. Device routing choices will be preserved.'),confirmLabel:t('Switch & apply')}))) return
     if (action.action === 'delete' && !(await confirm({title:t('Delete saved profile?'),body:t('Its private configuration will be removed.'),confirmLabel:t('Delete'),danger:true}))) return
+    const cur = latestStatus.current
+    if (!cur || busyRef.current || !beginSettingsUpdate()) return
     generation.current += 1
     busyRef.current = true; setBusy(true); setError('')
+    let conflict = false
     try {
-      const s = await api.wireguardSet({expected_revision: expectedRevision ?? (editing.current ? editRevision.current : status.revision), profile: action})
-      // Saving the first profile makes WireGuard selectable; every change moves the revision.
-      void refreshProxy()
+      const s = await api.wireguardSet({expected_revision: expectedRevision ?? (editing.current ? editRevision.current : cur.revision), profile: action})
       if (!mounted.current) return
-      setStatus(s); editRevision.current = s.revision
+      latestStatus.current = s; setStatus(s); editRevision.current = s.revision; setStaleConflict(false)
       // Partial profile actions never discard unsaved device choices.
       if (!editing.current) { setMode(s.mode); setMacs(s.macs) }
       if (action.action === 'save') { setConfig(''); setProfileName(''); setProfileId(String(s.profiles[s.profiles.length - 1].id)) }
       if (action.action === 'delete') setProfileId('')
       toast(action.action === 'activate' ? (s.enabled ? t('Profile applied. Waiting for peer handshake.') : t('Profile selected. WireGuard remains off.')) : t('Saved profiles updated.'))
       return true
-    } catch (e) { if (mounted.current) { setError(e instanceof Error ? tm(e.message) : t('Unable to update profiles')); toastError(e, t('Profile update failed')) } }
-    finally { busyRef.current = false; if (mounted.current) setBusy(false) }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        conflict = true
+        if (mounted.current && editing.current) setStaleConflict(true)
+      }
+      if (mounted.current) { setError(e instanceof Error ? tm(e.message) : t('Unable to update profiles')); toastError(e, t('Profile update failed')) }
+    } finally {
+      busyRef.current = false
+      endSettingsUpdate()
+      if (mounted.current) setBusy(false)
+      void refreshProxy()
+      if (conflict) void refresh()
+    }
   }
   async function importFile(file?: File) {
     if (!file) return
@@ -162,6 +189,25 @@ export default function WireGuardTab() {
         onChange={setSection}
       />
 
+      {staleConflict && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-warn/15 px-3 py-2.5 text-xs text-warn">
+          <span>{t('WireGuard settings changed elsewhere while you had unsaved routing edits.')}</span>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              editing.current = false
+              setStaleConflict(false)
+              setRenameDraft(null)
+              void refresh()
+            }}
+          >
+            {t('Reload latest settings')}
+          </Button>
+        </div>
+      )}
+
       {section === 'status' && steps.length > 0 && <SetupGuide id="wireguard" title={t('Set up WireGuard')} steps={steps} />}
       {section === 'status' && <Card title="WireGuard" action={<Chip tone={status?.connected ? 'ok' : status?.enabled ? 'warn' : 'default'}>{summary}</Chip>}>
         <div className="space-y-4">
@@ -213,7 +259,7 @@ export default function WireGuardTab() {
 
       <Card title={t('Add client configuration')}>
         <div className="space-y-3">
-          <p className="text-xs leading-relaxed text-ink2">{t('Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1380). Shell hooks are not accepted. Saved private keys are never displayed again.')}</p>
+          <p className="text-xs leading-relaxed text-ink2">{t('Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1420). Shell hooks are not accepted. Saved private keys are never displayed again.')}</p>
           <input aria-label={t('Import WireGuard configuration file')} type="file" accept=".conf,.txt" disabled={busy || profiles.length >= 5} className="block w-full text-xs text-ink2 file:mr-3 file:rounded-lg file:border-0 file:bg-surface2 file:px-3 file:py-2 file:text-ink" onChange={e => { void importFile(e.target.files?.[0]); e.target.value = '' }} />
           <label className="block text-xs font-medium text-ink2">{t('Profile name')}<Input aria-label={t('New profile name')} value={profileName} maxLength={48} disabled={busy || profiles.length >= 5} onChange={e => setProfileName(e.target.value)} placeholder={t('e.g. Home VPN')} className="mt-1" /></label>
           <textarea aria-label={t('WireGuard client configuration')} spellCheck={false} autoComplete="off" disabled={busy || profiles.length >= 5} value={config} onChange={e => setConfig(e.target.value)} rows={6} placeholder={ /* i18n-ignore: sample WireGuard config */ '[Interface]\nPrivateKey = …\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = …\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0'} className="w-full resize-y rounded-lg border border-line/15 bg-surface2/50 p-3 font-mono text-xs text-ink outline-none focus:border-accent" />

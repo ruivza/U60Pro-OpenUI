@@ -179,8 +179,9 @@ struct Preview {
 }
 impl Preview {
     fn fresh(&self) -> bool {
-        let t = now();
-        t >= self.epoch && t - self.epoch <= 60 && self.created.elapsed().as_secs() < 60
+        // Use monotonic Instant exclusively so wall-clock corrections (+8 h / -8 h) never
+        // invalidate an active 60 s IMEI confirmation preview.
+        self.created.elapsed().as_secs() < 60
     }
 }
 #[derive(Clone)]
@@ -292,7 +293,7 @@ impl State {
                 if self
                     .snapshot
                     .as_ref()
-                    .is_some_and(|s| now() >= s.stamp && now() - s.stamp <= 60)
+                    .is_some_and(|s| s.captured.elapsed().as_secs() <= 60)
                 {
                     a.push("preview");
                     if self.default_targets().is_some() {
@@ -336,7 +337,7 @@ impl State {
             && self
                 .snapshot
                 .as_ref()
-                .is_some_and(|s| now() >= s.stamp && now() - s.stamp <= 60)
+                .is_some_and(|s| s.captured.elapsed().as_secs() <= 60)
         {
             a.push("preview");
             if self.default_targets().is_some() {
@@ -614,7 +615,7 @@ impl Controller {
     }
     fn preview(&self, s: &mut State, targets: &[Option<String>]) -> Result<()> {
         let old = s.snapshot.as_ref().ok_or("check_required")?;
-        if now() < old.stamp || now() - old.stamp > 60 {
+        if old.captured.elapsed().as_secs() > 60 {
             return Err("snapshot_expired");
         }
         let fresh = self.adapter.inspect()?;

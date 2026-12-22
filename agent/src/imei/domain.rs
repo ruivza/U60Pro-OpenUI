@@ -193,7 +193,7 @@ pub(super) struct Snapshot {
     pub config: Vec<u8>,
     pub mode: u32,
     pub observed: Vec<String>,
-    pub stamp: u64,
+    pub captured: std::time::Instant,
 }
 // Only the pinned native zte_config.c:242-252 live-mode transition is allowed:
 // B31 staging recreates 0x8d00 and boot may add 0x20; B04 stays exactly 0x81a4.

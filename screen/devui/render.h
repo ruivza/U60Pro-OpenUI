@@ -377,12 +377,16 @@ static void rounded_signal_bars(int x, int y, long long rsrp, int no_sim) {
         x + i * 5, y + (16 - hs[i]), hs[i], i < lit ? tone : "#2c3140");
 }
 static void clock_hm(char *out, size_t n) {
+  if (data.extra.has && !data.extra.clock_plausible) {
+    snprintf(out, n, "--:--");
+    return;
+  }
   time_t t = time(NULL);
   struct tm tm_buf;
   if (localtime_r(&t, &tm_buf))
     snprintf(out, n, "%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min);
   else
-    snprintf(out, n, "09:41");
+    snprintf(out, n, "--:--");
 }
 static void render_carousel_dots(int x, int y, int current, int total) {
   int cx = x;
@@ -407,14 +411,18 @@ static void render_status_bar(int allow_lock) {
   char hm[12];
   clock_hm(hm, sizeof(hm));
   box(14, 15, 48, 20, "head", hm);
-  const char *rtag = (up->has && up->state == 'n') ? "Wi-Fi"
+  int mask_info = pin_locked && data.pin_lock.has && data.pin_lock.hide_sensitive;
+  const char *rtag = mask_info ? L("Locked", "已锁定")
+                   : (up->has && up->state == 'n') ? "Wi-Fi"
                    : (tb->has && tb->sim == 0) ? L("No SIM", "无卡")
                    : (tb->has && tb->radio[0]) ? tb->radio : "5G";
   add("<div class=\"box badge\" style=\"left:66px;top:14px;width:56px;height:22px;line-height:22px\">");
   shortened(rtag, 50, 12);
   add("</div>");
   int show_lock = allow_lock && data.pin_lock.has && data.pin_lock.enabled;
-  rounded_signal_bars(show_lock ? 162 : 214, 17, tb->has ? tb->rsrp : NO_FIGURE, tb->has && tb->sim == 0);
+  if (!mask_info) {
+    rounded_signal_bars(show_lock ? 162 : 214, 17, tb->has ? tb->rsrp : NO_FIGURE, tb->has && tb->sim == 0);
+  }
   battery_pill(show_lock ? 193 : 245, 13);
   if (show_lock) {
     add("<a id=\"lockbtn\" href=\"act:lockbtn\" class=\"box\" style=\"left:262px;top:1px;width:48px;height:48px\">"
@@ -918,7 +926,7 @@ static struct {
 /* Non-secret work counters for preview tests and the native synthetic benchmark. */
 static unsigned long long relay_keyboard_scaffold_draws,relay_keyboard_dynamic_draws;
 static int relay_keyboard_active(void) {
-  return page==UPLINK&&relay_view==RV_KEYBOARD&&relay_edit.active&&!dialog;
+  return !pin_locked&&page==UPLINK&&relay_view==RV_KEYBOARD&&relay_edit.active&&!dialog;
 }
 static int relay_keyboard_same_scaffold(void) {
   return relay_keyboard_cache.valid&&relay_keyboard_cache.epoch==relay_key_epoch&&
@@ -970,15 +978,28 @@ static int relay_keyboard_render_cached(struct drm_buf *b,int force) {
   relay_keyboard_cache.revision=relay_key_revision;relay_keyboard_dynamic_draws++;
   return 1;
 }
+static unsigned long long drawn_chart_sig;
+static unsigned long long chart_sig(void) {
+  unsigned long long h = 1469598103934665603ULL ^ (unsigned long long)data.chart.n;
+  for (int i = 0; i < data.chart.n && i < CHART_POINTS; i++) {
+    h = (h ^ data.chart.down[i]) * 1099511628211ULL;
+    h = (h ^ data.chart.up[i]) * 1099511628211ULL;
+  }
+  return h;
+}
 /* Equal HTML skips ordinary pages. Keyboard edit revision, not its static HTML,
- * controls text repaint; structural changes, forced frames and dialogs rebuild. */
+ * controls text repaint; structural changes, forced frames, dialogs, and chart updates rebuild. */
 static int render_changed(struct drm_buf *b, int force) {
   int keyboard=relay_keyboard_render_cached(b,force);
   if(keyboard>=0)return keyboard;
   build_html();
-  if (!force && !relay_keyboard_active() && drawn_valid && !strcmp(html,drawn_html)) return 0;
+  int has_chart = !pin_locked && !dialog && (page == HOME_DASH || page == SIGNAL_PAGE);
+  unsigned long long csig = has_chart ? chart_sig() : 0;
+  if (!force && !relay_keyboard_active() && drawn_valid && !strcmp(html,drawn_html) &&
+      (!has_chart || csig == drawn_chart_sig)) return 0;
   draw_html(b);
   relay_wipe(drawn_html,sizeof(drawn_html));memcpy(drawn_html,html,html_used+1);
+  drawn_chart_sig = csig;
   drawn_valid=1;
   return 1;
 }

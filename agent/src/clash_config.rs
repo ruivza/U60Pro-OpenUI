@@ -13,12 +13,12 @@ pub const FAKE_IP_RANGE: &str = "198.18.0.1/16";
 /// B31 has been seen keeping Beijing time in the system clock as if it were UTC (8 h
 /// ahead), and the firmware's own NITZ/NTP writes it back. VMess, Shadowsocks 2022 and
 /// some REALITY servers reject handshakes that far off, so the core keeps its own
-/// NTP-corrected clock and never writes the system's. ntp.aliyun.com by address, so
-/// time does not wait on DNS.
-const NTP_SERVER: &str = "203.107.6.88";
+/// NTP-corrected clock and never writes the system's. Cloudflare global anycast IPv4 so
+/// time works worldwide without waiting on DNS.
+pub(crate) const NTP_SERVER: &str = "162.159.200.1";
 /// Minutes between syncs; also how long the core waits after a failed sync, such as
 /// the first one at boot before the WAN is up.
-const NTP_INTERVAL: u16 = 5;
+pub(crate) const NTP_INTERVAL: u16 = 5;
 
 /// Top-level subscription keys carried into the generated configuration. Anything
 /// else (listeners, tunnels, controller, iptables, interface/mark, ntp, tls, ...) is dropped.
@@ -72,9 +72,8 @@ const DEFAULT_NAMESERVERS: &[&str] = &[
     "https://8.8.8.8/dns-query",
 ];
 /// Plain-IP bootstrap fallback required by Mihomo's `default-nameserver` validator
-/// (Mihomo rejects `https://` schemes in `default-nameserver`; only invoked when a
-/// subscription specifies domain-based DoH/DoT servers).
-const DEFAULT_BOOTSTRAP_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
+/// (Mihomo rejects `https://` schemes in `default-nameserver`; region-neutral 2 CN + 2 global).
+const DEFAULT_BOOTSTRAP_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
 const DEFAULT_FAKE_IP_FILTER: &[&str] = &[
     "+.lan",
     "+.local",
@@ -718,6 +717,7 @@ pub fn compose(source: &Mapping, o: &Options) -> String {
     tun.insert(key("enable"), Value::Bool(true));
     tun.insert(key("device"), key(o.iface));
     tun.insert(key("stack"), key(o.stack));
+    tun.insert(key("mtu"), Value::Number(1400.into()));
     tun.insert(key("auto-route"), Value::Bool(false));
     tun.insert(key("auto-redirect"), Value::Bool(false));
     tun.insert(key("auto-detect-interface"), Value::Bool(false));

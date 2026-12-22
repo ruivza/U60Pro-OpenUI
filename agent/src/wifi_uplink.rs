@@ -1316,6 +1316,7 @@ iptables -w 2 -A {p}_FWD -i {IFACE} -o br-lan -m conntrack --ctstate RELATED,EST
 iptables -w 2 -A {p}_FWD -i {IFACE} -j DROP
 iptables -w 2 -t nat -A {p}_NAT -o {IFACE} -j MASQUERADE
 iptables -w 2 -t mangle -A {p}_MSS -o {IFACE} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+iptables -w 2 -t mangle -A {p}_MSS -i {IFACE} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 "
     ));
     out.push_str(&hook_script());
@@ -1332,7 +1333,7 @@ fn hook_script() -> String {
             // selected client's fail-closed tunnel guard when Wi-Fi uplink starts after it.
             out.push_str(&format!(
                 "while iptables -w 2 -t filter -C FORWARD -j {c} 2>/dev/null; do iptables -w 2 -t filter -D FORWARD -j {c} || break; done\n\
-                 iptables -w 2 -t filter -I FORWARD \"$(iptables -w 2 -t filter -S FORWARD | awk '$1 == \"-A\" && $2 == \"FORWARD\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(FWD|HOLD)($| )/) last = n }} END {{ print last + 1 }}')\" -j {c}\n"
+                 pos=$(iptables -w 2 -t filter -S FORWARD | awk '$1 == \"-A\" && $2 == \"FORWARD\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(FWD|HOLD)($| )/) last = n }} END {{ print last + 1 }}') && iptables -w 2 -t filter -I FORWARD \"$pos\" -j {c} 2>/dev/null || iptables -w 2 -t filter -A FORWARD -j {c}\n"
             ));
         } else {
             out.push_str(&format!(
@@ -1432,7 +1433,7 @@ ip6tables -w 2 -F {p}_V6
     );
     let doh_mark = crate::dns_doh::BYPASS_MARK;
     for proto in ["udp", "tcp"] {
-        if !cov.lan_all {
+        if !cov.lan_all && !cov.ts_exit_node {
             let exclude_router = cov
                 .lan_router_ip
                 .as_deref()
@@ -2421,11 +2422,14 @@ fn step(rt: &mut Runtime, s: &Settings) -> Result<(), String> {
         }
     }
     let route = rt.view.online || login_active();
-    let doh_coverage = if rt.view.online && !login_active() {
+    let mut doh_coverage = if rt.view.online && !login_active() {
         crate::dns_doh::uplink_coverage()
     } else {
         crate::dns_doh::UplinkCoverage::none()
     };
+    if rt.view.online && !login_active() && crate::tailscale::exit_node_active() {
+        doh_coverage.ts_exit_node = true;
+    }
     if route
         && (!rt.routing
             || rt.doh_coverage != doh_coverage
@@ -2818,13 +2822,23 @@ pub fn relay_action(action: &RelayAction) -> (u16, Value) {
 }
 
 /// Redacted cached rows only. No scan, control socket request, radio operation or tools.
-/// The caller uses this settings load for both R and L so their revisions agree.
-pub fn screen_view() -> (Option<Summary>, String) {
+/// The caller uses this settings load for both R and L so their revisions agree, and passes
+/// the shared `status_now` epoch so `S.stamp - L.stamp` equals pure monotonic scan age.
+pub fn screen_view_at(now_epoch: u64) -> (Option<Summary>, String) {
     let Ok(s) = load() else {
         return (None, String::new());
     };
-    let records = relay_records(&s, &RELAY_SCAN.lock().unwrap_or_else(|e| e.into_inner()));
+    let records = relay_records_at(
+        &s,
+        &RELAY_SCAN.lock().unwrap_or_else(|e| e.into_inner()),
+        now_epoch,
+    );
     (Some(summary_for(&s)), records)
+}
+
+#[allow(dead_code)]
+pub fn screen_view() -> (Option<Summary>, String) {
+    screen_view_at(now_secs())
 }
 
 fn security_word(s: Security) -> &'static str {
@@ -2835,13 +2849,19 @@ fn security_word(s: Security) -> &'static str {
         Security::Wpa2Wpa3 => "wpa2_wpa3",
     }
 }
-fn relay_records(s: &Settings, scan: &RelayScan) -> String {
+fn relay_records_at(s: &Settings, scan: &RelayScan, now_epoch: u64) -> String {
+    // Derive the emitted scan timestamp from monotonic `scan.finished.elapsed()` relative to
+    // the current wall clock so `S.stamp - L.stamp` stays invariant across +/-8 h clock jumps.
+    let emitted_stamp = match scan.finished {
+        Some(fin) => now_epoch.saturating_sub(fin.elapsed().as_secs()),
+        None => scan.stamp,
+    };
     let mut out = format!(
         "L\t{}\t{}\t{}\t{}\t{}\t{}\n",
         s.revision,
         scan.generation,
         scan.state,
-        scan.stamp,
+        emitted_stamp,
         s.networks.len(),
         scan.rows.len()
     );
@@ -3211,7 +3231,7 @@ mod tests {
             u64::MAX,
         )
         .unwrap();
-        let records = relay_records(&s, &scan);
+        let records = relay_records_at(&s, &scan, u64::MAX);
         assert!(records.len() < 12 * 1024);
         assert_eq!(
             records.lines().filter(|l| l.starts_with("l\t")).count(),
@@ -3223,6 +3243,9 @@ mod tests {
         );
         assert!(records.starts_with(&format!("L\t7\t1\tready\t{}\t8\t60\n", u64::MAX)));
         assert!(!records.contains("fixture-only-secret") && !records.contains("not-projected"));
+        // Even if the wall clock jumps forward/backward from scan.stamp, emitted stamp tracks now_epoch.
+        let shifted = relay_records_at(&s, &scan, 1_700_000_000);
+        assert!(shifted.starts_with("L\t7\t1\tready\t1700000000\t8\t60\n"));
     }
     fn empty_runtime() -> Runtime {
         Runtime {
@@ -3657,6 +3680,7 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
             lan_all: true,
             lan_router_ip: None,
             host: true,
+            ts_exit_node: false,
         };
         let with_full = online_script_with_doh(&lease, &full);
         assert!(!with_full.contains("-A OUUP_DNS "));
@@ -3670,6 +3694,7 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
             lan_all: true,
             lan_router_ip: None,
             host: false,
+            ts_exit_node: false,
         };
         let no_host = online_script_with_doh(&lease, &lan_only_no_host);
         assert!(!no_host.contains("-A OUUP_DNS "));
@@ -3683,12 +3708,23 @@ BSS 02:00:00:00:00:05(on wlan0)\n\tfreq: 2412\n\tsignal: -40.00 dBm\n\tcapabilit
             lan_all: false,
             lan_router_ip: Some("192.168.0.1".into()),
             host: true,
+            ts_exit_node: false,
         };
         let partial = online_script_with_doh(&lease, &router_only);
         assert!(partial.contains("OUUP_DNS -i br-lan -m mark --mark 0/0x60000000 ! -d 192.168.0.1/32 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"));
         assert!(partial.contains(&format!(
             "OUUP_OUT -o {IFACE} -m mark --mark 0x10000000/0x10000000 ! -d 10.9.0.1 -p udp --dport 53 -j DNAT --to-destination 10.9.0.1"
         )));
+
+        // Tailscale Exit Node active: OUUP_DNS must yield even when Local DoH is suppressed.
+        let ts_exit = crate::dns_doh::UplinkCoverage {
+            lan_all: false,
+            lan_router_ip: None,
+            host: false,
+            ts_exit_node: true,
+        };
+        let with_ts_exit = online_script_with_doh(&lease, &ts_exit);
+        assert!(!with_ts_exit.contains("-A OUUP_DNS "));
     }
 }
 

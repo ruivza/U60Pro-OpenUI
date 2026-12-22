@@ -9,7 +9,9 @@ import { t } from '../../i18n'
 // The active proxy backend (agent/src/proxy.rs). The Clash and WireGuard views keep their
 // own polls and reload when `epoch` changes.
 
-export const BACKEND_NAMES: Record<ProxyBackendId, string> = { wireguard: 'WireGuard', clash: 'Clash', tailscale: t('Tailscale') }
+export function backendName(id: ProxyBackendId): string {
+  return id === 'wireguard' ? 'WireGuard' : id === 'clash' ? 'Clash' : t('Tailscale')
+}
 
 export const backendOf = (s: ProxyStatus, id: ProxyBackendId) => s.backends.find(b => b.id === id)
 
@@ -39,13 +41,13 @@ export function useProxy() {
 /** Every activation is confirmed; the server, not this dialog, enforces exclusivity. */
 function ask(s: ProxyStatus, target: ProxyChoice) {
   // Tailscale running alongside stays on, so it is not named.
-  const activeNames = s.backends.filter(b => b.enabled && !(s.alongside && b.id === 'tailscale')).map(b => BACKEND_NAMES[b.id]).join(' + ')
+  const activeNames = s.backends.filter(b => b.enabled && !(s.alongside && b.id === 'tailscale')).map(b => backendName(b.id)).join(' + ')
   if (target === 'off') {
     return confirm({ title: t('Turn {name} off?', { name: activeNames || t('Proxy') }), body: t('Settings are kept. Forwarded traffic pauses briefly while rules are removed; then all devices use the normal network.'), confirmLabel: t('Turn off') })
   }
   const ts = backendOf(s, 'tailscale')
   const keepsTailscale = target !== 'tailscale' && !!ts?.enabled && ts.exclusive === false
-  return confirm({ title: t('Activate {name}?', { name: BACKEND_NAMES[target] }), body: keepsTailscale
+  return confirm({ title: t('Activate {name}?', { name: backendName(target) }), body: keepsTailscale
     ? t('Other backends will be turned off, with their settings kept. Tailscale has no exit node and stays connected. Devices may briefly lose internet.')
     : t('Only one network backend can be active. Other backends will be turned off, with their settings kept. Devices may briefly lose internet.'), confirmLabel: t('Activate backend') })
 }
@@ -82,9 +84,11 @@ export function ProxyProvider({ children }: { children: ReactNode }) {
   }, [refresh])
 
   const switchTo = useCallback(async (target: ProxyChoice) => {
+    const initial = latest.current
+    if (!initial || busy.current || (target === initial.active && !initial.conflict)) return false
+    if (!(await ask(initial, target)) || busy.current) return false
     const s = latest.current
-    if (!s || busy.current || (target === s.active && !s.conflict)) return false
-    if (!(await ask(s, target)) || busy.current) return false
+    if (!s || (target === s.active && !s.conflict)) return false
     const revision = (id: ProxyBackendId) => backendOf(s, id)?.revision ?? 0
     generation.current += 1
     busy.current = true; setPending(target)

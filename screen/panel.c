@@ -91,6 +91,7 @@ struct snapshot {
   struct imei_info imei;
   struct pin_lock_info pin_lock;
   struct doh_info doh;
+  struct extra_info extra;
   char failure[97]; /* the agent's message for failed_job */
   struct row rows[MAX_ROWS];
 };
@@ -202,15 +203,22 @@ static void amount(char *out, size_t n, unsigned long long v) {
   else
     snprintf(out, n, "%.1f KB", (double)v / 1024);
 }
+static long long status_received_ms;
 static int stale(void) {
-  return !data.stamp || (unsigned long long)time(NULL) > data.stamp + 10;
+  if (!data.stamp) return 1;
+  if (status_received_ms > 0) return monotonic_ms() - status_received_ms > 10000;
+  return (unsigned long long)time(NULL) > data.stamp + 10;
 }
 static int blocked(void) { return pending || data.busy || stale(); }
 /* Unlike the status head, A has its own observation time. Never control a service
  * from a fresh global snapshot carrying an old (or future-dated) service record. */
 static int admin_fresh(void) {
-  unsigned long long now=(unsigned long long)time(NULL),stamp=data.admin.stamp;
-  return data.admin.has && stamp && stamp<=now && now-stamp<=10;
+  unsigned long long stamp=data.admin.stamp;
+  if (!data.admin.has || !stamp) return 0;
+  if (status_received_ms > 0)
+    return !stale() && data.stamp >= stamp && data.stamp - stamp <= 10;
+  unsigned long long now=(unsigned long long)time(NULL);
+  return stamp<=now && now-stamp<=10;
 }
 static int admin_value(int row) {
   return row==0?data.admin.adb_running:row==1?data.admin.adb_boot:
@@ -364,7 +372,7 @@ static int parse_snapshot(char *buf, struct snapshot *out) {
     else if (!strncmp(line,"I1",2)) {
       if(imei_seen++ || !parse_imei(line,&s.imei))imei_bad=1;
     }
-    else if (line[0] && strchr("ABKkUMXxEQqRHGTthLlwIipd", line[0]) && line[1] == '\t') {
+    else if (line[0] && strchr("ABKkUMXxEQqRHGTthLlwIipdz", line[0]) && line[1] == '\t') {
       char *f[48]; /* H has 41 fields */
       int n = split_tabs(line, f, 48);
       switch (f[0][0]) {
@@ -392,6 +400,7 @@ static int parse_snapshot(char *buf, struct snapshot *out) {
       case 'i': if (s.nwblk < 32 && parse_wifi_blocked(f, n, &s.wblk[s.nwblk])) s.nwblk++; break;
       case 'p': parse_pin_lock(f, n, &s.pin_lock); break;
       case 'd': parse_doh(f, n, &s.doh); break;
+      case 'z': parse_extra(f, n, &s.extra); break;
       }
     }
     else if (line[0] == 'O')
@@ -562,6 +571,7 @@ static void submit(int toggle, int value) {
   }
   send_job(req, kind, toggle == 2 ? chosen_revision : toggle ? data.rev : draft.rev);
 }
+static void enter_pin_lock_cleanup(void);
 #include "devui/actions.h"
 static const char *job_failure(int kind, int result) {
   if (result == 1)
@@ -634,9 +644,25 @@ static void settle_jobs(void) {
   if (kind == JOB_SELECT || kind == JOB_DELAY)
     refresh_page();
 }
+/* Scrub sensitive overlays/editors whenever DevUI enters PIN-locked state. */
+static void enter_pin_lock_cleanup(void) {
+  dialog = 0;
+  if (relay_edit.active) relay_invalidate();
+  if (page == IMEI_PAGE) page = MENU;
+  relay_keyboard_cache.valid = 0;
+  drawn_valid = 0;
+}
 /* After each status: settings, the device draft, pages that are no longer shown, jobs. */
 static void track_status(int changed) {
   int imei_was_open=page==IMEI_PAGE;
+  if (data.extra.has && data.extra.tz[0]) {
+    static char applied_tz[65];
+    if (strcmp(applied_tz, data.extra.tz) != 0) {
+      setenv("TZ", data.extra.tz, 1);
+      tzset();
+      snprintf(applied_tz, sizeof(applied_tz), "%s", data.extra.tz);
+    }
+  }
   if(relay_edit.active&&(page!=UPLINK||!data.relay.has||stale()||relay_edit.rev!=data.uplink.rev||
       (relay_edit.from_scan&&(!relay_scan_fresh()||relay_edit.gen!=data.relay.gen))))relay_invalidate();
   int relay_total=relay_view==RV_SCAN?data.relay.nw:data.relay.ns;
@@ -650,13 +676,18 @@ static void track_status(int changed) {
     if (page == DEVICES) enter_devices();
     else refresh_page();
   }
-  if (menu_visible_count() <= 8) menu_slide = 0;
+  int max_slide = menu_total_tiles() > 8 ? 1 : 0;
+  if (menu_slide > max_slide) menu_slide = max_slide;
   if (data.pin_lock.has) {
     if (!data.pin_lock.enabled) {
       pin_locked = 0; pin_len = 0; relay_wipe(pin_buf, sizeof(pin_buf));
       pin_msg[0] = 0; pin_lockout_until_ms = 0;
     } else {
+      int was_locked = pin_locked;
       pin_locked = data.pin_lock.locked;
+      if (pin_locked && !was_locked) {
+        enter_pin_lock_cleanup();
+      }
       if (!pin_locked) {
         pin_len = 0; relay_wipe(pin_buf, sizeof(pin_buf));
         pin_msg[0] = 0; pin_lockout_until_ms = 0;
@@ -852,6 +883,7 @@ static int run(char *const args[], char *out, size_t cap) {
     if (n >= 0) {
       dup2(n, 0);
       dup2(n, 2);
+      if (n > 2) close(n);
     }
     close(fds[0]);
     close(fds[1]);
@@ -906,6 +938,19 @@ static int restore(void) {
       ok = 0;
   }
   if (touch == 1 && !processes("mtdev2tuio", 0)) {
+    char touch_dev[64] = "/dev/input/event3";
+    for (int i = 0; i < 16; i++) {
+      char p[64], name[128] = {0};
+      snprintf(p, sizeof(p), "/dev/input/event%d", i);
+      int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+      if (fd < 0) continue;
+      int match = ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strstr(name, "sitronix");
+      close(fd);
+      if (match) {
+        snprintf(touch_dev, sizeof(touch_dev), "%s", p);
+        break;
+      }
+    }
     pid_t p = fork();
     if (!p) {
       setsid();
@@ -914,8 +959,9 @@ static int restore(void) {
         dup2(n, 0);
         dup2(n, 1);
         dup2(n, 2);
+        if (n > 2) close(n);
       }
-      execlp("mtdev2tuio", "mtdev2tuio", "/dev/input/event3",
+      execlp("mtdev2tuio", "mtdev2tuio", touch_dev,
              "osc.udp://127.0.0.1:3333/", (char *)NULL);
       _exit(127);
     }
@@ -977,7 +1023,10 @@ static int input_open(struct input_touch *t) {
     close(fd);
   }
   if (t->fd < 0 || t->ax.maximum <= t->ax.minimum ||
-      t->ay.maximum <= t->ay.minimum) return -1;
+      t->ay.maximum <= t->ay.minimum) {
+    if (t->fd >= 0) { close(t->fd); t->fd = -1; }
+    return -1;
+  }
   input_resync(t);
   if(t->resync_failed){close(t->fd);t->fd=-1;return -1;}
   return 0;
@@ -1258,22 +1307,24 @@ static int panel(int heartbeat, int idle_seconds) {
   if (on_level <= 0) on_level = 128;
   screen_awake = 1;
   long long started = monotonic_ms();
-  long long last = monotonic_ms(), next = 0, beat = 0, contact = last, charge_at = 0, lock_tick_at = 0;
+  long long touch_last = monotonic_ms(), sleep_last = touch_last, next = 0, beat = 0, contact = touch_last, charge_at = 0, lock_tick_at = 0;
   int first = 1, settling = 0;
   long long settle_at = 0;
   char reply[49152];
   while (!g_stop && !quitting) {
     long long now = monotonic_ms();
-    /* Auto-lock DevUI when PIN protection is enabled and touch idle exceeds timeout. */
+    /* Auto-lock DevUI when PIN protection is enabled and touch idle exceeds timeout.
+     * Uses `touch_last` (not reset by idle display sleep) so timeout > idle_seconds works. */
     if (data.pin_lock.has && data.pin_lock.enabled && !pin_locked &&
         data.pin_lock.timeout_secs > 0 &&
-        now - last >= (long long)data.pin_lock.timeout_secs * 1000) {
+        now - touch_last >= (long long)data.pin_lock.timeout_secs * 1000) {
       char lr[32];
       if (exchange("pin lock\n", lr, sizeof(lr)) == 0 && !strncmp(lr, "OK", 2)) {
         pin_locked = 1;
         pin_len = 0;
         relay_wipe(pin_buf, sizeof(pin_buf));
         pin_msg[0] = 0;
+        enter_pin_lock_cleanup();
         need_draw = 1;
       }
     }
@@ -1281,14 +1332,29 @@ static int panel(int heartbeat, int idle_seconds) {
       lock_tick_at = now + 1000;
       need_draw = 1;
     }
-    /* Idle: back to the stock UI, or with the owner's choice the screen goes dark and DevUI
-     * stays. An explicit --supervise time, as the recovery check uses, always ends. */
-    if (now - last >= (long long)(idle_seconds ? idle_seconds : settings_idle) * 1000) {
-      if (idle_seconds || !settings_sleep)
+    /* Idle: back to the stock UI, or sleep in DevUI. When PIN lock is enabled, never
+     * exit DevUI to the unlocked stock UI on idle — sleep the display instead. */
+    if (now - sleep_last >= (long long)(idle_seconds ? idle_seconds : settings_idle) * 1000) {
+      int pin_guard = data.pin_lock.has && data.pin_lock.enabled;
+      if (idle_seconds || (!settings_sleep && !pin_guard))
         break;
-      if (screen_awake && screen_toggle(&on_level))
-        goto end;
-      last = now;
+      if (screen_awake) {
+        if (screen_toggle(&on_level))
+          goto end;
+        /* Lock immediately on sleep when configured for wake-only lock (`timeout_secs == 0`). */
+        if (pin_guard && !pin_locked && data.pin_lock.timeout_secs == 0) {
+          char lr[32];
+          if (exchange("pin lock\n", lr, sizeof(lr)) == 0 && !strncmp(lr, "OK", 2)) {
+            pin_locked = 1;
+            pin_len = 0;
+            relay_wipe(pin_buf, sizeof(pin_buf));
+            pin_msg[0] = 0;
+            enter_pin_lock_cleanup();
+            need_draw = 1;
+          }
+        }
+      }
+      sleep_last = now;
     }
     if (now >= next) {
       next = now + 2000;
@@ -1297,6 +1363,7 @@ static int panel(int heartbeat, int idle_seconds) {
       if (exchange("status\n", reply, sizeof(reply)) == 0) {
         contact = now;
         if (parse_snapshot(reply, &incoming)) {
+          status_received_ms = monotonic_ms();
           imei_observe(&incoming.imei,request_started);
           data = incoming;
           int old_brightness = settings_brightness;
@@ -1376,10 +1443,25 @@ static int panel(int heartbeat, int idle_seconds) {
       long long stamp = (long long)ev.time.tv_sec * 1000 + ev.time.tv_usec / 1000;
       int press = power_event(&key, ev.type, ev.code, ev.value, stamp);
       if (press == POWER_SHORT) {
+        int was_awake = screen_awake;
         if (screen_toggle(&on_level)) goto end;
         input.multi = 1;
         input.suppress = 1; /* Reject touch queued across a backlight transition. */
-        last = monotonic_ms();
+        touch_last = monotonic_ms();
+        sleep_last = touch_last;
+        /* Lock on manual screen-off when wake-only PIN lock (`timeout_secs == 0`) is enabled. */
+        if (was_awake && !screen_awake && data.pin_lock.has && data.pin_lock.enabled &&
+            !pin_locked && data.pin_lock.timeout_secs == 0) {
+          char lr[32];
+          if (exchange("pin lock\n", lr, sizeof(lr)) == 0 && !strncmp(lr, "OK", 2)) {
+            pin_locked = 1;
+            pin_len = 0;
+            relay_wipe(pin_buf, sizeof(pin_buf));
+            pin_msg[0] = 0;
+            enter_pin_lock_cleanup();
+            need_draw = 1;
+          }
+        }
       } else if (press == POWER_LONG) held = 1;
     }
     /* A long press opens the power menu, waking a dark screen for it. */
@@ -1387,7 +1469,8 @@ static int panel(int heartbeat, int idle_seconds) {
       if (!screen_awake && screen_toggle(&on_level)) goto end;
       input.multi = 1;
       input.suppress = 1;
-      last = monotonic_ms();
+      touch_last = monotonic_ms();
+      sleep_last = touch_last;
       power_menu();
     }
     power_tick();
@@ -1395,7 +1478,7 @@ static int panel(int heartbeat, int idle_seconds) {
       int draw_before_event=need_draw;
       int activity=input_event(&input,&ev);
       if(activity<0)goto end;
-      if(activity&&screen_awake)last=monotonic_ms();
+      if(activity&&screen_awake){touch_last=monotonic_ms();sleep_last=touch_last;}
       /* Only a NEW action-triggered draw breaks draining. A pending wake redraw
        * must not split a suppressed dark tap across iterations. */
       if (input_draw_boundary(draw_before_event)) break;

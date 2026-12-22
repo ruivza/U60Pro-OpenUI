@@ -46,8 +46,27 @@ impl Binding {
         if *address != desired {
             *address = desired;
             self.generation.fetch_add(1, Ordering::Release);
+            crate::egress::notify_uplink_change();
+            crate::dns_doh::wake();
+            rebind_dropbear_async();
         }
     }
+}
+
+/// Re-runs the root-owned Dropbear launcher after a LAN IP transition so `:2222` rebinds
+/// from the old `br-lan` address to the new one without needing a reboot.
+fn rebind_dropbear_async() {
+    use std::os::unix::fs::MetadataExt;
+    const SCRIPT: &str = "/data/local/tmp/start_dropbear.sh";
+    let Ok(meta) = fs::symlink_metadata(SCRIPT) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("/bin/sh").arg(SCRIPT).status();
+    });
 }
 fn configured_ip() -> Option<String> {
     ubus::uci_get("zwrt_router.network.lan_ipaddr")

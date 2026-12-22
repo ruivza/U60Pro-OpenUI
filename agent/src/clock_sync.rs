@@ -16,16 +16,21 @@
 
 use crate::{clash_diag::http_date, storage};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     fs,
     path::Path,
     process::Command,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FILE: &str = "/data/local/tmp/openui-clock-anchor.json";
+const TZ_FILE: &str = "/data/local/tmp/openui-timezone.json";
 const CA: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// Any epoch below this is implausible (2026-06-01 UTC).
 const FLOOR: u64 = 1_780_000_000;
@@ -49,6 +54,300 @@ const SITES: [(&str, &str); 4] = [
     ("1.1.1.1", "/"),
     ("8.8.8.8", "/"),
 ];
+
+/// Plain-HTTP port-80 endpoints used ONLY to gather an unauthenticated `-attime` hint
+/// during cold boot before OpenSSL 3 strictly validates TLS certificates against `SITES`.
+/// Omits `8.8.8.8:80` (which does not serve HTTP) and includes global + CN endpoints.
+const HTTP_HINT_SITES: [(&str, &str); 4] = [
+    ("223.5.5.5", "/resolve?name=alidns.com&type=1"),
+    ("cloud.tencent.com", "/"),
+    ("1.1.1.1", "/"),
+    ("connectivitycheck.gstatic.com", "/generate_204"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimezoneConfig {
+    posix_tz: String,
+    label: String,
+}
+
+static TZ_CACHE: OnceLock<Mutex<TimezoneConfig>> = OnceLock::new();
+static FORCE_SYNC: AtomicBool = AtomicBool::new(false);
+
+fn parse_tz_name(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix('<') {
+        let (inside, after) = rest.split_once('>')?;
+        if !(2..=10).contains(&inside.len())
+            || !inside
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'))
+        {
+            return None;
+        }
+        return Some(after);
+    }
+    let len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    if !(3..=10).contains(&len) {
+        return None;
+    }
+    Some(&s[len..])
+}
+
+fn parse_tz_offset(s: &str) -> Option<&str> {
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    let h_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=2).contains(&h_len) {
+        return None;
+    }
+    let hours: u32 = rest[..h_len].parse().ok()?;
+    if hours > 24 {
+        return None;
+    }
+    let mut cur = &rest[h_len..];
+    for max_part in [59u32, 59u32] {
+        let Some(after_colon) = cur.strip_prefix(':') else {
+            break;
+        };
+        let d_len = after_colon
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if d_len != 2 {
+            return None;
+        }
+        let val: u32 = after_colon[..2].parse().ok()?;
+        if val > max_part {
+            return None;
+        }
+        cur = &after_colon[2..];
+    }
+    Some(cur)
+}
+
+fn valid_dst_rule(rule: &str) -> bool {
+    let (date_part, time_part) = match rule.split_once('/') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rule, None),
+    };
+    let date_ok = if let Some(m) = date_part.strip_prefix('M') {
+        let parts: Vec<&str> = m.split('.').collect();
+        parts.len() == 3
+            && parts[0]
+                .parse::<u8>()
+                .is_ok_and(|mo| (1..=12).contains(&mo))
+            && parts[1].parse::<u8>().is_ok_and(|wk| (1..=5).contains(&wk))
+            && parts[2].parse::<u8>().is_ok_and(|dy| dy <= 6)
+    } else if let Some(j) = date_part.strip_prefix('J') {
+        j.parse::<u16>().is_ok_and(|d| (1..=365).contains(&d))
+    } else {
+        date_part.parse::<u16>().is_ok_and(|d| d <= 365)
+    };
+    if !date_ok {
+        return false;
+    }
+    match time_part {
+        None => true,
+        Some(t) => parse_tz_offset(t).is_some_and(str::is_empty),
+    }
+}
+
+/// Validates strict POSIX.1-2008 `std offset [dst [offset][,start[/time],end[/time]]]` grammar.
+/// Supports both alphabetic (`AEST-10AEDT,M10.1.0,M4.1.0/3`) and quoted numeric (`<+08>-8`)
+/// abbreviations while rejecting file-path `TZ` strings (`:/dev/...`, `/proc/...`, `..`).
+pub(crate) fn validate_posix_tz(raw: &str) -> Result<String, String> {
+    let tz = raw.trim();
+    if tz == "UTC" {
+        return Ok("UTC0".into());
+    }
+    if tz == "GMT" {
+        return Ok("GMT0".into());
+    }
+    if tz.len() < 3
+        || tz.len() > 64
+        || tz.starts_with(':')
+        || tz.starts_with('/')
+        || tz.contains("..")
+    {
+        return Err("Invalid POSIX timezone string".into());
+    }
+    let after_std = parse_tz_name(tz).ok_or_else(|| {
+        "POSIX timezone must start with a valid abbreviation (e.g. AEST-10 or <+08>-8)".to_string()
+    })?;
+    let after_off = parse_tz_offset(after_std).ok_or_else(|| {
+        "POSIX timezone must include a valid UTC offset (e.g. UTC0, CST-8, AEST-10)".to_string()
+    })?;
+    if after_off.is_empty() {
+        return Ok(tz.to_string());
+    }
+    let after_dst = parse_tz_name(after_off)
+        .ok_or_else(|| "Invalid DST abbreviation in POSIX timezone".to_string())?;
+    let after_dst_off = if after_dst.is_empty() || after_dst.starts_with(',') {
+        after_dst
+    } else {
+        parse_tz_offset(after_dst)
+            .ok_or_else(|| "Invalid DST offset in POSIX timezone".to_string())?
+    };
+    if after_dst_off.is_empty() {
+        return Ok(tz.to_string());
+    }
+    let Some(rules) = after_dst_off.strip_prefix(',') else {
+        return Err("Invalid POSIX timezone DST transition rule".into());
+    };
+    let Some((start, end)) = rules.split_once(',') else {
+        return Err("POSIX timezone DST rule must specify start and end transitions".into());
+    };
+    if end.contains(',') || !valid_dst_rule(start) || !valid_dst_rule(end) {
+        return Err("Invalid POSIX timezone DST transition rule".into());
+    }
+    Ok(tz.to_string())
+}
+
+fn load_initial_timezone() -> TimezoneConfig {
+    if let Ok(bytes) = fs::read(TZ_FILE) {
+        if let Ok(cfg) = serde_json::from_slice::<TimezoneConfig>(&bytes) {
+            if validate_posix_tz(&cfg.posix_tz).is_ok() {
+                return cfg;
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string("/etc/TZ") {
+        if let Ok(tz) = validate_posix_tz(&raw) {
+            return TimezoneConfig {
+                label: tz.clone(),
+                posix_tz: tz,
+            };
+        }
+    }
+    TimezoneConfig {
+        posix_tz: "UTC0".into(),
+        label: "UTC".into(),
+    }
+}
+
+fn tz_lock() -> &'static Mutex<TimezoneConfig> {
+    TZ_CACHE.get_or_init(|| Mutex::new(load_initial_timezone()))
+}
+
+pub(crate) fn current_posix_tz() -> String {
+    tz_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .posix_tz
+        .clone()
+}
+
+/// Reader-writer lock serializing `settimeofday` steps against critical sections (such as
+/// pinned upstream IMEI helpers waiting on `CLOCK_REALTIME` condvars) with zero TOCTOU.
+static CLOCK_STEP_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) struct ClockStepDefer(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+
+pub(crate) fn defer_clock_steps() -> ClockStepDefer {
+    ClockStepDefer(CLOCK_STEP_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn sync_system_etc_tz(posix_tz: &str) {
+    // Best-effort sync of OpenWrt `/etc/TZ` so CLI tools (`date`, `logread`) match too.
+    // Skip write when content is already identical to avoid unnecessary NAND wear on boot.
+    let expected = format!("{posix_tz}\n");
+    if fs::read_to_string("/etc/TZ").ok().as_deref() == Some(expected.as_str()) {
+        return;
+    }
+    let _ = fs::write("/etc/TZ", expected);
+}
+
+pub fn timezone_get() -> (u16, Value) {
+    let cfg = tz_lock().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (synced, corrections, last_delta) = {
+        let guard = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|st| (st.anchor.is_some(), st.corrections, st.last_delta))
+            .unwrap_or((false, 0, None))
+    };
+    (
+        200,
+        json!({
+            "ok": true,
+            "data": {
+                "posix_tz": cfg.posix_tz,
+                "label": cfg.label,
+                "utc_epoch": wall(),
+                "clock_plausible": clock_plausible(),
+                "synced": synced,
+                "skew_s": skew(),
+                "corrections": corrections,
+                "last_delta_s": last_delta,
+            }
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimezoneUpdate {
+    posix_tz: Option<String>,
+    label: Option<String>,
+    sync_now: Option<bool>,
+}
+
+pub fn timezone_set(body: &[u8]) -> (u16, Value) {
+    let req: TimezoneUpdate = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                400,
+                json!({"ok": false, "error": "Invalid timezone request"}),
+            )
+        }
+    };
+    if req.posix_tz.is_none() && req.sync_now != Some(true) {
+        return (
+            400,
+            json!({"ok": false, "error": "Provide posix_tz or sync_now"}),
+        );
+    }
+    if let Some(raw_tz) = req.posix_tz {
+        let posix_tz = match validate_posix_tz(&raw_tz) {
+            Ok(tz) => tz,
+            Err(e) => return (400, json!({"ok": false, "error": e})),
+        };
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(char::is_control)
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| posix_tz.clone());
+        let cfg = TimezoneConfig {
+            posix_tz: posix_tz.clone(),
+            label,
+        };
+        let bytes = match serde_json::to_vec(&cfg) {
+            Ok(b) => b,
+            Err(_) => return (500, json!({"ok": false, "error": "Cannot encode timezone"})),
+        };
+        let mut guard = tz_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if storage::atomic_write(Path::new(TZ_FILE), &bytes).is_err() {
+            return (
+                500,
+                json!({"ok": false, "error": "Cannot save timezone settings"}),
+            );
+        }
+        *guard = cfg;
+        sync_system_etc_tz(&posix_tz);
+    }
+    if req.sync_now == Some(true) {
+        FORCE_SYNC.store(true, Ordering::Release);
+    }
+    timezone_get()
+}
 
 fn probe_target(path: &str, start: u64) -> String {
     let sep = if path.contains('?') { '&' } else { '?' };
@@ -324,11 +623,20 @@ fn openssl_bootstrap(host: &str, path: &str, hint: u64) -> Option<Sample> {
 
 fn agree(seen: &mut Vec<Sample>, sample: Sample) -> Option<Sample> {
     for s in seen.iter() {
-        let prev = s.at(sample.boot)?;
-        if prev.abs_diff(sample.utc) <= AGREE_SPREAD_SECS {
+        // Threads may finish out of order (`sample.boot < s.boot`); always project the
+        // earlier boot timestamp forward to the later one and skip any invalid entry.
+        let (earlier, later) = if sample.boot >= s.boot {
+            (*s, sample)
+        } else {
+            (sample, *s)
+        };
+        let Some(projected) = earlier.at(later.boot) else {
+            continue;
+        };
+        if projected.abs_diff(later.utc) <= AGREE_SPREAD_SECS {
             return Some(Sample {
-                utc: (prev + sample.utc) / 2,
-                ..sample
+                utc: (projected + later.utc) / 2,
+                boot: later.boot,
             });
         }
     }
@@ -336,6 +644,10 @@ fn agree(seen: &mut Vec<Sample>, sample: Sample) -> Option<Sample> {
     None
 }
 
+/// Collects plain-HTTP `Date` hints concurrently, preferring a 2-source quorum within a short
+/// grace window so a single fast captive portal or skewed middlebox cannot DoS cold-start
+/// TLS `-attime` bootstrap, while falling back to a single plausible response quickly on
+/// restricted networks.
 fn race_hint<F>(sites: &'static [(&'static str, &'static str)], probe: F) -> Option<Sample>
 where
     F: Fn(&'static str, &'static str) -> Option<Sample> + Send + Sync + 'static,
@@ -350,7 +662,31 @@ where
         });
     }
     drop(tx);
-    rx.into_iter().flatten().next()
+    let mut seen = Vec::new();
+    let mut first: Option<Sample> = None;
+    let mut grace_deadline: Option<Instant> = None;
+    loop {
+        let next = match grace_deadline {
+            None => rx.recv().ok(),
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => rx.recv_timeout(rem).ok(),
+                _ => break,
+            },
+        };
+        let Some(res) = next else {
+            break;
+        };
+        if let Some(s) = res {
+            if first.is_none() {
+                first = Some(s);
+                grace_deadline = Some(Instant::now() + Duration::from_millis(350));
+            }
+            if let Some(pair) = agree(&mut seen, s) {
+                return Some(pair);
+            }
+        }
+    }
+    first
 }
 
 fn race_agree<F>(
@@ -395,7 +731,9 @@ where
 }
 
 fn cold_start() -> Option<Sample> {
-    let hint = race_hint(&SITES, |h, p| curl_probe(h, p, false).ok().flatten())?;
+    let hint = race_hint(&HTTP_HINT_SITES, |h, p| {
+        curl_probe(h, p, false).ok().flatten()
+    })?;
     let (agreed, _) = race_agree(&SITES, move |host, path| {
         let h = hint.at(boot_seconds());
         Ok(h.and_then(|utc| openssl_bootstrap(host, path, utc)))
@@ -416,6 +754,9 @@ fn measure() -> Option<Sample> {
 }
 
 fn set_clock(utc: u64) -> bool {
+    let Ok(_step_guard) = CLOCK_STEP_LOCK.try_write() else {
+        return false;
+    };
     let tv = libc::timeval {
         tv_sec: utc as _,
         tv_usec: 0,
@@ -438,12 +779,19 @@ pub fn start() {
         ..State::default()
     });
 
+    // Ensure persisted POSIX timezone is loaded and mirrored to `/etc/TZ` on boot.
+    let initial_tz = current_posix_tz();
+    if Path::new(TZ_FILE).exists() {
+        sync_system_etc_tz(&initial_tz);
+    }
+
     thread::spawn(move || {
         let mut saved = anchor.map(|s| s.boot);
         let (tx, rx) = mpsc::channel::<Option<Sample>>();
         loop {
             let mut checkpoint = None;
             let corrected;
+            let large_step;
             let probe;
             {
                 let mut guard = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -459,15 +807,25 @@ pub fn start() {
                         eprintln!("[clock] no HTTPS consensus; retrying with backoff");
                     }
                 }
-                corrected = state.repair(boot, wall(), set_clock);
+                corrected = if CLOCK_STEP_LOCK.try_write().is_ok() {
+                    state.repair(boot, wall(), set_clock)
+                } else {
+                    false
+                };
+                large_step = corrected && state.last_delta.is_some_and(|d| d.abs() >= 60);
                 // Never block the local drift guard (or any caller) on DNS or TLS.
-                probe = !state.busy && boot >= state.next;
+                let forced = FORCE_SYNC.swap(false, Ordering::AcqRel);
+                probe = !state.busy && (forced || boot >= state.next);
                 if probe {
                     state.busy = true;
                 }
             }
             if corrected {
                 crate::dns_doh::wake();
+            }
+            if large_step {
+                crate::wireguard::notify_clock_step();
+                crate::clash::notify_clock_step();
             }
             if probe {
                 let send = tx.clone();
@@ -526,6 +884,35 @@ mod tests {
         let agreed = add(1_793_018_006, 10).unwrap();
         assert_eq!(agreed.utc, 1_793_018_006);
         assert_eq!(agreed.boot, 10);
+
+        // Out-of-order completion (`sample.boot < s.boot`) still forms valid consensus.
+        let mut ooo = Vec::new();
+        assert!(agree(
+            &mut ooo,
+            Sample {
+                utc: 1_793_000_002,
+                boot: 102
+            }
+        )
+        .is_none());
+        let pair = agree(
+            &mut ooo,
+            Sample {
+                utc: 1_793_000_001,
+                boot: 101,
+            },
+        )
+        .unwrap();
+        assert_eq!(pair.utc, 1_793_000_002);
+        assert_eq!(pair.boot, 102);
+
+        // POSIX timezone validator accepts global/DST strings and rejects shell/garbage input.
+        assert!(validate_posix_tz("UTC0").is_ok());
+        assert!(validate_posix_tz("CST-8").is_ok());
+        assert!(validate_posix_tz("AEST-10AEDT,M10.1.0,M4.1.0/3").is_ok());
+        assert!(validate_posix_tz("IST-5:30").is_ok());
+        assert!(validate_posix_tz("CST-8;reboot").is_err());
+        assert!(validate_posix_tz("1234").is_err());
     }
 
     #[test]
@@ -681,5 +1068,39 @@ mod tests {
             })
         );
         assert!(hint_started.elapsed() < Duration::from_millis(800));
+    }
+
+    #[test]
+    fn posix_tz_validation_accepts_quoted_numeric_and_blocks_paths() {
+        for ok in [
+            "UTC",
+            "GMT",
+            "UTC0",
+            "CST-8",
+            "JST-9",
+            "<+08>-8",
+            "<+07>-7",
+            "<-03>3",
+            "IST-5:30",
+            "AEST-10AEDT,M10.1.0,M4.1.0/3",
+            "ACST-9:30ACDT,M10.1.0,M4.1.0/3",
+            "EST5EDT,M3.2.0,M11.1.0",
+            "GMT0BST,M3.5.0/1,M10.5.0",
+        ] {
+            assert!(validate_posix_tz(ok).is_ok(), "expected ok: {ok}");
+        }
+        for bad in [
+            "",
+            ":/proc/kmsg",
+            ":/dev/fb0",
+            "/etc/passwd1",
+            "a/../../dev/ttyMSM0",
+            "BAD;rm -rf /",
+            "AEST-25",
+            "AEST-10AEDT,M13.1.0,M4.1.0/3",
+            "AB-10",
+        ] {
+            assert!(validate_posix_tz(bad).is_err(), "expected err: {bad}");
+        }
     }
 }

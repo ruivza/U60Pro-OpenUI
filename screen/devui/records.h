@@ -348,6 +348,19 @@ static void parse_doh(char **f, int n, struct doh_info *d) {
   d->remote_on = atoi(f[2]) != 0;
   d->healthy = atoi(f[3]) != 0;
 }
+/* z clock_plausible posix_tz charge_mode direct_floor */
+struct extra_info {
+  int has, clock_plausible, direct_floor;
+  char tz[65], charge_mode[16];
+};
+static void parse_extra(char **f, int n, struct extra_info *z) {
+  if (n < 5) return;
+  z->has = 1;
+  z->clock_plausible = atoi(f[1]) != 0;
+  COPY(z->tz, f[2]);
+  COPY(z->charge_mode, f[3]);
+  z->direct_floor = atoi(f[4]);
+}
 /* I mac band signal secs ip name: a Wi-Fi station. i mac name: a blocked MAC. */
 struct wifi_sta { char mac[18], ip[16], name[49]; int band; long long signal; unsigned long long secs; };
 struct wifi_blocked { char mac[18], name[49]; };

@@ -18,14 +18,14 @@ const pages: { id: DevUIPageId; title: string; description: string }[] = [
   { id: 'wifi', title: N_('Wi-Fi'), description: N_('2.4 GHz & 5 GHz radio switches, SSID and connected client count') },
   { id: 'signal', title: N_('Signal'), description: N_('Live RSRP / SINR / band metrics and 5G SA / NSA / 4G mode switch') },
   { id: 'usb', title: N_('USB & TTL'), description: N_('RNDIS / NCM / ECM USB mode and TTL presets or a custom value') },
-  { id: 'power', title: N_('Battery & Charge'), description: N_('Real-time voltage / current / health and 70% / 80% / 90% / 100% charge limits') },
+  { id: 'power', title: N_('Battery & Charge'), description: N_('Real-time voltage / current / health, direct power and charge limits') },
   { id: 'booster', title: N_('Booster'), description: N_('One-tap ZTE bloatware cleanup and Linux pagecache drop for lower load') },
   { id: 'profiles', title: N_('Saved profiles'), description: N_('Switch between your saved VPN profiles') },
   { id: 'devices', title: N_('Device routing'), description: N_('Choose which devices use WireGuard') },
 ]
 /** Up to 14 features fit cleanly across swipeable Controls pages (8 per page + Status Home). */
 const MAX_MENU_ITEMS = 14
-const TWO_PAGE_PRESET: DevUIPageId[] = ['proxy', 'clash', 'esim', 'uplink', 'wifi', 'signal', 'usb', 'power']
+const TWO_PAGE_PRESET: DevUIPageId[] = ['proxy', 'clash', 'esim', 'uplink', 'wifi', 'signal', 'power']
 const THREE_PAGE_PRESET: DevUIPageId[] = ['overview', 'proxy', 'clash', 'esim', 'uplink', 'wifi', 'signal', 'usb', 'power', 'booster', 'wireguard', 'tailscale']
 const CLASSIC_PRESET: DevUIPageId[] = ['overview', 'proxy', 'clash', 'esim']
 // i18n-ignore: each language is named in its own language
@@ -50,7 +50,7 @@ export default function DevUIPage() {
   const [error, setError] = useState('')
   const [loadError, setLoadError] = useState('')
   const [message, setMessage] = useState('')
-  const mutating = useRef(false)
+  const mutating = useRef(0)
   const editing = useRef(false)
   const mounted = useRef(false)
   const generation = useRef(0)
@@ -59,7 +59,7 @@ export default function DevUIPage() {
     mounted.current = true
     let reading = false
     const refresh = async () => {
-      if (reading || mutating.current || document.hidden) return
+      if (reading || mutating.current > 0 || document.hidden) return
       reading = true
       const current = generation.current
       try {
@@ -76,7 +76,7 @@ export default function DevUIPage() {
           if (!editing.current) setDraft(c)
         }
       } catch (e) {
-        if (mounted.current) setLoadError(e instanceof Error ? e.message : t('Unable to read DevUI settings'))
+        if (mounted.current && current === generation.current) setLoadError(e instanceof Error ? e.message : t('Unable to read DevUI settings'))
       } finally {
         reading = false
       }
@@ -96,8 +96,8 @@ export default function DevUIPage() {
   }
 
   async function save() {
-    if (!draft) return
-    mutating.current = true
+    if (!draft || mutating.current > 0) return
+    mutating.current++
     setBusy(true)
     setError('')
     setMessage('')
@@ -115,14 +115,16 @@ export default function DevUIPage() {
       if (mounted.current) setError(e instanceof Error ? e.message : t('Unable to save DevUI settings'))
     } finally {
       generation.current++
-      mutating.current = false
+      mutating.current--
       if (mounted.current) setBusy(false)
     }
   }
 
   async function reload() {
+    if (mutating.current > 0) return
     if (editing.current && !(await confirm({ title: t('Discard unsaved DevUI settings?'), body: t('Reload the settings saved on the device.'), confirmLabel: t('Reload') }))) return
-    mutating.current = true
+    if (mutating.current > 0) return
+    mutating.current++
     setBusy(true)
     generation.current++
     setError('')
@@ -139,13 +141,14 @@ export default function DevUIPage() {
       if (mounted.current) setError(e instanceof Error ? e.message : t('Unable to reload settings'))
     } finally {
       generation.current++
-      mutating.current = false
+      mutating.current--
       if (mounted.current) setBusy(false)
     }
   }
 
   async function change(open: boolean) {
-    mutating.current = true
+    if (mutating.current > 0) return
+    mutating.current++
     setBusy(true)
     setError('')
     generation.current++
@@ -156,13 +159,15 @@ export default function DevUIPage() {
       if (mounted.current) setError(e instanceof Error ? e.message : t('Screen action failed'))
     } finally {
       generation.current++
-      mutating.current = false
+      mutating.current--
       if (mounted.current) setBusy(false)
     }
   }
 
   async function updateLock(patch: { enabled?: boolean; pin?: string; clear_pin?: boolean; timeout_seconds?: number; hide_sensitive?: boolean }, okText: string) {
-    if (!lock) return
+    if (!lock || mutating.current > 0) return
+    mutating.current++
+    generation.current++
     setLockBusy(true)
     setError('')
     setMessage('')
@@ -177,11 +182,16 @@ export default function DevUIPage() {
     } catch (e) {
       if (mounted.current) setError(e instanceof Error ? e.message : t('Unable to update DevUI lock'))
     } finally {
+      generation.current++
+      mutating.current--
       if (mounted.current) setLockBusy(false)
     }
   }
 
   async function setLockAction(action: 'lock' | 'unlock') {
+    if (mutating.current > 0) return
+    mutating.current++
+    generation.current++
     setLockBusy(true)
     setError('')
     setMessage('')
@@ -194,12 +204,15 @@ export default function DevUIPage() {
     } catch (e) {
       if (mounted.current) setError(e instanceof Error ? e.message : t('Unable to update DevUI lock'))
     } finally {
+      generation.current++
+      mutating.current--
       if (mounted.current) setLockBusy(false)
     }
   }
 
   const stale = draft && settings && draft.revision !== settings.revision
-  const slideCount = (draft?.menu_items.length ?? 0) > 8 ? 3 : 2
+  // Page 2 always includes the fixed Stock UI tile alongside selected features.
+  const slideCount = ((draft?.menu_items.length ?? 0) + 1) > 8 ? 3 : 2
 
   return (
     <div className="space-y-4">
@@ -392,7 +405,7 @@ export default function DevUIPage() {
                 <SquircleIcon tone="teal" size="sm"><IEyeOff size={18} filled /></SquircleIcon>
                 <div className="min-w-0">
                   <p className="text-[14.5px] font-semibold text-ink">{t('Hide sensitive info while locked')}</p>
-                  <p className="text-[12px] text-ink3">{t('Only show clock, signal and battery until unlocked')}</p>
+                  <p className="text-[12px] text-ink3">{t('Only show clock, lock status and battery until unlocked')}</p>
                 </div>
               </div>
               <Toggle
@@ -504,7 +517,7 @@ export default function DevUIPage() {
               {t('Swipe carousel layout')}
               <span className="float-right font-semibold text-accent">{t('{n} pages', { n: slideCount })}</span>
               <span className="mt-2 block text-xs font-normal text-ink3">
-                {t('Page 1 shows key live status; swipe for 2×4 control cards (splits into 3 pages when over 8 items).')}
+                {t('Page 1 shows key live status; swipe for 2×4 control cards (splits into 3 pages when over 7 items plus Stock UI).')}
               </span>
             </div>
           </div>
@@ -532,7 +545,7 @@ export default function DevUIPage() {
       >
         <p className="mb-3 text-xs leading-relaxed text-ink2">
           {t('Choose the controls shown on the device. Hiding a menu item does not disable its network feature. Stock UI and Back remain available.')}{' '}
-          {t('Up to 8 features fit on Page 2; choosing 9–14 items automatically adds Page 3. Saved profiles and Device routing stay reachable from the WireGuard page.')}
+          {t('Up to 7 features (+ Stock UI) fit on Page 2; choosing 8–14 items automatically adds Page 3. Saved profiles and Device routing stay reachable from the WireGuard page.')}
         </p>
         <div className="divide-y divide-line/8">
           {pages.map((p) => (

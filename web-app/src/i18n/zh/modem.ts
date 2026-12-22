@@ -132,7 +132,7 @@ export default {
   'TTL clamping disabled': 'TTL 修改已停用',
   'Failed to clear TTL': '清除 TTL 失败',
   'TTL clamping': 'TTL 修改',
-  'Overrides the TTL / hop limit on LAN ingress traffic to prevent carrier tethering detection. Applied immediately and persists across reboots.': '改写 LAN 入站流量的 TTL / 跳数限制，防止运营商检测到共享上网。立即生效，重启后依然保留。',
+  'Overrides the TTL / hop limit on LAN ingress traffic to prevent carrier tethering detection. Router forwarding subtracts 1 (so 65 egresses as 64); applies to forwarded and WireGuard traffic (not Clash TUN sockets). Applied immediately and persists across reboots.': '改写 LAN 入站流量的 TTL / 跳数限制以防止运营商检测共享上网。路由器转发会减 1（因此设 65 实际发出 64）；适用于常规转发与 WireGuard 流量（不作用于 Clash TUN 用户态连接）。立即生效，重启后保留。',
   'Checking status…': '正在检查状态…',
   'Active (TTL={ttl})': '已生效（TTL={ttl}）',
   'Update': '更新',

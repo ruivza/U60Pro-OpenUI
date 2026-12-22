@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { powerAction } from '../../app/power'
 import { api } from '../../data/api'
 import { API_BASE } from '../../data/client'
 import { formatUptime } from '../../format'
 import { t, tm, N_ } from '../../i18n'
-import type { DeviceInfo, SimInfo, UsbStatus } from '../../types'
+import type { DeviceInfo, SimInfo, SystemTimezone, UsbStatus } from '../../types'
 import { ILogout, IPower, IRefresh, IRestart } from '../../icons'
-import { Button, Toggle } from '../../ui/controls'
+import { Button, Field, Input, Select, Toggle } from '../../ui/controls'
 import { confirm, toast, toastError } from '../../ui/feedback'
-import { Card, Row } from '../../ui/primitives'
+import { Card, Chip, Row } from '../../ui/primitives'
 import FirmwareLockSection from './FirmwareLockSection'
 import ServiceAccessSection from './ServiceAccessSection'
 
@@ -220,6 +220,203 @@ function UsbSection() {
   )
 }
 
+// ── Clock & timezone ──────────────────────────────────────────────────────────
+
+const TIMEZONE_PRESETS: { label: string; posix: string; iana?: string[] }[] = [
+  { label: N_('Australia — Sydney / Melbourne (AEST/AEDT)'), posix: 'AEST-10AEDT,M10.1.0,M4.1.0/3', iana: ['Australia/Sydney', 'Australia/Melbourne', 'Australia/Hobart', 'Australia/Canberra'] },
+  { label: N_('Australia — Brisbane (AEST)'), posix: 'AEST-10', iana: ['Australia/Brisbane', 'Australia/Lindeman'] },
+  { label: N_('Australia — Adelaide (ACST/ACDT)'), posix: 'ACST-9:30ACDT,M10.1.0,M4.1.0/3', iana: ['Australia/Adelaide', 'Australia/Broken_Hill'] },
+  { label: N_('Australia — Perth (AWST)'), posix: 'AWST-8', iana: ['Australia/Perth'] },
+  { label: N_('New Zealand — Auckland (NZST/NZDT)'), posix: 'NZST-12NZDT,M9.5.0,M4.1.0/3', iana: ['Pacific/Auckland'] },
+  { label: N_('China / Hong Kong / Singapore / Taipei (UTC+8)'), posix: 'CST-8', iana: ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Singapore', 'Asia/Taipei', 'Asia/Chongqing', 'Asia/Macau'] },
+  { label: N_('Japan / Korea (UTC+9)'), posix: 'JST-9', iana: ['Asia/Tokyo', 'Asia/Seoul'] },
+  { label: N_('United Kingdom — London (GMT/BST)'), posix: 'GMT0BST,M3.5.0/1,M10.5.0', iana: ['Europe/London'] },
+  { label: N_('Central Europe — Berlin / Paris (CET/CEST)'), posix: 'CET-1CEST,M3.5.0,M10.5.0/3', iana: ['Europe/Berlin', 'Europe/Paris', 'Europe/Rome', 'Europe/Madrid', 'Europe/Amsterdam', 'Europe/Zurich', 'Europe/Vienna'] },
+  { label: N_('US — Eastern (EST/EDT)'), posix: 'EST5EDT,M3.2.0,M11.1.0', iana: ['America/New_York', 'America/Toronto', 'America/Detroit'] },
+  { label: N_('US — Central (CST/CDT)'), posix: 'CST6CDT,M3.2.0,M11.1.0', iana: ['America/Chicago', 'America/Winnipeg'] },
+  { label: N_('US — Mountain (MST/MDT)'), posix: 'MST7MDT,M3.2.0,M11.1.0', iana: ['America/Denver', 'America/Edmonton'] },
+  { label: N_('US — Pacific (PST/PDT)'), posix: 'PST8PDT,M3.2.0,M11.1.0', iana: ['America/Los_Angeles', 'America/Vancouver'] },
+  { label: N_('UTC (UTC+0)'), posix: 'UTC0', iana: ['UTC', 'Etc/UTC'] },
+]
+
+function detectBrowserPosixTz(): { posix: string; label: string } {
+  try {
+    const iana = Intl.DateTimeFormat().resolvedOptions().timeZone
+    const matched = TIMEZONE_PRESETS.find((p) => p.iana?.includes(iana))
+    if (matched) return { posix: matched.posix, label: iana }
+    const offsetMins = new Date().getTimezoneOffset() // minutes west of UTC (matches POSIX sign!)
+    const sign = offsetMins >= 0 ? '+' : '-'
+    const abs = Math.abs(offsetMins)
+    const h = Math.floor(abs / 60)
+    const m = abs % 60
+    const posix = m === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(m).padStart(2, '0')}`
+    return { posix, label: iana || posix }
+  } catch {
+    return { posix: 'UTC0', label: 'UTC' }
+  }
+}
+
+function TimezoneSection() {
+  const [tz, setTz] = useState<SystemTimezone | null>(null)
+  const [posix, setPosix] = useState('')
+  const [label, setLabel] = useState('')
+  const [busy, setBusy] = useState(false)
+  const dirtyRef = useRef(false)
+  const mountedRef = useRef(true)
+  const syncTimerRef = useRef<number | null>(null)
+
+  const load = useCallback(async (forceDraft = false) => {
+    try {
+      const data = await api.systemTimezone()
+      if (!mountedRef.current) return
+      setTz(data)
+      if (forceDraft || !dirtyRef.current) {
+        setPosix(data.posix_tz)
+        setLabel(data.label)
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    void load(true)
+    return () => {
+      mountedRef.current = false
+      if (syncTimerRef.current != null) window.clearTimeout(syncTimerRef.current)
+    }
+  }, [load])
+
+  const presetMatch = TIMEZONE_PRESETS.find((p) => p.posix === posix)?.posix ?? '__custom__'
+
+  async function save(nextPosix = posix, nextLabel = label) {
+    const trimmed = nextPosix.trim()
+    if (!trimmed) return
+    setBusy(true)
+    try {
+      const updated = await api.systemTimezoneSet({ posix_tz: trimmed, label: nextLabel.trim() || trimmed })
+      if (!mountedRef.current) return
+      dirtyRef.current = false
+      setTz(updated)
+      setPosix(updated.posix_tz)
+      setLabel(updated.label)
+      toast(t('Timezone saved'))
+    } catch (e) {
+      toastError(e, t('Failed to save timezone'))
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+
+  async function syncNow() {
+    setBusy(true)
+    try {
+      const updated = await api.systemTimezoneSet({ sync_now: true })
+      if (!mountedRef.current) return
+      setTz(updated)
+      toast(t('Clock sync triggered'))
+      if (syncTimerRef.current != null) window.clearTimeout(syncTimerRef.current)
+      syncTimerRef.current = window.setTimeout(() => void load(false), 2500)
+    } catch (e) {
+      toastError(e, t('Failed to trigger clock sync'))
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }
+
+  return (
+    <Card
+      title={t('Clock & timezone')}
+      action={
+        tz ? (
+          <Chip tone={tz.synced ? 'ok' : tz.clock_plausible ? 'default' : 'warn'}>
+            {tz.synced ? t('Clock synced') : tz.clock_plausible ? t('Plausible') : t('Unsynced')}
+          </Chip>
+        ) : undefined
+      }
+    >
+      <div className="space-y-3">
+        <p className="text-[12px] text-ink2">
+          {t('Sets the local timezone for the touchscreen clock, SMS timestamps, and system tools. System time stays in UTC and syncs automatically over TLS.')}
+        </p>
+
+        {tz && (
+          <div className="grid grid-cols-1 gap-2 rounded-lg bg-surface2/50 px-3 py-2 text-[12px] sm:grid-cols-2">
+            <div>
+              <span className="text-ink3">{t('Active timezone')}: </span>
+              <span className="font-mono font-medium text-ink">{tz.posix_tz}</span>
+            </div>
+            <div>
+              <span className="text-ink3">{t('Device UTC clock')}: </span>
+              <span className="tnum font-medium text-ink">
+                {tz.clock_plausible ? new Date(tz.utc_epoch * 1000).toISOString().replace('T', ' ').slice(0, 19) + 'Z' : t('Waiting for sync')}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <Field label={t('Region preset')}>
+            <Select
+              aria-label={t('Region preset')}
+              value={presetMatch}
+              disabled={busy}
+              onChange={(e) => {
+                const chosen = TIMEZONE_PRESETS.find((p) => p.posix === e.target.value)
+                if (chosen) {
+                  dirtyRef.current = true
+                  setPosix(chosen.posix)
+                  setLabel(chosen.iana?.[0] ?? chosen.posix)
+                }
+              }}
+            >
+              {TIMEZONE_PRESETS.map((p) => (
+                <option key={p.posix} value={p.posix}>{t(p.label)}</option>
+              ))}
+              <option value="__custom__">{t('Custom POSIX TZ')}</option>
+            </Select>
+          </Field>
+          <Field label={t('POSIX TZ string')} hint={t('POSIX sign is inverted: UTC+10 is AEST-10, UTC-5 is EST5.')}>
+            <Input
+              value={posix}
+              disabled={busy}
+              onChange={(e) => {
+                dirtyRef.current = true
+                setPosix(e.target.value)
+                setLabel(e.target.value)
+              }}
+              placeholder="AEST-10AEDT,M10.1.0,M4.1.0/3"
+              className="font-mono"
+            />
+          </Field>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="primary" loading={busy} disabled={!posix.trim()} onClick={() => void save()}>
+            {t('Save timezone')}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              const detected = detectBrowserPosixTz()
+              setPosix(detected.posix)
+              setLabel(detected.label)
+              void save(detected.posix, detected.label)
+            }}
+          >
+            {t('Use browser timezone')}
+          </Button>
+          <Button variant="ghost" disabled={busy} onClick={() => void syncNow()}>
+            <IRefresh size={14} /> {t('Sync clock now')}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
 // ── Settings tab ──────────────────────────────────────────────────────────────
 
 export default function SettingsTab({ onLogout }: { onLogout: () => void }) {
@@ -278,6 +475,7 @@ export default function SettingsTab({ onLogout }: { onLogout: () => void }) {
         </Card>
       </div>
 
+      <TimezoneSection />
       <UsbSection />
       <ServiceAccessSection />
       <FirmwareLockSection />

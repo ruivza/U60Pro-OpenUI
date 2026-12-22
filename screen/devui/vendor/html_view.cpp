@@ -40,7 +40,8 @@ static inline void put_px(int x, int y, int r, int g, int b, int a)
     uint16_t *p = &g_fb[dy * g_pitch_px + dx];
     if (a < 255) {
         uint16_t o = *p;
-        int orr = ((o >> 11) & 0x1F) << 3, og = ((o >> 5) & 0x3F) << 2, ob = (o & 0x1F) << 3;
+        int r5 = (o >> 11) & 0x1F, g6 = (o >> 5) & 0x3F, b5 = o & 0x1F;
+        int orr = (r5 << 3) | (r5 >> 2), og = (g6 << 2) | (g6 >> 4), ob = (b5 << 3) | (b5 >> 2);
         r = (r * a + orr * (255 - a)) / 255;
         g = (g * a + og * (255 - a)) / 255;
         b = (b * a + ob * (255 - a)) / 255;
@@ -57,7 +58,8 @@ static inline void put_px_dither(int x, int y, int r, int g, int b, int a)
     uint16_t *p = &g_fb[dy * g_pitch_px + dx];
     if (a < 255) {
         uint16_t o = *p;
-        int orr = ((o >> 11) & 0x1F) << 3, og = ((o >> 5) & 0x3F) << 2, ob = (o & 0x1F) << 3;
+        int r5 = (o >> 11) & 0x1F, g6 = (o >> 5) & 0x3F, b5 = o & 0x1F;
+        int orr = (r5 << 3) | (r5 >> 2), og = (g6 << 2) | (g6 >> 4), ob = (b5 << 3) | (b5 >> 2);
         r = (r * a + orr * (255 - a)) / 255;
         g = (g * a + og * (255 - a)) / 255;
         b = (b * a + ob * (255 - a)) / 255;
@@ -971,7 +973,7 @@ extern "C" void html_view_sparkline(int x, int y, int w, int h,
         if (down[i] > vmax) vmax = down[i];
         if (up[i] > vmax) vmax = up[i];
     }
-    vmax = vmax + vmax / 8;
+    double vmax_d = (double)vmax * 1.125;
 
     auto sample = [&](const unsigned *arr, int col) -> float {
         double t = (double)col / (double)(w - 1) * (double)(n - 1);
@@ -988,20 +990,20 @@ extern "C" void html_view_sparkline(int x, int y, int w, int h,
     for (int col = 0; col < w; col++) {
         float dv = sample(down, col);
         float uv = sample(up, col);
-        float dfy = (float)(y + h - 3) - (dv / (float)vmax) * (float)(h - 7);
-        float ufy = (float)(y + h - 2) - (uv / (float)vmax) * (float)(h - 7);
+        float dfy = (float)(y + h - 3) - (float)((double)dv / vmax_d) * (float)(h - 7);
+        float ufy = (float)(y + h - 2) - (float)((double)uv / vmax_d) * (float)(h - 7);
         int py = (int)(dfy + 0.5f);
         if (py < y + 2) py = y + 2;
         if (py > y + h - 2) py = y + h - 2;
         last_dy = py;
 
-        /* Vertical smooth fade gradient beneath download curve. */
+        /* Vertical smooth fade gradient beneath download curve (avoid double-dither). */
         int span = (y + h - 1) - py;
         if (span > 0) {
             for (int yy = py; yy < y + h; yy++) {
                 int dist = yy - py;
                 int a = 82 * (span - dist) / span;
-                if (a > 2) put_px_dither(x + col, yy, 10, 132, 255, a);
+                if (a > 2) put_px(x + col, yy, 10, 132, 255, a);
             }
         }
 

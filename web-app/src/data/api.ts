@@ -43,6 +43,8 @@ import type {
   DnsConfig,
   DnsDohStatus,
   DnsDohTestResult,
+  SystemTimezone,
+  SystemTimezoneUpdate,
   DnsDohUpdate,
   HomeData,
   KillBloatResult,
@@ -385,14 +387,21 @@ export function mapSignal(d: Record<string, unknown>): SignalInfo {
   }
 }
 
+function finiteNum(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
 function mapBattery(d: Record<string, unknown>): BatteryInfo {
+  const voltageUv = finiteNum(d.voltage_uv)
+  const tempTenths = finiteNum(d.temperature)
+  const currentUa = finiteNum(d.current_ua)
   return {
     percent: d.capacity as number,
     charging: d.status === 'Charging',
     status: typeof d.status === 'string' ? d.status : undefined,
-    voltage_mv: d.voltage_uv ? Math.round((d.voltage_uv as number) / 1000) : undefined,
-    temperature_c: d.temperature ? (d.temperature as number) / 10 : undefined,
-    current_ma: d.current_ua ? Math.round((d.current_ua as number) / 1000) : undefined,
+    voltage_mv: voltageUv != null ? Math.round(voltageUv / 1000) : undefined,
+    temperature_c: tempTenths != null ? tempTenths / 10 : undefined,
+    current_ma: currentUa != null ? Math.round(currentUa / 1000) : undefined,
   }
 }
 
@@ -891,6 +900,9 @@ export const api = {
 
   // System
   top: () => get('/api/system/top').then((d) => d as unknown as ProcessListResult),
+  systemTimezone: () => get('/api/system/timezone').then((d) => d as unknown as SystemTimezone),
+  systemTimezoneSet: (body: SystemTimezoneUpdate) =>
+    put('/api/system/timezone', body).then((d) => d as unknown as SystemTimezone),
   killBloat: () =>
     post('/api/system/kill-bloat', { all: true }, { 'X-Confirm': 'true' }).then(
       (d) => d as unknown as KillBloatResult,

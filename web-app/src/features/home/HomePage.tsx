@@ -210,7 +210,14 @@ export default function HomePage({ onNavigate }: { onNavigate?: (g: Group) => vo
   const carrierCount = (signal?.lte_carriers.length ?? 0) + (signal?.nr_carriers.length ?? 0)
 
   const ttlValue = controls.ttl ? (controls.ttl.active ? String(controls.ttl.ttl_value ?? '') : '0') : ''
-  const limit = controls.charge ? (controls.charge.charge_limit_enabled ? String(controls.charge.charge_limit) : '100') : ''
+  const chargeMode = controls.charge?.mode ?? (controls.charge?.charge_limit_enabled ? 'limit' : 'normal')
+  const limit = controls.charge
+    ? chargeMode === 'direct'
+      ? 'direct'
+      : chargeMode === 'limit'
+        ? String(controls.charge.charge_limit)
+        : '100'
+    : ''
   const active = controls.proxy?.active
   const proxyActive = active === 'wireguard' || active === 'clash' || active === 'tailscale'
   const proxyName = active === 'wireguard' ? 'WireGuard' : active === 'clash' ? 'Clash' : active === 'tailscale' ? t('Tailscale') : active === 'off' ? t('Off') : '—'
@@ -220,6 +227,7 @@ export default function HomePage({ onNavigate }: { onNavigate?: (g: Group) => vo
   const usbLan = controls.usbLan
   const usbLanValue = usbLan ? (usbLan.enabled ? 'on' : 'off') : ''
 
+  const liveDirectPower = Boolean(controls.charge?.direct_power_active) && battery?.status !== 'Discharging'
   const dl = splitSpeed(speed?.rx_bps)
   const ul = splitSpeed(speed?.tx_bps)
 
@@ -375,12 +383,13 @@ export default function HomePage({ onNavigate }: { onNavigate?: (g: Group) => vo
                   {battery?.percent != null ? `${battery.percent}%` : '—'}
                 </span>
                 <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold ${
-                  battery?.charging ? 'bg-ok/12 text-ok' : 'bg-surface2 text-ink2'
+                  liveDirectPower ? 'bg-ok/12 text-ok' : battery?.charging ? 'bg-ok/12 text-ok' : 'bg-surface2 text-ink2'
                 }`}>
-                  {battery?.charging ? <IBolt size={13} filled className="charge-breathe" /> : <IBattery size={13} />}
-                  {battery?.charging ? t('Charging')
-                    : battery?.status === 'Not charging' ? t('Charging stopped')
-                      : battery?.status === 'Full' ? t('Full') : t('On battery')}
+                  {battery?.charging || liveDirectPower ? <IBolt size={13} filled className={battery?.charging ? 'charge-breathe' : ''} /> : <IBattery size={13} />}
+                  {liveDirectPower ? t('Direct power')
+                    : battery?.charging ? t('Charging')
+                      : battery?.status === 'Not charging' ? t('Charging stopped')
+                        : battery?.status === 'Full' ? t('Full') : t('On battery')}
                 </span>
               </div>
               <Meter
@@ -390,7 +399,13 @@ export default function HomePage({ onNavigate }: { onNavigate?: (g: Group) => vo
                 charging={!!battery?.charging}
               />
               <div className="mt-2 flex justify-between text-[12px] text-ink3">
-                <span>{controls.charge?.charge_limit_enabled ? `${t('Charge limit')} ${controls.charge.charge_limit}%` : t('Charge limit')}</span>
+                <span>
+                  {chargeMode === 'direct'
+                    ? t('Direct power')
+                    : chargeMode === 'limit' && controls.charge
+                      ? `${t('Charge limit')} ${controls.charge.charge_limit}%`
+                      : t('Charge limit')}
+                </span>
                 <span className="tnum">{battery?.temperature_c != null ? `${battery.temperature_c.toFixed(1)}°C` : '—'}</span>
               </div>
             </div>
@@ -532,20 +547,35 @@ export default function HomePage({ onNavigate }: { onNavigate?: (g: Group) => vo
           <SettingRow
             tone="orange"
             icon={<IBattery size={18} filled />}
-            title={t('Charge limit')}
-            desc={battery ? `${battery.percent}% · ${battery.temperature_c != null ? `${battery.temperature_c.toFixed(1)}°C` : '—'}` : undefined}
+            title={t('Charge & direct power')}
+            desc={
+              battery
+                ? [
+                    liveDirectPower ? t('Direct power') : null,
+                    `${battery.percent}%`,
+                    battery.temperature_c != null ? `${battery.temperature_c.toFixed(1)}°C` : '—',
+                  ].filter(Boolean).join(' · ')
+                : undefined
+            }
             right={
               <Segmented
                 value={limit}
                 disabled={busy}
-                options={['70', '80', '90', '100'].map((v) => ({ value: v, label: `${v}%` }))}
+                options={[
+                  { value: 'direct', label: t('Direct power') },
+                  { value: '80', label: '80%' },
+                  { value: '90', label: '90%' },
+                  { value: '100', label: '100%' },
+                ]}
                 onChange={(v) =>
                   v !== limit && void run(
                     () =>
                       api.chargeControlSet(
-                        v === '100'
-                          ? { charge_limit_enabled: false, charging_stopped: false }
-                          : { charge_limit_enabled: true, charge_limit: Number(v), hysteresis: 10 },
+                        v === 'direct'
+                          ? { mode: 'direct' }
+                          : v === '100'
+                            ? { mode: 'normal' }
+                            : { mode: 'limit', charge_limit: Number(v) },
                       ),
                     t('Charge limit updated'),
                   )

@@ -85,14 +85,34 @@ impl Drop for StopGuard {
     }
 }
 
+fn at_response_complete(buf: &str) -> bool {
+    // Only consider complete CR/LF-terminated lines so substrings like "NOKIA" or a
+    // partially received `+CME ERROR: <code>` never prematurely terminate the read.
+    let complete_prefix = match buf.rfind(['\r', '\n']) {
+        Some(idx) => &buf[..idx],
+        None => return false,
+    };
+    complete_prefix.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(
+            trimmed,
+            "OK" | "ERROR" | "NO CARRIER" | "NO DIALTONE" | "BUSY"
+        ) || trimmed.starts_with("+CME ERROR:")
+            || trimmed.starts_with("+CMS ERROR:")
+    })
+}
+
 fn raw_send(port_path: &str, command: &str, timeout_secs: u64) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let rd = OpenOptions::new()
         .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(port_path)
         .map_err(|e| format!("open read {port_path}: {e}"))?;
 
     let mut wr = OpenOptions::new()
         .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(port_path)
         .map_err(|e| format!("open write {port_path}: {e}"))?;
 
@@ -135,9 +155,41 @@ fn raw_send(port_path: &str, command: &str, timeout_secs: u64) -> Result<String,
     });
 
     std::thread::sleep(std::time::Duration::from_millis(50));
+    // Discard any stale buffered modem output from a previously timed-out command before
+    // writing the new command so `at_response_complete` cannot immediately match an old `OK`.
+    buffer.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
-    wr.write_all(format!("{command}\r\n").as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
+    let payload = format!("{command}\r\n");
+    let mut written = 0usize;
+    let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while written < payload.len() {
+        match wr.write(&payload.as_bytes()[written..]) {
+            Ok(0) => return Err("write: short write".into()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(rem) = write_deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err("write: timed out waiting for AT port".into());
+                };
+                let mut pfd = libc::pollfd {
+                    fd: wr.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let wait_ms = rem.as_millis().min(50) as libc::c_int;
+                // SAFETY: valid single pollfd on live `wr` fd.
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(format!("write poll: {err}"));
+                    }
+                }
+            }
+            Err(e) => return Err(format!("write: {e}")),
+        }
+    }
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
     loop {
@@ -145,7 +197,7 @@ fn raw_send(port_path: &str, command: &str, timeout_secs: u64) -> Result<String,
             break;
         }
         let buf = buffer.lock().unwrap_or_else(|e| e.into_inner());
-        if buf.contains("OK") || buf.contains("ERROR") {
+        if at_response_complete(&buf) {
             break;
         }
         drop(buf);

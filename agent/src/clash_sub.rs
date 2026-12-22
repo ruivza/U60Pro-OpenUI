@@ -32,6 +32,7 @@ pub fn valid_url(url: &str) -> bool {
             !r.is_empty() && !r.starts_with('/') && !r.starts_with('@') && !r.starts_with(':')
         })
         && url.bytes().all(|b| b.is_ascii_graphic())
+        && !crate::validate::url_host_disallowed(url)
 }
 pub fn valid_user_agent(ua: &str) -> bool {
     !ua.is_empty()
@@ -63,10 +64,11 @@ fn curl_config(url: &str, user_agent: &str, proxy: Option<&str>) -> String {
     c
 }
 
-/// Status and headers of the final response after redirects.
-fn parse_headers(text: &str) -> (u16, Vec<(String, String)>) {
-    let block = text
-        .split("\r\n\r\n")
+/// Status and headers of the final response block (handling HTTP CONNECT proxy blocks too).
+pub(crate) fn parse_headers(text: &str) -> (u16, Vec<(String, String)>) {
+    let normalized = text.replace("\r\n", "\n");
+    let block = normalized
+        .split("\n\n")
         .map(str::trim)
         .filter(|b| b.starts_with("HTTP/"))
         .last()
@@ -147,7 +149,32 @@ fn filename(value: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+pub(crate) fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.chars().any(char::is_control) {
+        return None;
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    let (scheme, rest) = base.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if let Some(after) = loc.strip_prefix("//") {
+        return Some(format!("{scheme}://{after}"));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{loc}"));
+    }
+    let base_no_query = base.split(['?', '#']).next().unwrap_or(base);
+    let prefix = match base_no_query.rfind('/') {
+        Some(idx) if idx >= scheme.len() + 3 + authority.len() => &base_no_query[..=idx],
+        _ => return Some(format!("{scheme}://{authority}/{loc}")),
+    };
+    Some(format!("{prefix}{loc}"))
+}
+
 /// Downloads a profile. `scratch` receives response headers and is removed afterwards.
+/// Redirects (max 5 hops) are followed manually so every hop is re-validated against SSRF rules.
 pub fn fetch(
     url: &str,
     user_agent: &str,
@@ -160,79 +187,92 @@ pub fn fetch(
     if !Path::new(CURL).exists() {
         return Err("curl is unavailable on this device".into());
     }
-    let _ = fs::remove_file(scratch);
-    let mut cmd = Command::new(CURL);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--max-redirs",
-        "5",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--connect-timeout",
-        "10",
-        "-m",
-        "30",
-        "--max-filesize",
-        &MAX_PROFILE_BYTES.to_string(),
-        "-D",
-    ])
-    .arg(scratch)
-    .args(["-K", "-"]);
-    let config = curl_config(url, user_agent, proxy);
-    let out = process_runner::output(
-        &mut cmd,
-        Some(config.as_bytes()),
-        Duration::from_secs(35),
-        MAX_PROFILE_BYTES,
-    );
-    let headers = fs::read_to_string(scratch).unwrap_or_default();
-    let _ = fs::remove_file(scratch);
-    let out = out.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::TimedOut {
-            "Subscription download timed out".to_string()
-        } else {
-            "Subscription download failed or exceeded 8 MiB".to_string()
+    let mut current = url.to_string();
+    let mut hops = 0u8;
+    loop {
+        if !valid_url(&current) {
+            return Err("Invalid subscription URL or user agent".into());
         }
-    })?;
-    if !out.status.success() {
-        // curl's own message names the failure (DNS, TLS, size) but never the URL path.
-        let code = out.status.code().unwrap_or(-1);
-        let reason = match code {
-            6 => "cannot resolve host",
-            7 => "cannot connect",
-            28 => "timed out",
-            35 | 60 => "TLS handshake or certificate failed",
-            47 => "too many redirects",
-            63 => "profile exceeds 8 MiB",
-            _ => "network error",
+        let _ = fs::remove_file(scratch);
+        let mut cmd = Command::new(CURL);
+        cmd.args([
+            "-sS",
+            "--proto",
+            "=http,https",
+            "--connect-timeout",
+            "10",
+            "-m",
+            "30",
+            "--max-filesize",
+            &MAX_PROFILE_BYTES.to_string(),
+            "-D",
+        ])
+        .arg(scratch)
+        .args(["-K", "-"]);
+        let config = curl_config(&current, user_agent, proxy);
+        let out = process_runner::output(
+            &mut cmd,
+            Some(config.as_bytes()),
+            Duration::from_secs(35),
+            MAX_PROFILE_BYTES,
+        );
+        let headers_raw = fs::read_to_string(scratch).unwrap_or_default();
+        let _ = fs::remove_file(scratch);
+        let out = out.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                "Subscription download timed out".to_string()
+            } else {
+                "Subscription download failed or exceeded 8 MiB".to_string()
+            }
+        })?;
+        if !out.status.success() {
+            // curl's own message names the failure (DNS, TLS, size) but never the URL path.
+            let code = out.status.code().unwrap_or(-1);
+            let reason = match code {
+                6 => "cannot resolve host",
+                7 => "cannot connect",
+                28 => "timed out",
+                35 | 60 => "TLS handshake or certificate failed",
+                47 => "too many redirects",
+                63 => "profile exceeds 8 MiB",
+                _ => "network error",
+            };
+            return Err(format!(
+                "Subscription download failed: {reason} (curl {code})"
+            ));
+        }
+        let (status, headers) = parse_headers(&headers_raw);
+        let header = |name: &str| {
+            headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
         };
-        return Err(format!(
-            "Subscription download failed: {reason} (curl {code})"
-        ));
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops >= 5 {
+                return Err("Subscription download failed: too many redirects (curl 47)".into());
+            }
+            let Some(loc) = header("location").and_then(|l| resolve_redirect(&current, l)) else {
+                return Err(format!("Subscription server returned HTTP {status}"));
+            };
+            current = loc;
+            hops += 1;
+            continue;
+        }
+        if status != 200 {
+            return Err(format!("Subscription server returned HTTP {status}"));
+        }
+        let body = String::from_utf8(out.stdout).map_err(|_| "Subscription is not UTF-8 text")?;
+        return Ok(Download {
+            body: body.trim_start_matches('\u{feff}').to_string(),
+            name: header("content-disposition").and_then(filename),
+            interval_hours: header("profile-update-interval")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|h| (1..=24 * 30).contains(h)),
+            usage: header("subscription-userinfo").and_then(usage),
+        });
     }
-    let (status, headers) = parse_headers(&headers);
-    if status != 200 {
-        return Err(format!("Subscription server returned HTTP {status}"));
-    }
-    let header = |name: &str| {
-        headers
-            .iter()
-            .rev()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    };
-    let body = String::from_utf8(out.stdout).map_err(|_| "Subscription is not UTF-8 text")?;
-    Ok(Download {
-        body: body.trim_start_matches('\u{feff}').to_string(),
-        name: header("content-disposition").and_then(filename),
-        interval_hours: header("profile-update-interval")
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|h| (1..=24 * 30).contains(h)),
-        usage: header("subscription-userinfo").and_then(usage),
-    })
 }
 
 #[cfg(test)]

@@ -146,6 +146,23 @@ pub fn set(body: &[u8]) -> (u16, Value) {
         } else {
             "disconnect"
         };
+        // Require a readable Tailscale summary and matching expected_revision BEFORE touching
+        // any backend so a stale client or unavailable daemon never disrupts running tunnels.
+        let Some(ts_summary) = ts.as_ref() else {
+            return (
+                503,
+                json!({"ok":false,"error":"Tailscale daemon is unavailable"}),
+            );
+        };
+        if ts_summary["revision"].as_u64() != Some(switch.expected_revision) {
+            return (
+                409,
+                json!({"ok":false,"error":"Configuration changed; refresh before saving"}),
+            );
+        }
+        // Validate & apply Tailscale first (`tailscale::start_selected_inner` validates
+        // daemon status, sign-in, and exit-node eligibility before calling `native_off()` for
+        // exclusive exit-node mode, so invalid Tailscale state never tears down WG/Clash).
         let body = serde_json::to_vec(
             &json!({"action":action,"expected_revision":switch.expected_revision}),
         )
@@ -154,10 +171,14 @@ pub fn set(body: &[u8]) -> (u16, Value) {
         if code != 200 {
             return (code, reply);
         }
-        // Chosen here, Tailscale is the only backend on, also without an exit node (its
-        // own Connect then leaves Clash and WireGuard on).
-        if let Err(e) = crate::tailscale::native_off() {
-            return (400, json!({"ok":false,"error":e}));
+        // When selecting Tailscale from the exclusive selector (even without an exit node),
+        // or turning Off during a Tailscale+Native conflict, ensure native backends are off.
+        if switch.backend == Backend::Tailscale
+            || (switch.backend == Backend::Off && (wireguard.0 || clash.0))
+        {
+            if let Err(e) = crate::tailscale::native_off() {
+                return (400, json!({"ok":false,"error":e}));
+            }
         }
         return get();
     }
@@ -175,6 +196,24 @@ pub fn set(body: &[u8]) -> (u16, Value) {
         }
         if let Err(e) = crate::tailscale::make_room() {
             return (400, json!({"ok":false,"error":e}));
+        }
+    }
+    if wireguard.0 && clash.0 {
+        let conflict_stale = match switch.backend {
+            Backend::Wireguard => switch.expected_revision != wireguard.1,
+            Backend::Clash => switch.expected_revision != clash.1,
+            Backend::Off => match switch.active {
+                Some(Backend::Wireguard) => switch.expected_revision != wireguard.1,
+                Some(Backend::Clash) => switch.expected_revision != clash.1,
+                _ => false,
+            },
+            Backend::Tailscale => false,
+        };
+        if conflict_stale {
+            return (
+                409,
+                json!({"ok": false, "error": "Configuration changed; refresh before saving"}),
+            );
         }
     }
     if stale_off(&switch, wireguard.0, clash.0) {

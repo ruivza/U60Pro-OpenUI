@@ -161,7 +161,7 @@ export default {
   'Switching keeps WireGuard on or off as it is. Turn it off or switch to another profile before deleting the running profile.': '切换配置不会改变 WireGuard 的开关状态。要删除正在运行的配置，请先关闭 WireGuard 或切换到其他配置。',
   'No saved configurations. Import your first profile below.': '暂无已保存的配置，请在下方导入第一个配置。',
   'Add client configuration': '添加客户端配置',
-  'Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1380). Shell hooks are not accepted. Saved private keys are never displayed again.': '请导入标准的单对端 .conf 文件，需使用 IPv4 地址且 AllowedIPs = 0.0.0.0/0。建议 MTU 设为 1280（支持范围：1280–1380）。不接受 Shell 钩子。已保存的私钥不会再次显示。',
+  'Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1420). Shell hooks are not accepted. Saved private keys are never displayed again.': '请导入标准的单对端 .conf 文件，需使用 IPv4 地址且 AllowedIPs = 0.0.0.0/0。建议 MTU 设为 1280（支持范围：1280–1420）。不接受 Shell 钩子。已保存的私钥不会再次显示。',
   'Import WireGuard configuration file': '导入 WireGuard 配置文件',
   'Profile name': '配置名称',
   'New profile name': '新配置名称',
@@ -184,6 +184,8 @@ export default {
   'Save & apply': '保存并应用',
   'Save device choices': '保存设备选择',
   'Discard unsaved changes and reload the latest settings?': '放弃未保存的更改并重新加载最新设置？',
+  'WireGuard settings changed elsewhere while you had unsaved routing edits.': '你在编辑设备分流期间，WireGuard 设置已在别处更新。',
+  'Reload latest settings': '重新加载最新设置',
   // UplinkTab (Wi-Fi relay)
   'Wi-Fi repeater': '无线中继',
   'Manage upstream Wi-Fi networks': '管理上游 Wi-Fi 网络',

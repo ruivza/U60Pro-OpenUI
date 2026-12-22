@@ -474,20 +474,38 @@ pub fn valid_mac(mac: &str) -> bool {
 }
 
 /// Blocked MACs (lowercase, sorted) from the main hotspots' deny lists.
-pub fn blocked_macs() -> Vec<String> {
-    let mut out: Vec<String> = ["main_2g", "main_5g"]
-        .iter()
-        .filter_map(|s| uci_get(&format!("wireless.{s}.denymaclist")))
-        .flat_map(|l| {
-            l.split_whitespace()
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-        })
-        .filter(|m| valid_mac(m))
-        .collect();
+/// Returns `None` if UCI failed to read both main sections so callers never mistake a
+/// transient UCI error for an empty list.
+fn blocked_macs_checked() -> Option<Vec<String>> {
+    let mut read_ok = false;
+    let mut out = Vec::new();
+    for s in ["main_2g", "main_5g"] {
+        match ubus::uci_get(&format!("wireless.{s}.denymaclist")) {
+            Ok(l) => {
+                read_ok = true;
+                out.extend(
+                    l.split_whitespace()
+                        .map(str::to_lowercase)
+                        .filter(|m| valid_mac(m)),
+                );
+            }
+            Err(e) if e.contains("Entry not found") => {
+                read_ok = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if !read_ok {
+        return None;
+    }
     out.sort();
     out.dedup();
-    out
+    Some(out)
+}
+
+/// Blocked MACs (lowercase, sorted) from the main hotspots' deny lists.
+pub fn blocked_macs() -> Vec<String> {
+    blocked_macs_checked().unwrap_or_default()
 }
 
 pub fn blocked_names() -> HashMap<String, String> {
@@ -610,9 +628,9 @@ pub fn set_blocked(mac: &str, blocked: bool, name: Option<&str>) -> (u16, Value)
         }
         let mut body = serde_json::Map::new();
         for s in ACL_SECTIONS {
-            if s.starts_with("main")
-                || uci_get(&format!("wireless.{s}.disabled")).as_deref() == Some("0")
-            {
+            // Sync all existing Wi-Fi sections (including currently disabled guest bands)
+            // so enabling Guest Wi-Fi later never inherits a stale/empty deny list.
+            if s.starts_with("main") || uci_get(&format!("wireless.{s}.disabled")).is_some() {
                 body.insert(s.into(), json!({"macfilter": "deny", "denymaclist": list}));
             }
         }
@@ -706,16 +724,58 @@ pub fn blocked_set(body: &[u8]) -> (u16, Value) {
 /// Every 5 s while a blocked device has a usable name: kick and block a station that
 /// connects under that name with a new MAC.
 pub fn start_name_guard() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let names = blocked_names();
-        if !names.values().any(|n| match_name(n).is_some()) {
-            continue;
-        }
-        let clients = crate::network_ext::clients();
-        for (mac, name) in stations_to_autoblock(&clients, &blocked_macs(), &names) {
-            let (code, _) = set_blocked(&mac, true, Some(&name));
-            eprintln!("[wifi] blocked {mac} by its name \"{name}\": {code}");
+    std::thread::spawn(|| {
+        let mut tick: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            tick = tick.wrapping_add(1);
+            let (blocked, names) = {
+                let _lock = BLOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut names = blocked_names();
+                if names.is_empty() {
+                    continue;
+                }
+                let has_matchable = names.values().any(|n| match_name(n).is_some());
+                // When no saved entry has a usable matchable name, only check stock-UI unblocks
+                // once per minute (tick % 12 == 1) instead of forking `uci get` every 5 s.
+                if !has_matchable && tick % 12 != 1 {
+                    continue;
+                }
+                let Some(blocked) = blocked_macs_checked() else {
+                    continue;
+                };
+                // Prune MACs (and sibling rotated MACs sharing the same device name) that were
+                // unblocked via the stock ZTE UI so the name guard does not re-block them.
+                let removed: Vec<String> = names
+                    .keys()
+                    .filter(|m| !blocked.contains(*m))
+                    .cloned()
+                    .collect();
+                if !removed.is_empty() {
+                    let mut prune = Vec::new();
+                    for m in &removed {
+                        prune.extend(macs_sharing_name(m, &names));
+                    }
+                    prune.sort();
+                    prune.dedup();
+                    save_blocked_names(&prune, None);
+                    for m in &prune {
+                        names.remove(m);
+                    }
+                }
+                if !has_matchable {
+                    continue;
+                }
+                (blocked, names)
+            };
+            if !names.values().any(|n| match_name(n).is_some()) {
+                continue;
+            }
+            let clients = crate::network_ext::clients();
+            for (mac, name) in stations_to_autoblock(&clients, &blocked, &names) {
+                let (code, _) = set_blocked(&mac, true, Some(&name));
+                eprintln!("[wifi] blocked {mac} by its name \"{name}\": {code}");
+            }
         }
     });
 }

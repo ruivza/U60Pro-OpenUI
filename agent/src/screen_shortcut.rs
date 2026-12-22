@@ -80,16 +80,28 @@ pub(crate) struct InputEvent {
     pub(crate) value: i32,
 }
 fn open_key() -> Option<File> {
+    use std::os::unix::io::AsRawFd;
+    const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
     (0..32).find_map(|i| {
         let name = fs::read_to_string(format!("/sys/class/input/event{i}/device/name")).ok()?;
         if name.trim() != "pmic_pwrkey" {
             return None;
         }
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(format!("/dev/input/event{i}"))
-            .ok()
+            .ok()?;
+        // Switch evdev timestamps to CLOCK_MONOTONIC so wall-clock jumps never break press timing.
+        let mut clk: libc::c_int = libc::CLOCK_MONOTONIC;
+        unsafe {
+            let _ = libc::ioctl(
+                file.as_raw_fd(),
+                EVIOCSCLOCKID as _,
+                &mut clk as *mut libc::c_int,
+            );
+        }
+        Some(file)
     })
 }
 pub fn status() -> Value {

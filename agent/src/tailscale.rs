@@ -929,10 +929,11 @@ fn cleanup_lan_nat() -> Result<(), String> {
     let mss = cleanup_lan_mss();
     nat.and(mss)
 }
-fn sync_lan_nat(exit: &str) -> Result<(), String> {
-    if exit.is_empty() {
-        return cleanup_lan_nat();
-    }
+/// Installs owned `OUTS_LAN` MASQUERADE + bidirectional TCP MSS clamping for `br-lan -> tailscale0`
+/// whenever Tailscale mode is enabled (both exit-node mode AND tailnet-only / alongside mode so
+/// LAN devices can reach tailnet peers without requiring static return routes on every peer).
+/// Remote-access-only mode (`ensure_remote_only`) and shutdown (`ensure_down`) call `cleanup_lan_nat()`.
+fn sync_lan_nat(_exit: &str) -> Result<(), String> {
     let cidr = lan_cidr()?;
     let desired = lan_nat_rules(&cidr);
     let owned = lan_nat_inventory()?;
@@ -1488,6 +1489,7 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
         Ok(_) => {
             eprintln!("[tailscale] {action}: ok");
             crate::dns_doh::wake();
+            crate::wifi_uplink::wake_from_dns();
         }
         Err(e) => eprintln!("[tailscale] {action}: {e}"),
     }

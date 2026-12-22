@@ -88,7 +88,8 @@ pub(crate) const DEFAULT_LOCAL_SERVERS: &[&str] = &[
 ];
 pub(crate) const DEFAULT_REMOTE_SERVERS: &[&str] =
     &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
-pub(crate) const DEFAULT_BOOTSTRAP_SERVERS: &[&str] = &["223.5.5.5", "119.29.29.29"];
+pub(crate) const DEFAULT_BOOTSTRAP_SERVERS: &[&str] =
+    &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
 
 /// Serializes settings mutations (`PUT /api/dns/doh`). Never held while calling into
 /// Clash, WireGuard, or Wi-Fi uplink to avoid lock-order inversions.
@@ -105,6 +106,10 @@ static LOCAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static UPLINK_COVERAGE: Mutex<UplinkCoverage> = Mutex::new(UplinkCoverage::none());
 static RUNTIME_STATUS: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus::new());
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Single-flight guard for background `:6054` domain warmup probes (non-blocking).
+static WG_WARMING: AtomicBool = AtomicBool::new(false);
+/// Single-flight guard for `POST /api/dns/doh/test` so repeated clicks cannot spawn unbounded threads.
+static TESTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UplinkCoverage {
@@ -114,6 +119,8 @@ pub(crate) struct UplinkCoverage {
     pub lan_router_ip: Option<String>,
     /// `OUDNS_OUT` intercepts unmarked router host port-53 queries (`intercept_host_dns`).
     pub host: bool,
+    /// Tailscale Exit Node is active (`CorpDNS=true`), so `OUUP_DNS` must yield to MagicDNS.
+    pub ts_exit_node: bool,
 }
 impl UplinkCoverage {
     pub(crate) const fn none() -> Self {
@@ -121,6 +128,7 @@ impl UplinkCoverage {
             lan_all: false,
             lan_router_ip: None,
             host: false,
+            ts_exit_node: false,
         }
     }
 }
@@ -422,6 +430,17 @@ fn validate(s: &Settings) -> Result<(), String> {
     for u in &s.remote_servers {
         validate_encrypted_url(u)?;
     }
+    if s.wireguard_remote_doh
+        && !s.remote_servers.iter().any(|u| {
+            u.split_once("://")
+                .map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or(""))
+                .is_some_and(|auth| !auth.starts_with('['))
+        })
+    {
+        return Err(
+            "WireGuard Remote DoH requires at least one IPv4 or domain encrypted DNS server".into(),
+        );
+    }
     if s.bootstrap_servers.is_empty() || s.bootstrap_servers.len() > MAX_BOOTSTRAP {
         return Err("Bootstrap DNS requires 1–4 IPv4 addresses".into());
     }
@@ -676,9 +695,25 @@ pub(crate) fn render_wg_conf(
     out.push_str(&format!(
         "server {boot} -bootstrap-dns -set-mark {WG_MARK_DEC}\n"
     ));
+    let mut added_remote = 0usize;
     for url in &s.remote_servers {
+        // WireGuard (`ou-wg0`) is IPv4-only and `OUWG_V6OUT` blocks marked IPv6; omit
+        // IPv6-literal upstreams here so they cannot fail or probe IPv6.
+        let is_v6_literal = url
+            .split_once("://")
+            .map(|(_, rest)| rest.starts_with('['))
+            .unwrap_or(false);
+        if is_v6_literal {
+            continue;
+        }
         out.push_str(&smartdns_server_line(url, "wg-remote", WG_MARK_DEC)?);
         out.push('\n');
+        added_remote += 1;
+    }
+    if added_remote == 0 {
+        return Err(
+            "WireGuard Remote DoH requires at least one IPv4 or domain remote DNS server".into(),
+        );
     }
     Ok(out)
 }
@@ -813,7 +848,7 @@ pub(crate) fn firewall_apply_script(plan: FirewallPlan<'_>) -> String {
                 out.push_str(&format!(
                     "while iptables -w 2 -t filter -C INPUT -j {c} 2>/dev/null; do iptables -w 2 -t filter -D INPUT -j {c} || break; done\n\
                      pos=$(iptables -w 2 -t filter -S INPUT | awk '$1 == \"-A\" && $2 == \"INPUT\" {{ n++; if ($0 ~ /-j OU(WG|CL)_(DNS4|HD)($| )/) last = n }} END {{ print last + 1 }}')\n\
-                     iptables -w 2 -t filter -I INPUT \"$pos\" -j {c}\n"
+                     iptables -w 2 -t filter -I INPUT \"$pos\" -j {c} 2>/dev/null || iptables -w 2 -t filter -A INPUT -j {c}\n"
                 ));
             } else {
                 out.push_str(&format!(
@@ -1482,14 +1517,28 @@ fn rss_kib(pid: u32) -> u64 {
 }
 
 fn smartdns_version() -> Option<String> {
-    if !Path::new(SMARTDNS).is_file() {
+    use std::os::unix::fs::MetadataExt;
+    type CacheEntry = ((i64, u64), Option<String>);
+    static CACHE: Mutex<Option<CacheEntry>> = Mutex::new(None);
+    let Ok(meta) = fs::metadata(SMARTDNS) else {
+        return None;
+    };
+    if !meta.is_file() {
         return None;
     }
-    egress::run(SMARTDNS, &["-v"]).ok().and_then(|s| {
+    let stamp = (meta.mtime(), meta.len());
+    if let Some((cached_stamp, ref cached_ver)) = *CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if cached_stamp == stamp {
+            return cached_ver.clone();
+        }
+    }
+    let ver = egress::run(SMARTDNS, &["-v"]).ok().and_then(|s| {
         s.lines()
             .next()
             .map(|l| l.trim().chars().take(64).collect())
-    })
+    });
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, ver.clone()));
+    ver
 }
 
 pub(crate) fn lan_ip() -> Option<String> {
@@ -1517,24 +1566,55 @@ pub(crate) fn tailscale_magicdns_routed() -> bool {
         .is_ok_and(|out| out.contains("dev tailscale0"))
 }
 
-/// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 6054).
-/// Called by `wireguard.rs` AFTER arming `table 10420` and BEFORE attaching `OUWG_DNS`.
-/// Returns `Ok(true)` when WG Remote DoH is running and ready for `REDIRECT --to-ports 6054`.
-pub(crate) fn sync_wg_remote(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
-    sync_wg_remote_inner(wg_tunnel_dns, true)
-}
-
-/// Like `sync_wg_remote`, but does not wake the DNS supervisor (used by `wireguard::apply()`
-/// right before tearing down `table 10420` so the supervisor cannot race to respawn `:6054`).
+/// Synchronizes the isolated WireGuard Remote DoH SmartDNS instance (port 6054) without
+/// waking the DNS supervisor or stalling under `OUWG_HOLD`. Callers release `OUWG_HOLD`,
+/// then call `wake()` and `warm_wg_remote_async()`.
 pub(crate) fn sync_wg_remote_quiet(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
     sync_wg_remote_inner(wg_tunnel_dns, false)
+}
+
+/// Non-blocking single-flight warmup for domain-based WireGuard Remote DoH upstreams.
+/// Runs AFTER `OUWG_NAT` (`MASQUERADE`) is armed and `OUWG_HOLD` is released so domain
+/// upstreams promote immediately without blackholing LAN traffic for 6 s.
+pub(crate) fn warm_wg_remote_async() {
+    let Ok(s) = load() else {
+        return;
+    };
+    if !s.wireguard_remote_doh || !has_domain_upstream(&s.remote_servers) || !wg_remote_running() {
+        return;
+    }
+    if WG_WARMING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WG_WARMING.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && wg_remote_running() {
+            match udp_probe(
+                WG_REMOTE_PORT,
+                REMOTE_PROBE_DOMAIN,
+                Duration::from_millis(300),
+            ) {
+                Err(e) if e.contains("RCODE 2") => {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                _ => break,
+            }
+        }
+    });
 }
 
 fn sync_wg_remote_inner(
     wg_tunnel_dns: Option<&str>,
     notify_supervisor: bool,
 ) -> Result<bool, String> {
-    let (restarted, has_domain) = {
+    {
         let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tunnel_dns) = wg_tunnel_dns else {
             stop_proc(&mut slot, WG_PID);
@@ -1564,37 +1644,17 @@ fn sync_wg_remote_inner(
         let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
         let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
         let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
-        match start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT, None) {
-            Ok(restarted) => (restarted, has_domain_upstream(&s.remote_servers)),
-            Err(e) => {
-                stop_proc(&mut slot, WG_PID);
-                RUNTIME_STATUS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wg_remote_error = Some(e.clone());
-                drop(slot);
-                if notify_supervisor {
-                    wake();
-                }
-                return Err(e);
+        if let Err(e) = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT, None) {
+            stop_proc(&mut slot, WG_PID);
+            RUNTIME_STATUS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wg_remote_error = Some(e.clone());
+            drop(slot);
+            if notify_supervisor {
+                wake();
             }
-        }
-    };
-    // Run the brief `RCODE 2` (`pending_server`) warmup AFTER dropping `WG_PROC_LOCK` so
-    // `GET /api/dns/doh` never blocks while SmartDNS promotes domain-based remote upstreams.
-    if restarted && has_domain {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            match udp_probe(
-                WG_REMOTE_PORT,
-                REMOTE_PROBE_DOMAIN,
-                Duration::from_millis(300),
-            ) {
-                Err(e) if e.contains("RCODE 2") => {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                _ => break,
-            }
+            return Err(e);
         }
     }
     RUNTIME_STATUS
@@ -1844,55 +1904,27 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         }
     }
 
-    // Supervise WG Remote SmartDNS (:6054) ONLY when WireGuard is not mid-transition AND
-    // `ou-wg0` + `table 10420` kill-switch rule are verified armed in the kernel. Never call
-    // `wake()` from inside the supervisor (prevents self-wake storms if :6054 cannot bind).
-    if s.wireguard_remote_doh && installed {
-        if wg_remote_running() {
-            match wireguard::try_arm_state() {
-                wireguard::WgArmState::Armed(_) => {
-                    sup.wg_backoff = LOOP_TICK;
-                }
-                wireguard::WgArmState::Busy => {}
-                wireguard::WgArmState::Disarmed => {
-                    // Fail closed promptly if WireGuard is off OR firmware flushed `ip rule 10420`
-                    // / dropped `ou-wg0` outside a WireGuard transition.
-                    let _ = sync_wg_remote_inner(None, false);
-                    sup.wg_backoff = LOOP_TICK;
-                    sup.wg_retry_at = Instant::now();
-                }
-            }
-        } else if Instant::now() >= sup.wg_retry_at {
-            match wireguard::try_arm_state() {
-                wireguard::WgArmState::Armed(dns_ip) => {
-                    match sync_wg_remote_inner(Some(&dns_ip), false) {
-                        Ok(_) => {
-                            sup.wg_backoff = LOOP_TICK;
-                        }
-                        Err(_) => {
-                            sup.wg_retry_at = Instant::now() + sup.wg_backoff;
-                            sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
-                        }
-                    }
-                }
-                wireguard::WgArmState::Disarmed => {
-                    sup.wg_backoff = LOOP_TICK;
-                    sup.wg_retry_at = Instant::now();
-                }
-                wireguard::WgArmState::Busy => {}
+    // Supervise WG Remote SmartDNS (:6054) atomically under WireGuard's lock so arming check,
+    // `:6054` start/stop, and `OUWG_DNS` update never race or blackhole on a dead `:6054`.
+    let want_wg_remote = s.wireguard_remote_doh && installed;
+    let allow_respawn = Instant::now() >= sup.wg_retry_at;
+    match wireguard::reconcile_remote_doh(want_wg_remote, allow_respawn) {
+        Ok(()) => {
+            if want_wg_remote && wg_remote_running() {
+                sup.wg_backoff = LOOP_TICK;
+            } else if !want_wg_remote {
+                RUNTIME_STATUS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wg_remote_error = None;
+                sup.wg_backoff = LOOP_TICK;
+                sup.wg_retry_at = Instant::now();
             }
         }
-    } else {
-        if wg_remote_running() {
-            let _ = sync_wg_remote_inner(None, false);
-        } else {
-            RUNTIME_STATUS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .wg_remote_error = None;
+        Err(_) => {
+            sup.wg_retry_at = Instant::now() + sup.wg_backoff;
+            sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
         }
-        sup.wg_backoff = LOOP_TICK;
-        sup.wg_retry_at = Instant::now();
     }
     let wg_up = wg_remote_running();
 
@@ -2055,6 +2087,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             None
         },
         host: effective_host,
+        ts_exit_node: ts_exit,
     });
 
     let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2066,13 +2099,16 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     st.error = local_error.or(fw_error);
 }
 
+/// Synchronously cleans up any stale SmartDNS process and `OUDNS_*` chains left by a
+/// previous agent run BEFORE `wireguard::start()` or `clash::start()` spawns.
+pub fn cleanup_on_start() {
+    kill_pidfile(LOCAL_PID);
+    kill_pidfile(WG_PID);
+    let _ = egress::script("DNS DoH", &firewall_cleanup_script());
+}
+
 pub fn start() {
     std::thread::spawn(|| {
-        // Clean up any stale SmartDNS process or OUDNS_* chains left by a previous agent run.
-        kill_pidfile(LOCAL_PID);
-        kill_pidfile(WG_PID);
-        let _ = egress::script("DNS DoH", &firewall_cleanup_script());
-
         let mut sup = SupervisorState::new();
         let mut woken = true;
         loop {
@@ -2237,6 +2273,19 @@ pub fn update(body: &[u8]) -> (u16, Value) {
 }
 
 pub fn test() -> (u16, Value) {
+    if TESTING.swap(true, Ordering::AcqRel) {
+        return (
+            429,
+            json!({"ok": false, "error": "A DNS test is already in progress"}),
+        );
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TESTING.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset;
     let s = match load() {
         Ok(s) => s,
         Err(e) => return (500, json!({"ok": false, "error": e})),

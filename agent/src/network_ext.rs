@@ -151,7 +151,9 @@ fn arp_entries() -> Vec<(String, String)> {
         let ip = cols[0];
         let flags = cols[2];
         let mac = cols[3].to_lowercase();
-        if flags == "0x0" || mac == "00:00:00:00:00:00" || !is_unicast_mac(&mac) {
+        let dev = cols[5];
+        if dev != "br-lan" || flags == "0x0" || mac == "00:00:00:00:00:00" || !is_unicast_mac(&mac)
+        {
             continue;
         }
         entries.push((mac, ip.to_string()));

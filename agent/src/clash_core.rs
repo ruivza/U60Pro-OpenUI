@@ -440,7 +440,8 @@ fn mirror_prefix(m: &str) -> Result<String, String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
         && m.bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'?' | b'#' | b'@'));
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'?' | b'#' | b'@'))
+        && !crate::validate::url_host_disallowed(m);
     if !valid {
         return Err(BAD_MIRROR.into());
     }
@@ -515,7 +516,15 @@ fn curl_reason(code: i32) -> &'static str {
         _ => "network error",
     }
 }
-/// One HTTPS transfer to `dest`. Anything but a final 200 is an error.
+fn valid_https_download_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= 2048
+        && !url.chars().any(char::is_control)
+        && !crate::validate::url_host_disallowed(url)
+}
+
+/// One HTTPS transfer to `dest`. Redirects (max 5 hops) are followed manually so every
+/// hop is validated as public HTTPS against SSRF rules. Anything but a final 200 is an error.
 fn curl(
     url: &str,
     proxy: Option<&str>,
@@ -527,53 +536,97 @@ fn curl(
     if !Path::new(CURL).exists() {
         return Err("curl is unavailable on this device".into());
     }
-    let mut cmd = Command::new(CURL);
-    cmd.args(["-sS", "-L", "--max-redirs", "5", "--proto", "=https"])
-        .args(["--proto-redir", "=https", "--connect-timeout", "15", "-m"])
-        .arg(secs.to_string())
-        .arg("--max-filesize")
-        .arg(limit.to_string())
-        .args(["-w", "%{http_code}", "-o"])
-        .arg(dest)
-        .args(["-K", "-"]);
-    let config = curl_config(url, proxy, headers);
-    let out = process_runner::output(
-        &mut cmd,
-        Some(config.as_bytes()),
-        Duration::from_secs(secs + 10),
-        64 * 1024,
-    )
-    .map_err(|e| {
-        if e.kind() == io::ErrorKind::TimedOut {
-            "Download timed out"
-        } else {
-            "Download failed: network error"
+    let hdr_path = std::path::PathBuf::from(format!("{}.hdr", dest.display()));
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut current = url.to_string();
+    let mut hops = 0u8;
+
+    let result = loop {
+        if !valid_https_download_url(&current) {
+            break Err("Download failed: blocked redirect target".into());
         }
-    })?;
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        return Err(format!(
-            "Download failed: {} (curl {code})",
-            curl_reason(code)
-        ));
-    }
-    let status: u16 = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    if status != 200 {
-        return Err(
-            if url.starts_with("https://api.github.com/") && matches!(status, 403 | 429) {
-                "GitHub API rate limit reached; try again later".into()
-            } else {
-                format!("Server returned an error: HTTP {status}")
-            },
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break Err("Download timed out".into());
+        };
+        let rem_secs = remaining.as_secs().max(1);
+        let _ = fs::remove_file(&hdr_path);
+        let _ = fs::remove_file(dest);
+        let mut cmd = Command::new(CURL);
+        cmd.args(["-sS", "--proto", "=https", "--connect-timeout", "15", "-m"])
+            .arg(rem_secs.to_string())
+            .arg("--max-filesize")
+            .arg(limit.to_string())
+            .arg("-D")
+            .arg(&hdr_path)
+            .args(["-w", "%{http_code}", "-o"])
+            .arg(dest)
+            .args(["-K", "-"]);
+        let config = curl_config(&current, proxy, headers);
+        let out = process_runner::output(
+            &mut cmd,
+            Some(config.as_bytes()),
+            Duration::from_secs(rem_secs + 10),
+            64 * 1024,
         );
-    }
-    if file_len(dest) > limit {
-        return Err(format!("Download failed: {} (curl 63)", curl_reason(63)));
-    }
-    Ok(())
+        let headers_raw = fs::read_to_string(&hdr_path).unwrap_or_default();
+        let _ = fs::remove_file(&hdr_path);
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                break Err(if e.kind() == io::ErrorKind::TimedOut {
+                    "Download timed out".into()
+                } else {
+                    "Download failed: network error".into()
+                });
+            }
+        };
+        if !out.status.success() {
+            let code = out.status.code().unwrap_or(-1);
+            break Err(format!(
+                "Download failed: {} (curl {code})",
+                curl_reason(code)
+            ));
+        }
+        let (hdr_status, resp_headers) = crate::clash_sub::parse_headers(&headers_raw);
+        let status: u16 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(hdr_status);
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops >= 5 {
+                break Err(format!("Download failed: {} (curl 47)", curl_reason(47)));
+            }
+            let location = resp_headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "location")
+                .map(|(_, v)| v.as_str());
+            let Some(next) = location
+                .and_then(|l| crate::clash_sub::resolve_redirect(&current, l))
+                .filter(|u| valid_https_download_url(u))
+            else {
+                break Err("Download failed: blocked redirect target".into());
+            };
+            current = next;
+            hops += 1;
+            continue;
+        }
+        if status != 200 {
+            break Err(
+                if url.starts_with("https://api.github.com/") && matches!(status, 403 | 429) {
+                    "GitHub API rate limit reached; try again later".into()
+                } else {
+                    format!("Server returned an error: HTTP {status}")
+                },
+            );
+        }
+        if file_len(dest) > limit {
+            break Err(format!("Download failed: {} (curl 63)", curl_reason(63)));
+        }
+        break Ok(());
+    };
+    let _ = fs::remove_file(&hdr_path);
+    result
 }
 /// Downloads to `dest`, reporting its size as the job's progress; removes it on failure.
 fn download(
@@ -1506,6 +1559,7 @@ fn geodata_steps(via: &Via, new: &Path, home: &Path) -> Result<(), String> {
             });
         }
     }
+    let _ = fs::remove_dir_all(keep);
     Ok(())
 }
 
@@ -2690,5 +2744,18 @@ mod audit_fix_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_clash_core_redirect_validator_enforces_public_https() {
+        assert!(valid_https_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!valid_https_download_url("http://github.com/a/b"));
+        assert!(!valid_https_download_url("https://127.0.0.1/secret"));
+        assert!(!valid_https_download_url("https://192.168.0.1/api"));
+        assert!(!valid_https_download_url("https://0x7f000001/"));
+        assert!(!valid_https_download_url("https://[::ffff:127.0.0.1]/"));
+        assert!(!valid_https_download_url("https://169.254.169.254/latest"));
     }
 }

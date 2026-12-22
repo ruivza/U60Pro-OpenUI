@@ -80,6 +80,15 @@ impl Session {
     }
     pub fn stop(&self) -> (u16, Value) {
         self.state.safe_lock().stop = true;
+        // Wait briefly for the background sampling thread to flush and clear `running`
+        // so an immediate restart does not race into `409 logger already running`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !self.state.safe_lock().running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         (200, json!({"ok": true}))
     }
     pub fn status(&self, count_key: &str) -> (u16, Value) {

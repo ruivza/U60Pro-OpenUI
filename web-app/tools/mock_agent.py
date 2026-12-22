@@ -89,7 +89,7 @@ def dashboard_batch():
             "status": STATE["charge_control"]["battery_status"],
             "voltage_uv": 4_210_000,
             "temperature": 330,  # tenths of a degree
-            "current_ua": 1_450_000,
+            "current_ua": 0 if STATE["charge_control"]["direct_power_active"] else 1_450_000,
         },
         "cpu": {"overall": round(jitter(23, 0.4), 1), "cores": [31, 22, 19, 20]},
         "memory": {"total_kb": 1_638_000, "used_kb": 612_000, "free_kb": 1_026_000, "usage_pct": 37.4},
@@ -235,14 +235,15 @@ def usb_defaults():
 
 
 def battery_detail():
+    direct = STATE["charge_control"]["direct_power_active"]
     return {
         "available": True,
         "capacity": 78, "status": STATE["charge_control"]["battery_status"],
         "voltage_mv": 4210, "voltage_max_mv": 4500, "voltage_ocv_mv": 4190,
-        "current_ma": 1450, "power_mw": 6105, "temperature_c": 33.0,
+        "current_ma": 0 if direct else 1450, "power_mw": 0 if direct else 6105, "temperature_c": 33.0,
         "charge_type": "Fast", "health": "Good", "cycle_count": 214,
         "charge_counter_mah": 7800, "charge_full_mah": 9410, "charge_full_design_mah": 10000,
-        "time_to_full_secs": 3300, "time_to_empty_secs": -1,
+        "time_to_full_secs": -1 if direct else 3300, "time_to_empty_secs": -1,
     }
 
 
@@ -330,9 +331,20 @@ CONNECTION_LOG_CSV = (
 STATE = {
     "charge_control": {
         "available": True, "battery_available": True, "charger_available": True,
-        "charging_stopped": False, "battery_status": "Charging", "capacity": 78,
-        "charge_limit_enabled": False, "charge_limit": 90, "hysteresis": 5,
-        "manual_override": False,
+        "charging_stopped": False, "direct_power_active": False,
+        "battery_status": "Charging", "capacity": 78,
+        "mode": "normal", "charge_limit_enabled": False, "charge_limit": 80,
+        "hysteresis": 3, "direct_floor": 15,
+        "manual_override": False, "manual_override_state": None,
+    },
+    "timezone": {
+        "posix_tz": "AEST-10AEDT,M10.1.0,M4.1.0/3",
+        "label": "Sydney / Melbourne",
+        "clock_plausible": True,
+        "synced": True,
+        "skew_s": 0,
+        "corrections": 1,
+        "last_delta_s": 0,
     },
     "charger": {"otg_powerbank_state": 0, "direct_power_supply_mode": "disable"},
     "ttl": {"active": False, "ipv6_active": False, "ttl_value": 0},
@@ -371,20 +383,77 @@ def put_apn_auto(body):
     return auto
 
 
+def get_timezone():
+    tz = dict(STATE["timezone"])
+    tz["utc_epoch"] = int(time.time())
+    return tz
+
+
+def put_timezone(body):
+    tz = STATE["timezone"]
+    if "posix_tz" in body and body["posix_tz"] is not None:
+        raw = str(body["posix_tz"]).strip()
+        if not raw or len(raw) > 64:
+            raise ValueError("Invalid POSIX timezone string")
+        tz["posix_tz"] = raw
+        lbl = str(body.get("label") or "").strip()
+        tz["label"] = lbl[:64] if lbl else raw
+    if body.get("sync_now"):
+        tz["synced"] = True
+        tz["corrections"] = int(tz.get("corrections", 0)) + 1
+        tz["last_delta_s"] = 0
+    return get_timezone()
+
+
 def put_charge_control(body):
     """Mirrors agent/src/device_ext.rs::charge_control_set, including its
-    inverted charger semantics and the manual-override interaction."""
+    inverted charger semantics, Direct-Power mode, and manual-override interaction."""
     cc = STATE["charge_control"]
-    if "charging_stopped" in body:
-        cc["charging_stopped"] = bool(body["charging_stopped"])
-        cc["manual_override"] = cc["charging_stopped"]
-        cc["battery_status"] = "Not charging" if cc["charging_stopped"] else "Charging"
-    if any(k in body for k in ("charge_limit_enabled", "charge_limit", "hysteresis")):
-        for k in ("charge_limit_enabled", "charge_limit", "hysteresis"):
-            if k in body:
-                cc[k] = body[k]
-        # The enforcer clears a manual override whenever limit config changes.
+    policy_keys = ("mode", "charge_limit_enabled", "charge_limit", "hysteresis", "direct_floor")
+    if any(k in body for k in policy_keys):
+        if "mode" in body and body["mode"] is not None:
+            mode = str(body["mode"])
+            if mode not in ("normal", "limit", "direct"):
+                raise ValueError("invalid charge control mode")
+            cc["mode"] = mode
+            cc["charge_limit_enabled"] = (mode == "limit")
+        elif "charge_limit_enabled" in body:
+            cc["charge_limit_enabled"] = bool(body["charge_limit_enabled"])
+            cc["mode"] = "limit" if cc["charge_limit_enabled"] else "normal"
+        for k in ("charge_limit", "hysteresis", "direct_floor"):
+            if k in body and body[k] is not None:
+                cc[k] = int(body[k])
         cc["manual_override"] = False
+        cc["manual_override_state"] = None
+        if cc["mode"] == "direct":
+            if cc["capacity"] <= cc["direct_floor"]:
+                cc["charging_stopped"] = False
+            elif cc["capacity"] >= min(100, cc["direct_floor"] + 5):
+                cc["charging_stopped"] = True
+        elif cc["mode"] == "limit":
+            if cc["capacity"] >= cc["charge_limit"]:
+                cc["charging_stopped"] = True
+            elif cc["capacity"] <= max(0, cc["charge_limit"] - cc["hysteresis"]):
+                cc["charging_stopped"] = False
+        else:
+            cc["charging_stopped"] = False
+    if "charging_stopped" in body and body["charging_stopped"] is not None:
+        explicit = bool(body["charging_stopped"])
+        stopped = explicit
+        if stopped and cc["capacity"] <= cc["direct_floor"]:
+            stopped = False
+        cc["charging_stopped"] = stopped
+        if cc["mode"] == "normal" and not explicit:
+            cc["manual_override"] = False
+            cc["manual_override_state"] = None
+        elif explicit and cc["capacity"] <= cc["direct_floor"]:
+            cc["manual_override"] = False
+            cc["manual_override_state"] = None
+        else:
+            cc["manual_override"] = True
+            cc["manual_override_state"] = stopped
+    cc["direct_power_active"] = bool(cc["charging_stopped"])
+    cc["battery_status"] = "Not charging" if cc["charging_stopped"] else "Charging"
     return cc
 
 
@@ -1271,6 +1340,7 @@ ROUTES_PUT = {
     "/api/clash/proxies": clash_select,
     "/api/wireguard": wireguard_set,
     "/api/device/charge-control": put_charge_control,
+    "/api/system/timezone": put_timezone,
     "/api/ttl/set": put_ttl_set,
     "/api/wifi/settings": put_wifi_settings,
     "/api/wifi/uplink": uplink_set,
@@ -1559,6 +1629,7 @@ ROUTES_GET = {
     "/api/sim/imei": lambda: {"imei": ""},
     "/api/ttl/status": lambda: STATE["ttl"],
     "/api/system/top": system_top,
+    "/api/system/timezone": get_timezone,
     "/api/logger/signal/status": lambda: {
         "running": False, "samples": 0, "elapsed_secs": 0, "duration_secs": 3600, "interval_secs": 3,
     },

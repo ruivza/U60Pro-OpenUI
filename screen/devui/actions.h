@@ -210,6 +210,7 @@ static void tap(int x,int y) {
       char reply[64]="";
       if(exchange("pin lock\n",reply,sizeof(reply))==0 && !strncmp(reply,"OK",2)) {
         pin_locked=1; pin_len=0; relay_wipe(pin_buf,sizeof(pin_buf)); pin_msg[0]=0;
+        enter_pin_lock_cleanup();
       }
     }
     return;
@@ -458,6 +459,9 @@ static void tap(int x,int y) {
   } else if(page==POWER_PAGE&&!blocked()&&data.toolbox.has) {
     if(!strcmp(a,"chgon"))send_job("tool charge_switch 1\n",JOB_TOOL,0);
     else if(!strcmp(a,"chgoff"))send_job("tool charge_switch 0\n",JOB_TOOL,0);
+    else if(!strcmp(a,"cmnormal"))send_job("tool charge_mode normal\n",JOB_TOOL,0);
+    else if(!strcmp(a,"cmlimit"))send_job("tool charge_mode limit\n",JOB_TOOL,0);
+    else if(!strcmp(a,"cmdirect"))send_job("tool charge_mode direct\n",JOB_TOOL,0);
     else if(!strcmp(a,"lim70"))send_job("tool charge_limit 70\n",JOB_TOOL,0);
     else if(!strcmp(a,"lim80"))send_job("tool charge_limit 80\n",JOB_TOOL,0);
     else if(!strcmp(a,"lim90"))send_job("tool charge_limit 90\n",JOB_TOOL,0);

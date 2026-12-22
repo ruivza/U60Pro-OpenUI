@@ -204,6 +204,18 @@ pub fn router_apn_mode_get(_state: &AppState) -> (u16, Value) {
     }
 }
 
+fn ubus_apn_rejected(data: &Value) -> bool {
+    data.get("result")
+        .is_some_and(|v| v.as_str() == Some("-1") || v.as_i64() == Some(-1))
+}
+
+fn parse_apn_mode_value(data: &Value) -> Option<u64> {
+    data.get("apn_mode").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str()?.trim().parse::<u64>().ok())
+    })
+}
+
 pub fn router_apn_mode_set(_state: &AppState, body: &[u8]) -> (u16, Value) {
     let parsed: ApnMode = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -225,6 +237,10 @@ pub fn router_apn_mode_set(_state: &AppState, body: &[u8]) -> (u16, Value) {
         "set_apn_mode",
         Some(&json!({"apn_mode": parsed.apn_mode}).to_string()),
     ) {
+        Ok(data) if ubus_apn_rejected(&data) => (
+            503,
+            json!({"ok": false, "error": "firmware rejected APN mode change"}),
+        ),
         Ok(data) => (200, json!({"ok": true, "data": data})),
         Err(e) => (503, json!({"ok": false, "error": e})),
     }
@@ -263,6 +279,10 @@ pub fn router_apn_profiles_add(_state: &AppState, body: &[u8]) -> (u16, Value) {
         "add_manu_apn",
         Some(&payload.to_string()),
     ) {
+        Ok(data) if ubus_apn_rejected(&data) => (
+            503,
+            json!({"ok": false, "error": "firmware rejected adding APN profile"}),
+        ),
         Ok(data) => (200, json!({"ok": true, "data": data})),
         Err(e) => (503, json!({"ok": false, "error": e})),
     }
@@ -302,6 +322,10 @@ pub fn router_apn_profiles_delete(_state: &AppState, body: &[u8]) -> (u16, Value
         "delete_manu_apn",
         Some(&payload.to_string()),
     ) {
+        Ok(data) if ubus_apn_rejected(&data) => (
+            503,
+            json!({"ok": false, "error": "firmware rejected deleting APN profile"}),
+        ),
         Ok(data) => (200, json!({"ok": true, "data": data})),
         Err(e) => (503, json!({"ok": false, "error": e})),
     }
@@ -322,12 +346,21 @@ pub fn router_apn_profiles_activate(_state: &AppState, body: &[u8]) -> (u16, Val
     }
     let current_mode = ubus::call("zwrt_apn_object", "get_apn_mode", Some("{}"))
         .ok()
-        .and_then(|v| v.get("apn_mode").and_then(Value::as_u64));
-    if let Err(e) = ubus::call("zwrt_apn_object", "set_apn_mode", Some(r#"{"apn_mode":1}"#)) {
-        return (
-            503,
-            json!({"ok": false, "error": format!("cannot enable manual APN mode: {e}")}),
-        );
+        .and_then(|v| parse_apn_mode_value(&v));
+    match ubus::call("zwrt_apn_object", "set_apn_mode", Some(r#"{"apn_mode":1}"#)) {
+        Ok(data) if ubus_apn_rejected(&data) => {
+            return (
+                503,
+                json!({"ok": false, "error": "firmware rejected enabling manual APN mode"}),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return (
+                503,
+                json!({"ok": false, "error": format!("cannot enable manual APN mode: {e}")}),
+            );
+        }
     }
     let payload = json!({"profileId": parsed.profile_id});
     match ubus::call(
@@ -335,6 +368,15 @@ pub fn router_apn_profiles_activate(_state: &AppState, body: &[u8]) -> (u16, Val
         "enable_manu_apn_id",
         Some(&payload.to_string()),
     ) {
+        Ok(data) if ubus_apn_rejected(&data) => {
+            if current_mode == Some(0) {
+                let _ = ubus::call("zwrt_apn_object", "set_apn_mode", Some(r#"{"apn_mode":0}"#));
+            }
+            (
+                503,
+                json!({"ok": false, "error": "firmware rejected activating APN profile"}),
+            )
+        }
         Ok(data) => (200, json!({"ok": true, "data": data})),
         Err(e) => {
             if current_mode == Some(0) {

@@ -98,6 +98,8 @@ static const char *clash_class(void) {
 }
 static int ts_blocked(void) {
   const struct tailscale_info *t=&data.tailscale;
+  if (status_received_ms > 0)
+    return blocked() || !t->has || !t->stamp || data.stamp < t->stamp || data.stamp - t->stamp > 10;
   return blocked() || !t->has || !t->stamp || (unsigned long long)time(NULL)>t->stamp+10;
 }
 static const char *ts_summary(void) {
@@ -1170,21 +1172,35 @@ static void render_power(void) {
   snprintf(tmp,sizeof(tmp),"%lld mA",h->batt_ma);
   sbox(114,148,92,20,"head center",tmp);
   rect(208,133,1,34,"kpi-sep",NULL);
-  box(210,128,94,16,"tiny muted center",L("Limit","停充上限"));
-  if(h->chg_limit_on)snprintf(tmp,sizeof(tmp),"%llu%%",h->chg_stop);else snprintf(tmp,sizeof(tmp),"100%%");
+  int is_direct = data.extra.has && !strcmp(data.extra.charge_mode, "direct");
+  int is_limit = data.extra.has ? !strcmp(data.extra.charge_mode, "limit") : h->chg_limit_on;
+  int is_normal = !is_direct && !is_limit;
+  box(210,128,94,16,"tiny muted center",is_direct?L("Mode","供电模式"):L("Limit","停充上限"));
+  if(is_direct)snprintf(tmp,sizeof(tmp),"%s",L("Direct","直供电"));
+  else if(is_limit)snprintf(tmp,sizeof(tmp),"%llu%%",h->chg_stop);
+  else snprintf(tmp,sizeof(tmp),"100%%");
   sbox(210,148,94,20,"head accent center",tmp);
-  add("<div class=\"box card\" style=\"left:12px;top:196px;width:296px;height:60px\"></div>");
-  grp_icon_switch_row(198,56,"chg",h->chg_enabled?"chgoff":"chgon","power","bolt",L("Charging","充电"),
-             h->chg_enabled?L("Allowed","允许充电"):L("Paused · runs from the charger","已暂停 · 由充电器直接供电"),h->chg_enabled,can);
-  section(268,L("Stop charging at","充到多少停止"));
-  int lim = h->chg_limit_on ? (int)h->chg_stop : 100;
-  seg_track(290,56);
-  seg_btn(16,294,72,48,"lim70","70%",can,lim==70);
-  seg_btn(88,294,72,48,"lim80","80%",can,lim==80);
-  seg_btn(160,294,72,48,"lim90","90%",can,lim==90);
-  seg_btn(232,294,72,48,"lim100","100%",can,lim>=100);
-  footer(360,48,pending&&pending_kind==JOB_TOOL?L("Updating charging...","正在更新充电设置..."):
-         L("A limit of 80% keeps the battery cooler when always plugged in.","长期插电时，80% 上限可减少发热和电池损耗。"),pending?"small warn":"small muted");
+  add("<div class=\"box card\" style=\"left:12px;top:192px;width:296px;height:54px\"></div>");
+  grp_icon_switch_row(194,50,"chg",h->chg_enabled?"chgoff":"chgon","power","bolt",L("Charging","充电"),
+             h->chg_enabled?L("Allowed","允许充电"):L("Direct power · battery idle","直供电中 · 不充电池"),h->chg_enabled,can);
+  int lim = is_limit ? (int)h->chg_stop : 100;
+  int disp_lim = (h->chg_stop >= 50 && h->chg_stop <= 100) ? (int)h->chg_stop : 80;
+  char lim_lbl[24];
+  snprintf(lim_lbl, sizeof(lim_lbl), L("%d%% Direct", "%d%% 直供"), disp_lim);
+  section(252,L("Power mode","供电模式"));
+  seg_track(272,56);
+  seg_btn(16,276,96,48,"cmnormal",L("Normal","标准"),can,is_normal);
+  seg_btn(112,276,96,48,"cmlimit",lim_lbl,can,is_limit);
+  seg_btn(208,276,96,48,"cmdirect",L("Direct","纯直供电"),can,is_direct);
+  section(334,L("Charge limit","停充上限"));
+  seg_track(354,56);
+  seg_btn(16,358,72,48,"lim70","70%",can,is_limit&&lim==70);
+  seg_btn(88,358,72,48,"lim80","80%",can,is_limit&&lim==80);
+  seg_btn(160,358,72,48,"lim90","90%",can,is_limit&&lim==90);
+  seg_btn(232,358,72,48,"lim100","100%",can,is_normal);
+  footer(416,52,pending&&pending_kind==JOB_TOOL?L("Updating power mode...","正在更新供电模式..."):
+         is_direct?L("USB powers system directly; auto switches to battery when unplugged.","USB 直接供电不充电池；拔电 0ms 自动切电池，低于保护电量自动补电。"):
+         L("80% Direct charges to 80% then runs directly from USB-C.","充至 80% 自动转直供电，长期插电不伤电池。"),pending?"small warn":"small muted");
 }
 static void render_booster(void) {
   const struct toolbox_info *h=&data.toolbox;

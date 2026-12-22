@@ -175,8 +175,10 @@ fn card(v: &Value, salt: &[u8; 16]) -> Option<Card> {
     let iccid = v["sim_iccid"].as_str()?.trim().trim_end_matches(['F', 'f']);
     let mcc = string(&v["mdm_mcc"]);
     let mut mnc = string(&v["mdm_mnc"]);
-    // Some firmware emits Chinese MNCs as integers, dropping the leading zero.
-    if mcc == "460" && mnc.len() == 1 {
+    // Firmware emits leading-zero MNCs (e.g. China 460-00, Australia Telstra 505-01,
+    // Germany 262-01, UK 234-02) as single-digit integers; restore the leading zero for
+    // any valid 3-digit MCC.
+    if mcc.len() == 3 && mcc != "000" && mnc.len() == 1 {
         mnc.insert(0, '0');
     }
     let slot = string(&v["current_sim_slot"]).parse().ok()?;
@@ -227,7 +229,11 @@ fn profile(row: &Value) -> Option<Choice> {
     }
     let signature = format!(
         "{:x}",
-        Sha256::digest(format!("{apn}:{}:{}", row["pdpType"], row["pppAuthMode"]))
+        Sha256::digest(format!(
+            "{apn}:{}:{}",
+            string(&row["pdpType"]),
+            string(&row["pppAuthMode"])
+        ))
     );
     Some(Choice::Manual { id, signature })
 }
@@ -500,11 +506,11 @@ impl Watch {
             if !still_offline(s, c) {
                 return Ok("verifying");
             }
-            self.pending = None;
             self.source = "rollback";
             if old == Choice::Firmware || rows.iter().any(|r| profile(r).as_ref() == Some(&old)) {
                 apply(&old)?;
             }
+            self.pending = None;
             return Ok("review");
         }
         let remembered = s.known.iter().find(|(k, _)| k == &c.key).map(|(_, p)| p);

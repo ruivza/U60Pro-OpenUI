@@ -97,7 +97,11 @@ pub fn output(
         while let Ok(done) = rx.try_recv() {
             match done {
                 Completed::Input(result) => {
-                    result?;
+                    match result {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                        Err(e) => return Err(e),
+                    }
                     input_done = true;
                 }
                 Completed::Stdout(result) => stdout = Some(result?),
@@ -214,6 +218,12 @@ pub fn output(
                                 e.kind(),
                                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                             ) => {}
+                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                            // Child closed stdin / exited early: stop writing and finish
+                            // draining stdout/stderr + wait status instead of discarding them.
+                            stdin.take();
+                            offset = input.len();
+                        }
                         Err(e) => return Err(e),
                     }
                 }

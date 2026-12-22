@@ -251,6 +251,7 @@ fn measured() -> Result<(Identity, String)> {
     Ok((id, boot))
 }
 fn helper(name: &str, mode: &str, plan: Option<&Path>) -> Result<String> {
+    let _defer_clock = crate::clock_sync::defer_clock_steps();
     let permitted = matches!(
         (name, mode),
         ("zte_nv", "--snapshot-available")
@@ -525,7 +526,7 @@ impl Adapter for Production {
             config,
             mode,
             observed,
-            stamp: super::now(),
+            captured: std::time::Instant::now(),
         };
         s.validate()?;
         Ok(s)

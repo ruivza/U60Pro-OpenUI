@@ -862,9 +862,12 @@ pub fn kill_bloat(pids: Option<&[u32]>) -> Result<KillBloatResult, String> {
     };
 
     for (pid, name, rss_kb) in targets {
-        // Re-check the name read from /proc immediately before signalling it.
-        // This protects explicit PID requests and PID reuse races alike.
-        if !is_safe_optional_daemon(&name, &protected) {
+        // Re-read the process name directly from /proc immediately before signalling it
+        // to protect against PID reuse races.
+        let current_safe = read_proc_name_rss(pid).is_some_and(|(cur_name, _)| {
+            cur_name == name && is_safe_optional_daemon(&cur_name, &protected)
+        });
+        if !current_safe {
             skipped.push(KilledProcess { pid, name });
             continue;
         }

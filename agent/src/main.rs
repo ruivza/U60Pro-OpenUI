@@ -59,9 +59,54 @@ use std::sync::Arc;
 use event_bus::EventBus;
 use handlers::AppState;
 
-const DEFAULT_THREADS: usize = 4;
+const DEFAULT_THREADS: usize = 8;
+const INSTANCE_LOCK: &str = "/var/run/openui-zte-agent.lock";
+const INSTANCE_LOCK_FALLBACK: &str = "/data/local/tmp/openui-zte-agent.lock";
 const STARTUP_SCRIPT: &str = "/data/local/tmp/start_zte_agent.sh";
 const TTL_SCRIPT: &str = "/data/local/tmp/start_ttl.sh";
+
+/// Acquires an exclusive non-blocking flock (retrying briefly for `agent_restart` handoff)
+/// so duplicate `zte-agent` instances can never run competing supervisors concurrently.
+fn acquire_instance_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = std::env::var("ZTE_AGENT_LOCK").unwrap_or_else(|_| {
+        if std::path::Path::new("/var/run").is_dir() {
+            INSTANCE_LOCK.into()
+        } else {
+            INSTANCE_LOCK_FALLBACK.into()
+        }
+    });
+    if path.is_empty() {
+        return None;
+    }
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[ERROR] cannot open instance lock {path}: {e}; exiting");
+            std::process::exit(1);
+        }
+    };
+    for attempt in 0..30 {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Some(file);
+        }
+        if attempt == 29 {
+            eprintln!("[ERROR] another zte-agent instance already holds {path}; exiting");
+            std::process::exit(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Some(file)
+}
 
 /// Root's own regular file (not a link), made private before it is run.
 fn ttl_script_trusted(path: &std::path::Path) -> bool {
@@ -80,6 +125,7 @@ fn main() {
         agent_log::run_writer(agent_log::AGENT);
         return;
     }
+    let _instance_lock = acquire_instance_lock();
     let threads: usize = std::env::var("ZTE_AGENT_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -130,6 +176,9 @@ fn main() {
     // TLS sign-in. Syncs the system clock in the background, for everything, not just this.
     clock_sync::start();
     apn_auto::start();
+    // Clean up stale SmartDNS PIDs & OUDNS_* chains synchronously BEFORE WireGuard/Clash
+    // supervisors spawn so startup cleanup can never kill a freshly spawned `:6054`.
+    dns_doh::cleanup_on_start();
     tailscale::start();
     wireguard::start();
     // Before the supervisor: an interrupted core update may have left its files or lock.
@@ -148,17 +197,59 @@ fn main() {
     wifi::start_name_guard();
 
     state.lan.recover();
-    server::start(threads.clamp(1, 16), state);
+    server::start(threads.clamp(1, 32), state);
+}
+
+/// Unquotes a single POSIX shell word produced by `shlex.quote()` (handling `'...'`,
+/// `'foo'"'"'bar'` concatenated segments, and `"..."` escapes) without stripping
+/// legitimate leading/trailing quotes inside the password.
+fn unquote_shell_word(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.trim_end_matches('\r').chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for sc in chars.by_ref() {
+                    if sc == '\'' {
+                        break;
+                    }
+                    out.push(sc);
+                }
+            }
+            '"' => {
+                while let Some(dc) = chars.next() {
+                    if dc == '"' {
+                        break;
+                    }
+                    if dc == '\\' {
+                        if let Some(&next) = chars.peek() {
+                            if matches!(next, '"' | '\\' | '$' | '`') {
+                                out.push(chars.next().unwrap());
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(dc);
+                }
+            }
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Read `export KEY='value'` out of the startup script.
 fn read_startup_export(key: &str) -> Option<String> {
     let script = std::fs::read_to_string(STARTUP_SCRIPT).ok()?;
     let prefix = format!("export {key}=");
-    script.lines().find_map(|line| {
-        line.strip_prefix(&prefix)
-            .map(|v| v.trim_matches(|c| c == '\'' || c == '"').to_string())
-    })
+    script
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(unquote_shell_word))
 }
 
 /// One-shot cleanup for features removed from the agent (DoH proxy, SMS

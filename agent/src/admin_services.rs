@@ -86,6 +86,8 @@ impl Default for Settings {
 pub struct Snapshot {
     pub revision: u64,
     pub stamp: u64,
+    #[serde(skip)]
+    pub observed_at: Option<Instant>,
     pub busy: bool,
     pub adb_running: bool,
     pub adb_exposed: bool,
@@ -230,12 +232,30 @@ fn hooks_available(service: Service) -> bool {
         .is_ok_and(|m| m.file_type().is_symlink() && m.uid() == 0)
         && fs::read_link(service.boot_link()).is_ok_and(|p| boot_target_valid(service, &p))
 }
+fn is_lan_ssh_bind(arg: &str) -> bool {
+    arg.strip_suffix(":22")
+        .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+        .is_some_and(|ip| ip.is_private())
+}
+fn ssh_arg_matches(idx: usize, expected: &str, actual: &str) -> bool {
+    if idx == 12 && expected == "192.168.0.1:22" {
+        actual == expected || is_lan_ssh_bind(actual)
+    } else {
+        actual == expected
+    }
+}
 fn command_matches(service: Service, command: &Value) -> bool {
     command.as_array().is_some_and(|a| {
         a.len() == service.args().len()
-            && a.iter()
-                .zip(service.args())
-                .all(|(a, b)| a.as_str() == Some(*b))
+            && a.iter().zip(service.args()).enumerate().all(|(i, (a, b))| {
+                a.as_str().is_some_and(|actual| {
+                    if service == Service::Ssh {
+                        ssh_arg_matches(i, b, actual)
+                    } else {
+                        actual == *b
+                    }
+                })
+            })
     })
 }
 /// Pure parser: no wildcard service/instance/PID fallback is permitted.
@@ -314,7 +334,14 @@ fn argv_matches(service: Service, bytes: &[u8]) -> bool {
         && fields
             .iter()
             .zip(service.args())
-            .all(|(a, b)| *a == b.as_bytes())
+            .enumerate()
+            .all(|(i, (a, b))| {
+                if service == Service::Ssh {
+                    std::str::from_utf8(a).is_ok_and(|actual| ssh_arg_matches(i, b, actual))
+                } else {
+                    *a == b.as_bytes()
+                }
+            })
 }
 /// If an exact daemon command exists outside the verified procd owner, never start a
 /// second listener or send a stop aimed at a different process. SSH session children
@@ -349,6 +376,7 @@ fn scan(settings: &Settings) -> Result<Snapshot, &'static str> {
     Ok(Snapshot {
         revision: settings.revision,
         stamp: now(),
+        observed_at: Some(Instant::now()),
         busy: BUSY.load(Ordering::Acquire),
         adb_running: adb.is_some(),
         adb_exposed: crate::usb::adb_exposed(),
@@ -378,10 +406,18 @@ pub fn start() {
     });
 }
 /// Cached only: never spawn ubus or block the screen status socket on native IPC.
-pub fn snapshot() -> Option<Snapshot> {
+/// Derives `stamp` from monotonic `observed_at.elapsed()` relative to `now_epoch` so
+/// `S.stamp - A.stamp` stays coherent across async thread phases and +/-8 h clock jumps.
+pub fn snapshot_at(now_epoch: u64) -> Option<Snapshot> {
     let mut s = CACHE.read().unwrap_or_else(|p| p.into_inner()).clone()?;
+    if let Some(obs) = s.observed_at {
+        s.stamp = now_epoch.saturating_sub(obs.elapsed().as_secs());
+    }
     s.busy = BUSY.load(Ordering::Acquire);
     Some(s)
+}
+pub fn snapshot() -> Option<Snapshot> {
+    snapshot_at(now())
 }
 pub fn get() -> (u16, Value) {
     match snapshot() {

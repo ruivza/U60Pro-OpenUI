@@ -40,6 +40,7 @@ import shutil
 import uuid
 from device_identity import device_identity
 import getpass
+import gzip
 import hashlib
 import http.cookiejar
 import io
@@ -176,12 +177,44 @@ def openssl(direction, src, dst, password):
         f.write(out)
 
 
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 4096
+
+
+def _read_bounded(stream, limit=MAX_ARCHIVE_BYTES):
+    if stream is None:
+        raise UnlockError("backup archive member is not a regular file")
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise UnlockError(f"backup archive member exceeds {limit} bytes")
+    return data
+
+
+def _decompress_gz_bounded(src, limit=MAX_ARCHIVE_BYTES):
+    if isinstance(src, (bytes, bytearray)):
+        with gzip.GzipFile(fileobj=io.BytesIO(src), mode="rb") as gz:
+            return _read_bounded(gz, limit)
+    with gzip.open(src, "rb") as gz:
+        return _read_bounded(gz, limit)
+
+
 def read_outer(path):
-    with tarfile.open(path, "r:gz") as t:
-        inner = t.extractfile(INNER).read()
-    with tarfile.open(fileobj=io.BytesIO(inner), mode="r:gz") as t:
-        members = [(m, t.extractfile(m).read() if m.isfile() else None)
-                   for m in t.getmembers()]
+    outer_tar = _decompress_gz_bounded(path)
+    with tarfile.open(fileobj=io.BytesIO(outer_tar), mode="r:") as t:
+        inner = _read_bounded(t.extractfile(INNER))
+    inner_tar = _decompress_gz_bounded(inner)
+    with tarfile.open(fileobj=io.BytesIO(inner_tar), mode="r:") as t:
+        total = 0
+        members = []
+        for m in t.getmembers():
+            if len(members) >= MAX_ARCHIVE_MEMBERS:
+                raise UnlockError(f"backup archive exceeds {MAX_ARCHIVE_MEMBERS} members")
+            if m.isfile():
+                data = _read_bounded(t.extractfile(m), MAX_ARCHIVE_BYTES - total)
+                total += len(data)
+                members.append((m, data))
+            else:
+                members.append((m, None))
     return inner, members
 
 

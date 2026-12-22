@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Arc, Mutex, PoisonError,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 const DIR: &str = "/tmp/openui-screen";
 const BIN: &str = "/data/bin/openui-screen";
@@ -97,7 +97,7 @@ struct Parts {
     toolbox: String,
     /// `I` and `i`: Wi-Fi stations and blocked MACs, read with `H`.
     wifi: String,
-    tailscale: String,
+    tailscale_data: Option<(Value, Instant)>,
     tailscale_pass: u64,
     /// `d`: DoH encryption badge state for the DevUI status home.
     doh: String,
@@ -121,7 +121,7 @@ impl Parts {
             esim: String::new(),
             wifi: String::new(),
             toolbox: String::new(),
-            tailscale: String::new(),
+            tailscale_data: None,
             tailscale_pass: 0,
             doh: String::new(),
             proxy_pass: 0,
@@ -235,6 +235,7 @@ pub fn open() -> (u16, Value) {
     // A separate supervisor survives an agent restart. It owns the DRM child and restores stock UI.
     STARTING.store(true, Ordering::Release);
     match Command::new(BIN)
+        .env("TZ", crate::clock_sync::current_posix_tz())
         .arg("--supervise")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -435,7 +436,17 @@ fn refresh_system(state: &AppState) {
     // The chart is a copy of the sampler's ring: no extra reads, always sent while the
     // panel is open so both the Status Home sparkline and the Signal page stay live.
     let g_line = ipc::speed_record(system::HISTORY_STEP, &state.speed.history());
-    PARTS.lock().unwrap().system = o_line + &g_line;
+    // `Z` carries live POSIX timezone, clock plausibility, and direct-power charge mode so
+    // static-musl DevUI reflects timezone changes and direct-power state within 2 s.
+    let chg_view = state.charge_limit.view();
+    let z_line = format!(
+        "z\t{}\t{}\t{}\t{}\n",
+        u8::from(crate::clock_sync::clock_plausible()),
+        crate::clock_sync::current_posix_tz(),
+        chg_view.mode.as_str(),
+        chg_view.direct_floor,
+    );
+    PARTS.lock().unwrap().system = o_line + &g_line + &z_line;
     if mono().saturating_sub(TOOLBOX_AT.load(Ordering::Relaxed)) >= TOOLBOX_EVERY {
         refresh_toolbox(state, false);
     }
@@ -606,10 +617,10 @@ fn refresh_proxy_parts() {
     let diagnostics = ipc::diag_records(&clash_diag::get().1["data"]);
     let esim = ipc::esim_records(&crate::esim::status());
     let (code, ts) = crate::tailscale::get();
-    let ts = if code == 200 {
-        ipc::tailscale_records(&ts["data"], now())
+    let ts_data = if code == 200 {
+        Some((ts["data"].clone(), Instant::now()))
     } else {
-        String::new()
+        None
     };
     let (doh_code, doh_v) = crate::dns_doh::get();
     let doh = if doh_code == 200 {
@@ -620,7 +631,7 @@ fn refresh_proxy_parts() {
     {
         let mut p = PARTS.lock().unwrap();
         if newest(&mut p.tailscale_pass, pass) {
-            p.tailscale = ts;
+            p.tailscale_data = ts_data;
             p.doh = doh;
         }
     }
@@ -665,13 +676,36 @@ fn store_proxies(pass: u64, cache: Cache) {
         p.cache = cache;
     }
 }
+/// Rewrites the trailing epoch timestamp on the `S ...` status header line to `stamp` so
+/// `S.stamp` serves as a single common frame clock shared with `A`, `L`, and `T` records.
+fn rewrite_status_stamp(wg: &str, stamp: u64) -> String {
+    if !wg.starts_with("S ") {
+        return wg.to_string();
+    }
+    let Some(nl) = wg.find('\n') else {
+        return wg.to_string();
+    };
+    let first = &wg[..nl];
+    let Some(sp) = first.rfind(' ') else {
+        return wg.to_string();
+    };
+    let mut out = String::with_capacity(wg.len() + 8);
+    out.push_str(&first[..=sp]);
+    out.push_str(&stamp.to_string());
+    out.push_str(&wg[nl..]);
+    out
+}
+
 fn status() -> String {
+    // Capture a single common wall-clock reference for this IPC frame so `S.stamp >= A/L/T.stamp`
+    // holds strictly across asynchronous refresh threads and arbitrary +/-8 h clock jumps.
+    let status_now = now();
     // The job result first: records read after it already show a finished job.
     let (done, result) = *RESULT.lock().unwrap();
     let failure = FAILURE.lock().unwrap().clone();
     let mut tail = crate::screen_settings::current().projection();
     // Cached projection only; the dedicated native-service worker never blocks this socket.
-    if let Some(s) = crate::admin_services::snapshot() {
+    if let Some(s) = crate::admin_services::snapshot_at(status_now) {
         tail.push_str(&ipc::admin_record(&s));
     }
     // Cached private projection only. Polling never opens a diagnostic session.
@@ -690,12 +724,20 @@ fn status() -> String {
         FRESH.load(Ordering::Acquire)
     ));
     // Read fresh: a saved file and the supervisor's snapshot, no lock held for long.
-    let (uplink, relay) = crate::wifi_uplink::screen_view();
+    let (uplink, relay) = crate::wifi_uplink::screen_view_at(status_now);
     let uplink = uplink.map(|u| ipc::uplink_record(&u)).unwrap_or_default();
     let p = PARTS.lock().unwrap();
+    let wireguard = rewrite_status_stamp(&p.wireguard, status_now);
+    let tailscale = match &p.tailscale_data {
+        Some((data, observed)) => ipc::tailscale_records(
+            data,
+            status_now.saturating_sub(observed.elapsed().as_secs()),
+        ),
+        None => String::new(),
+    };
     ipc::status(
         &[
-            &p.wireguard,
+            &wireguard,
             &p.system,
             &p.backend,
             &p.clash,
@@ -706,7 +748,7 @@ fn status() -> String {
             &relay,
             &p.toolbox,
             &p.wifi,
-            &p.tailscale,
+            &tailscale,
             &p.doh,
         ],
         &p.devices,
@@ -841,10 +883,15 @@ fn run_tool(t: &Tool) -> (u16, Value) {
         ),
         Tool::ChargeLimit { max_level } => {
             let update = if *max_level >= 100 {
-                json!({"charge_limit_enabled": false})
+                json!({"mode": "normal"})
             } else {
-                json!({"charge_limit_enabled": true, "charge_limit": max_level, "hysteresis": 10})
+                // Preserve user's saved hysteresis instead of clobbering it with 10.
+                json!({"mode": "limit", "charge_limit": max_level})
             };
+            crate::device_ext::charge_control_set(state, &body(&update))
+        }
+        Tool::ChargeMode { mode } => {
+            let update = json!({"mode": mode});
             crate::device_ext::charge_control_set(state, &body(&update))
         }
         Tool::KillBloat => crate::handlers::system_kill_bloat(state, b"{\"all\":true}"),
@@ -989,6 +1036,7 @@ fn start_job(job: Job) -> String {
             Work::Tool(_) => {
                 if let Some(state) = APP_STATE.get() {
                     refresh_toolbox(state, true);
+                    refresh_system(state);
                 }
             }
             _ => {}
@@ -1325,5 +1373,15 @@ mod tests {
         assert!(head.starts_with("S 1 ") && !head.contains("\nD\t"));
         assert_eq!(devices.len(), 128, "at most 128 rows are projected");
         assert!(devices[0].ends_with(&format!("{}\n", "名".repeat(48))));
+    }
+    #[test]
+    fn round2_rewrite_status_stamp_updates_header_epoch_without_touching_profiles() {
+        let orig = "S 4 1 1 1 0 12 34 56 1 1700000000\nP\t1\t1\tHome\n";
+        let updated = rewrite_status_stamp(orig, 1700028800);
+        assert_eq!(
+            updated,
+            "S 4 1 1 1 0 12 34 56 1 1700028800\nP\t1\t1\tHome\n"
+        );
+        assert_eq!(rewrite_status_stamp("", 1700028800), "");
     }
 }

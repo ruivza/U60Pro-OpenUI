@@ -353,6 +353,7 @@ fn valid_url(url: &str) -> bool {
         && url
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+        && !crate::validate::url_host_disallowed(url)
 }
 
 impl lpac::Http for Curl {

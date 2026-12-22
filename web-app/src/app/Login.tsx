@@ -8,10 +8,9 @@ import { LangButton } from './Shell'
 
 function isMobilePinClient() {
   const ua = navigator.userAgent
-  return (
-    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua) ||
-    (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua))
-  )
+  // Match agent/src/handlers.rs::is_mobile_user_agent — iPadOS desktop-mode Safari sends
+  // a Macintosh UA without mobile tokens, which the agent rejects for PIN login (403).
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua)
 }
 
 export default function Login({ onAuthed, lang, onToggleLang }: { onAuthed: () => void; lang: Lang; onToggleLang: () => void }) {

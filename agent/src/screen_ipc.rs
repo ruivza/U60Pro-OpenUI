@@ -138,6 +138,8 @@ pub enum Tool {
     ChargeSwitch { enabled: bool },
     /// Set charge stop limit (`70`..=`90` enables hysteresis, `100` disables limit).
     ChargeLimit { max_level: u8 },
+    /// Set explicit charge mode (`normal`, `limit`, or `direct` battery-bypass).
+    ChargeMode { mode: String },
     /// Kill ZTE carrier/telemetry bloatware processes to free RAM.
     KillBloat,
     /// Drop Linux pagecache/dentries/inodes (`sync` + `/proc/sys/vm/drop_caches`).
@@ -642,6 +644,11 @@ pub fn parse(line: &str) -> Result<Request, &'static str> {
             }
             job(Job::Tool(Tool::ChargeLimit {
                 max_level: lvl as u8,
+            }))
+        }
+        ["tool", "charge_mode", mode @ ("normal" | "limit" | "direct")] => {
+            job(Job::Tool(Tool::ChargeMode {
+                mode: (*mode).to_string(),
             }))
         }
         ["tool", "kill_bloat"] => job(Job::Tool(Tool::KillBloat)),
@@ -2208,6 +2215,7 @@ mod admin_tests {
         let s = Snapshot {
             revision: 0,
             stamp: 123,
+            observed_at: None,
             busy: false,
             adb_running: true,
             adb_exposed: true,

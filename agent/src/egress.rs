@@ -1,13 +1,21 @@
 //! MAC-based LAN egress policy shared by the managed tunnel backends (WireGuard, Clash TUN).
 //! Each backend owns a distinct chain prefix, fwmark bit, routing table and device, so
 //! policies never change main routes, stock firewall chains, init.d, or UCI.
-use crate::{process::BoundedCommand, storage};
+use crate::{process::BoundedCommand, storage, util::MutexExt};
 use std::{
     path::Path,
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
+
+/// Leaf lock serializing all agent-originated iptables/ip6tables/policy scripts so
+/// concurrent supervisors (`wireguard`, `clash`, `dns_doh`, `wifi_uplink`) never contend
+/// on xtables locks or race on hook insertion positions.
+static IPTABLES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Monotonic counter bumped whenever the managed Wi-Fi relay switches traffic onto or off
 /// `ou-sta0`, so tunnel supervisors react promptly even when routes settle between polls.
@@ -146,8 +154,16 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().into())
 }
 
+/// Serializes direct `iptables`/`ip6tables` mutations (such as TTL clamping) with
+/// egress/uplink/DoH policy scripts so xtables writes never race.
+pub(crate) fn with_iptables_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _fw_guard = IPTABLES_LOCK.safe_lock();
+    f()
+}
+
 /// Runs a generated network script; `label` names the feature in errors.
 pub fn script(label: &str, text: &str) -> Result<(), String> {
+    let _fw_guard = IPTABLES_LOCK.safe_lock();
     let mut cmd = Command::new("sh");
     let out = process_runner::output(
         &mut cmd,
@@ -179,7 +195,7 @@ pub enum DnsTarget<'a> {
 }
 
 impl Egress {
-    fn hooks(&self) -> [(&'static str, &'static str, &'static str, String); 8] {
+    fn hooks(&self) -> [(&'static str, &'static str, &'static str, String); 9] {
         let p = self.prefix;
         [
             ("iptables", "mangle", "PREROUTING", format!("{p}_MARK")),
@@ -190,6 +206,7 @@ impl Egress {
             ("ip6tables", "filter", "FORWARD", format!("{p}_V6")),
             ("ip6tables", "filter", "INPUT", format!("{p}_DNS6")),
             ("iptables", "filter", "INPUT", format!("{p}_DNS4")),
+            ("ip6tables", "filter", "OUTPUT", format!("{p}_V6OUT")),
         ]
     }
     fn specs(&self, with_hook: bool, order: &[usize]) -> String {
@@ -212,37 +229,59 @@ impl Egress {
     pub fn cleanup_policy(&self) -> String {
         self.cleanup_script(false, true)
     }
-    /// Removes only owned iptables/ip6tables hooks and chains while keeping the routing
-    /// table and `ip rule` kill-switch armed across in-place policy reloads (preventing
-    /// `SO_MARK`-tagged helpers like WireGuard Remote DoH from leaking into `table main`).
+    /// Removes only owned LAN-facing iptables/ip6tables hooks while keeping the routing
+    /// table, `ip rule`, IPv6 output kill-switch (`{p}_V6OUT`), and tunnel `MASQUERADE`
+    /// (`{p}_NAT`) armed across in-place policy reloads (preventing `SO_MARK`-tagged
+    /// helpers like WireGuard Remote DoH from leaking into `table main` or sending
+    /// un-NAT'd packets).
     pub fn cleanup_firewall_only(&self) -> String {
         self.cleanup_script(false, false)
     }
-    /// Arms `table {table}` (`unreachable default` + `default dev {iface}`) and its `ip rule`
-    /// before starting any `SO_MARK`-tagged helper process.
+    /// Arms `table {table}` (`unreachable default` + `default dev {iface}` + IPv6
+    /// unreachable fallback + `{p}_V6OUT` block + `{p}_NAT` MASQUERADE when needed)
+    /// BEFORE starting any `SO_MARK`-tagged helper process (such as SmartDNS `:6054`).
     pub fn arm_table_killswitch(&self) -> String {
-        let (mark, table, iface) = (self.mark, self.table, self.iface);
-        format!(
+        let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
+        let mut out = format!(
             "set -eu\n\
              ip -4 route replace unreachable default metric 32760 table {table}\n\
              ip -4 route replace default dev {iface} metric 10 table {table}\n\
-             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
-        )
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n\
+             ip -6 route replace unreachable default metric 32760 table {table} 2>/dev/null || true\n\
+             ip -6 rule show 2>/dev/null | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -6 rule add priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null || true\n\
+             ip6tables -w 2 -t filter -N {p}_V6OUT 2>/dev/null || true\n\
+             ip6tables -w 2 -t filter -C {p}_V6OUT -m mark --mark {mark}/{mark} -j REJECT 2>/dev/null || ip6tables -w 2 -t filter -A {p}_V6OUT -m mark --mark {mark}/{mark} -j REJECT\n\
+             ip6tables -w 2 -t filter -C OUTPUT -j {p}_V6OUT 2>/dev/null || ip6tables -w 2 -t filter -I OUTPUT 1 -j {p}_V6OUT\n"
+        );
+        if self.masquerade {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -N {p}_NAT 2>/dev/null || true\n\
+                 iptables -w 2 -t nat -C {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE 2>/dev/null || iptables -w 2 -t nat -A {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE\n\
+                 iptables -w 2 -t nat -C POSTROUTING -j {p}_NAT 2>/dev/null || iptables -w 2 -t nat -I POSTROUTING 1 -j {p}_NAT\n"
+            ));
+        }
+        out
     }
     // Literal script is never combined with unvalidated configuration or arbitrary shell hooks.
     pub fn cleanup(&self) -> String {
         self.cleanup_script(true, true)
     }
     fn cleanup_script(&self, with_link: bool, with_routing: bool) -> String {
-        let (specs, mark, table) = (
-            self.specs(true, &[0, 1, 2, 3, 4, 5, 6, 7]),
-            self.mark,
-            self.table,
-        );
+        // When keeping routing armed for an in-place reload, also keep `{p}_NAT` (index 2)
+        // and `{p}_V6OUT` (index 8) armed so running `SO_MARK` helpers never lose MASQUERADE
+        // or IPv6 containment mid-reload.
+        let order: &[usize] = if with_routing {
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+        } else {
+            &[0, 1, 3, 4, 5, 6, 7]
+        };
+        let (specs, mark, table) = (self.specs(true, order), self.mark, self.table);
         let routing = if with_routing {
             format!(
                 "while ip -4 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done\n\
-                 ip -4 route flush table {table} 2>/dev/null || true\n"
+                 ip -4 route flush table {table} 2>/dev/null || true\n\
+                 while ip -6 rule del priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null; do :; done\n\
+                 ip -6 route flush table {table} 2>/dev/null || true\n"
             )
         } else {
             String::new()
@@ -297,11 +336,29 @@ done
         out.push_str(&format!(
             "ip -4 route replace unreachable default metric 32760 table {table}\n\
              ip -4 route replace default dev {iface} metric 10 table {table}\n\
-             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n"
+             ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -4 rule add priority {table} fwmark {mark}/{mark} table {table}\n\
+             ip -6 route replace unreachable default metric 32760 table {table} 2>/dev/null || true\n\
+             ip -6 rule show 2>/dev/null | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}' || ip -6 rule add priority {table} fwmark {mark}/{mark} table {table} 2>/dev/null || true\n"
         ));
+        // Never flush `{p}_NAT` (index 2) or `{p}_V6OUT` (index 8) during reload: they each
+        // carry a single static rule and must stay continuously armed so already-running
+        // `SO_MARK` helpers (such as SmartDNS `:6054`) never suffer an un-NAT'd or unblocked
+        // packet window mid-policy-replacement.
         out.push_str(&format!(
-            "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -N \"$3\"; done\n",
-            self.specs(false, &[0, 1, 2, 3, 4, 5, 6, 7])
+            "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -N \"$3\" 2>/dev/null || \"$1\" -w 2 -t \"$2\" -F \"$3\"; done\n",
+            self.specs(false, &[0, 1, 3, 4, 5, 6, 7])
+        ));
+        if self.masquerade {
+            out.push_str(&format!(
+                "iptables -w 2 -t nat -N {p}_NAT 2>/dev/null || true\n\
+                 iptables -w 2 -t nat -C {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE 2>/dev/null || iptables -w 2 -t nat -A {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE\n\
+                 iptables -w 2 -t nat -C POSTROUTING -j {p}_NAT 2>/dev/null || iptables -w 2 -t nat -I POSTROUTING 1 -j {p}_NAT\n"
+            ));
+        }
+        out.push_str(&format!(
+            "ip6tables -w 2 -t filter -N {p}_V6OUT 2>/dev/null || true\n\
+             ip6tables -w 2 -t filter -C {p}_V6OUT -m mark --mark {mark}/{mark} -j REJECT 2>/dev/null || ip6tables -w 2 -t filter -A {p}_V6OUT -m mark --mark {mark}/{mark} -j REJECT\n\
+             ip6tables -w 2 -t filter -C OUTPUT -j {p}_V6OUT 2>/dev/null || ip6tables -w 2 -t filter -I OUTPUT 1 -j {p}_V6OUT\n"
         ));
         out.push_str(&format!(
             "iptables -w 2 -t mangle -A {p}_MARK ! -i br-lan -j RETURN\n"
@@ -322,15 +379,17 @@ done
                 DnsTarget::RedirectPort(port) => out.push_str(&format!("iptables -w 2 -t nat -A {p}_DNS -i br-lan -m mark --mark {mark}/{mark} -p {proto} --dport 53 -j REDIRECT --to-ports {port}\n")),
             }
         }
-        if self.masquerade {
-            out.push_str(&format!("iptables -w 2 -t nat -A {p}_NAT -o {iface} -m mark --mark {mark}/{mark} -j MASQUERADE\n"));
-        }
         // Tailscale's own rule (table 52, before every backend's) already sent a marked
         // device's packets for a tailnet peer to its tunnel. Accept them there: the
         // reject below is for packets about to leave over the WAN, and without this a
         // device the backend routes cannot reach the tailnet while Tailscale runs
         // beside it. Nothing matches while Tailscale is off or holds no route.
-        out.push_str(&format!("iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\niptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"));
+        let inbound_fwd_drop = if self.accept_input {
+            String::new()
+        } else {
+            format!("iptables -w 2 -A {p}_FWD -i {iface} -j DROP\n")
+        };
+        out.push_str(&format!("iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n{inbound_fwd_drop}iptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\niptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\niptables -w 2 -t mangle -A {p}_MSS -i {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"));
         // Mark-independent MAC kill-switch: if a stock mangle rule wipes our fwmark (e.g. B31
         // re-appending `mark_not_accel` after `{p}_MARK`) or short-circuits PREROUTING with
         // ACCEPT, selected LAN clients still fail closed instead of leaking out WAN.
@@ -380,6 +439,13 @@ done
         }
         if self.accept_input {
             out.push_str(&format!("iptables -w 2 -A {p}_DNS4 -i {iface} -j ACCEPT\n"));
+        } else {
+            // Drop unsolicited inbound connections arriving over an untrusted VPN peer
+            // interface (e.g. ou-wg0) while allowing replies to router-originated DoH/DNS.
+            out.push_str(&format!(
+                "iptables -w 2 -A {p}_DNS4 -i {iface} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n\
+                 iptables -w 2 -A {p}_DNS4 -i {iface} -j DROP\n"
+            ));
         }
         if let DnsTarget::RedirectPort(port) = dns {
             for proto in ["tcp", "udp"] {
@@ -423,15 +489,17 @@ done
             }
         }
         // Attach marking last, after all forwarding and DNS protection is ready.
+        // Deduplicate jumps first so idempotent reloads never leave duplicate hooks.
         // Append `{p}_MARK` to the end of `mangle PREROUTING` so stock B31 rules like
         // `mark_not_accel` (`--set-xmark 0x100/0xffffffff`) execute first and cannot wipe
         // our tunnel bit (`--set-xmark {mark}/{mark}` preserves lower stock bits).
         out.push_str(&format!(
-            "for spec in {}; do set -- $spec; \"$1\" -w 2 -t \"$2\" -I \"$3\" 1 -j \"$4\"; done\n",
-            self.specs(true, &[5, 6, 7, 3, 4, 2, 1])
+            "for spec in {}; do set -- $spec; while \"$1\" -w 2 -t \"$2\" -C \"$3\" -j \"$4\" 2>/dev/null; do \"$1\" -w 2 -t \"$2\" -D \"$3\" -j \"$4\" || break; done; \"$1\" -w 2 -t \"$2\" -I \"$3\" 1 -j \"$4\"; done\n",
+            self.specs(true, &[5, 6, 7, 3, 4, 1])
         ));
         out.push_str(&format!(
-            "iptables -w 2 -t mangle -A PREROUTING -j {p}_MARK\n"
+            "while iptables -w 2 -t mangle -C PREROUTING -j {p}_MARK 2>/dev/null; do iptables -w 2 -t mangle -D PREROUTING -j {p}_MARK || break; done\n\
+             iptables -w 2 -t mangle -A PREROUTING -j {p}_MARK\n"
         ));
         out
     }
@@ -516,7 +584,7 @@ done
         let prefix = format!("{}_", self.prefix);
         for bin in ["iptables", "ip6tables"] {
             for t in ["filter", "nat", "mangle"] {
-                if run(bin, &["-t", t, "-S"])
+                if run(bin, &["-w", "2", "-t", t, "-S"])
                     .is_ok_and(|s| has_foreign_firewall_conflict(&s, &prefix, mark))
                 {
                     return Err(format!(
@@ -535,6 +603,11 @@ done
     /// and `{prefix}_MARK` remains after any stock `mangle PREROUTING` mark writers.
     pub fn health_check(&self) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
+        let order: &[usize] = if self.masquerade {
+            &[0, 1, 2, 3, 4, 5, 7, 6, 8]
+        } else {
+            &[0, 1, 3, 4, 5, 7, 6, 8]
+        };
         format!(
             r#"
 set -e
@@ -545,12 +618,15 @@ done
 iptables -w 2 -t mangle -S PREROUTING | awk -v c="{p}_MARK" -v p="{p}_" '$1 == "-A" && $2 == "PREROUTING" {{ if (seen && $0 !~ /-j TTL($| )/ && $0 !~ ("-j (" p "|OUDNS_|OUUP_)")) {{ bad = 1; exit }} if ($0 == "-A PREROUTING -j " c) seen = 1 }} END {{ exit (bad || !seen) }}'
 iptables -w 2 -t filter -S FORWARD | awk -v c="{p}_FWD" '$1 == "-A" && $2 == "FORWARD" {{ if ($0 == "-A FORWARD -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUUP_FWD($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
 iptables -w 2 -t filter -S INPUT | awk -v c="{p}_DNS4" '$1 == "-A" && $2 == "INPUT" {{ if ($0 == "-A INPUT -j " c) {{ seen = 1; exit }} if ($0 ~ /-j OUDNS_IN($| )/) {{ bad = 1; exit }} }} END {{ exit (bad || !seen) }}'
+for net in $(ip -o -4 route show dev br-lan scope link | awk '{{print $1}}'); do
+ iptables -w 2 -t mangle -S {p}_MARK | grep -Fq -- " -d $net "
+done
 if iptables -w 2 -C FORWARD -j {p}_HOLD 2>/dev/null; then exit 1; fi
 ip -4 rule show | grep -q '^{table}:.*fwmark {mark}/{mark}.*lookup {table}'
 ip -4 route show table {table} | grep -q 'default dev {iface}'
 ip -4 route show table {table} | grep -q 'unreachable default'
 "#,
-            self.specs(true, &[0, 1, 2, 3, 5, 7, 6])
+            self.specs(true, order)
         )
     }
     pub fn healthy(&self) -> bool {
@@ -794,5 +870,15 @@ mod tests {
 
         // Uplink epoch bump fires even if route snapshot looks identical.
         assert!(tr.observe(cell_b, 1, t0 + Duration::from_secs(26), min_gap));
+    }
+
+    #[test]
+    fn health_check_matches_masquerade_setting() {
+        let wg_health = crate::wireguard::EGRESS.health_check();
+        assert!(wg_health.contains("OUWG_NAT"));
+        assert!(wg_health.contains("OUWG_V6OUT"));
+        let clash_health = crate::clash::EGRESS.health_check();
+        assert!(!clash_health.contains("OUCL_NAT"));
+        assert!(clash_health.contains("OUCL_V6OUT"));
     }
 }

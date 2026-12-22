@@ -103,10 +103,9 @@ const PRESSURE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const PRESSURE_THRESHOLD: usize = 32;
 /// Maximum concurrent connections allowed from a single client IP so one LAN peer cannot
 /// exhaust the worker pool and starve other clients.
-const MAX_CONNS_PER_IP: usize = 16;
+const MAX_CONNS_PER_IP: usize = 32;
 
-const SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const SERVICE_UNAVAILABLE_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"Server busy; please retry\"}";
 
 #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
 use zeroize::Zeroizing;
@@ -118,8 +117,7 @@ use std::io::ErrorKind as IoErrorKind;
 use std::io::Result as IoResult;
 use std::io::Write;
 use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -153,11 +151,18 @@ pub struct Server {
     // when set to true, all the subtasks will close within a few hundreds ms
     close: Arc<AtomicBool>,
 
+    // set when caller externally wakes accept() (e.g. via shutdown(SHUT_RDWR) on a cloned fd),
+    // skipping Drop's fallback loopback connect and joining the accept thread directly.
+    skip_drop_connect: AtomicBool,
+
     // queue for messages received by child threads
     messages: Arc<MessagesQueue<Message>>,
 
     // result of TcpListener::local_addr()
     listening_addr: ListenAddr,
+
+    // handle for joining the accept thread once woken so the listener fd is released promptly
+    accept_thread: Option<thread::JoinHandle<()>>,
 }
 
 enum Message {
@@ -303,7 +308,7 @@ impl Server {
 
         let inside_close_trigger = close_trigger.clone();
         let inside_messages = messages.clone();
-        thread::spawn(move || {
+        let accept_thread = thread::spawn(move || {
             struct IpConnGuard {
                 counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
                 ip: IpAddr,
@@ -332,8 +337,12 @@ impl Server {
             let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
             log::debug!("Running accept thread");
-            while !inside_close_trigger.load(Relaxed) {
-                let new_client = match server.accept() {
+            while !inside_close_trigger.load(Ordering::Acquire) {
+                let accepted = server.accept();
+                if inside_close_trigger.load(Ordering::Acquire) {
+                    break;
+                }
+                let new_client = match accepted {
                     Ok((sock, peer)) => {
                         let ip_guard = if let Some(addr) = peer {
                             let ip = match addr.ip() {
@@ -468,7 +477,9 @@ impl Server {
         Ok(Server {
             messages,
             close: close_trigger,
+            skip_drop_connect: AtomicBool::new(false),
             listening_addr: local_addr,
+            accept_thread: Some(accept_thread),
         })
     }
 
@@ -525,6 +536,19 @@ impl Server {
     pub fn unblock(&self) {
         self.messages.unblock();
     }
+
+    /// Signals the accept loop to exit on its next wakeup without pushing an error.
+    pub fn request_close(&self) {
+        self.close.store(true, Ordering::Release);
+    }
+
+    /// Indicates the caller has externally woken the blocked `accept()` (for example by
+    /// calling `shutdown(SHUT_RDWR)` on a cloned listener descriptor), so `Drop` should
+    /// skip the fallback loopback self-connect and join the accept thread directly.
+    pub fn mark_externally_woken(&self) {
+        self.close.store(true, Ordering::Release);
+        self.skip_drop_connect.store(true, Ordering::Release);
+    }
 }
 
 impl Iterator for IncomingRequests<'_> {
@@ -536,19 +560,34 @@ impl Iterator for IncomingRequests<'_> {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.close.store(true, Relaxed);
-        // Connect briefly to ourselves to unblock the accept thread
-        let maybe_stream = match &self.listening_addr {
-            ListenAddr::IP(addr) => TcpStream::connect(addr).map(Connection::from),
-            #[cfg(unix)]
-            ListenAddr::Unix(addr) => {
-                // TODO: use connect_addr when its stabilized.
-                let path = addr.as_pathname().unwrap();
-                std::os::unix::net::UnixStream::connect(path).map(Connection::from)
+        self.close.store(true, Ordering::Release);
+        let woke = if self.skip_drop_connect.load(Ordering::Acquire) {
+            true
+        } else {
+            // Fallback self-connect to wake accept() when caller did not wake the socket externally.
+            let maybe_stream = match &self.listening_addr {
+                ListenAddr::IP(addr) => {
+                    TcpStream::connect_timeout(addr, Duration::from_millis(150))
+                        .map(Connection::from)
+                }
+                #[cfg(unix)]
+                ListenAddr::Unix(addr) => {
+                    let path = addr.as_pathname().unwrap();
+                    std::os::unix::net::UnixStream::connect(path).map(Connection::from)
+                }
+            };
+            if let Ok(stream) = maybe_stream {
+                let _ = stream.shutdown(Shutdown::Both);
+                true
+            } else {
+                false
             }
         };
-        if let Ok(stream) = maybe_stream {
-            let _ = stream.shutdown(Shutdown::Both);
+
+        if woke {
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
         }
 
         #[cfg(unix)]

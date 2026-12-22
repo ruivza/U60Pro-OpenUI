@@ -13,14 +13,49 @@ const BOX_SENT = 2
 function formatDate(d?: string) {
   if (!d) return ''
   try {
-    const stock = d.match(/^(\d{2});(\d{2});(\d{2});(\d{2});(\d{2});(\d{2})/)
-    const value = stock
-      ? new Date(2000 + Number(stock[1]), Number(stock[2]) - 1, Number(stock[3]), Number(stock[4]), Number(stock[5]), Number(stock[6]))
-      : new Date(d)
+    const stock = d.match(/^(\d{2});(\d{2});(\d{2});(\d{2});(\d{2});(\d{2})(?:;([+-]?\d{1,3}(?:\.\d+)?))?$/)
+    if (stock) {
+      const y = 2000 + Number(stock[1])
+      const mo = Number(stock[2]) - 1
+      const day = Number(stock[3])
+      const hh = Number(stock[4])
+      const mm = Number(stock[5])
+      const ss = Number(stock[6])
+      let value: Date
+      if (stock[7] != null) {
+        const rawTz = Number(stock[7])
+        // ZTE WMS emits decimal/integer hours (+9.5, +10, +8) for sent SMS or 3GPP
+        // quarter-hours (+32, +44) for some received SMS.
+        const offsetMinutes = (!Number.isInteger(rawTz) || Math.abs(rawTz) <= 14)
+          ? Math.round(rawTz * 60)
+          : rawTz * 15
+        value = new Date(Date.UTC(y, mo, day, hh, mm, ss) - offsetMinutes * 60_000)
+      } else {
+        value = new Date(y, mo, day, hh, mm, ss)
+      }
+      return Number.isNaN(value.getTime()) ? d : value.toLocaleString(locale())
+    }
+    const value = new Date(d)
     return Number.isNaN(value.getTime()) ? d : value.toLocaleString(locale())
   } catch {
     return d
   }
+}
+
+// Must stay aligned with agent/src/sms.rs::gsm7_septet_len
+// i18n-ignore: GSM 03.38 character tables
+const GSM7_BASIC = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ ÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà"
+// i18n-ignore: GSM 03.38 extended table
+const GSM7_EXT = "^{}\\[~]|€"
+
+function smsMeasure(text: string): { units: number; max: number } {
+  let septets = 0
+  for (const ch of text) {
+    if (GSM7_BASIC.includes(ch)) septets += 1
+    else if (GSM7_EXT.includes(ch)) septets += 2
+    else return { units: text.length, max: 70 }
+  }
+  return { units: septets, max: 160 }
 }
 
 export default function SmsTab() {
@@ -158,13 +193,23 @@ export default function SmsTab() {
               />
             </Field>
             <div className="flex items-center gap-2">
-              <Button type="submit" variant="primary" loading={sending} disabled={!to || !text}>
-                {t('Send')}
-              </Button>
-              <Button type="button" variant="ghost" onClick={() => setComposing(false)}>
-                {t('Cancel')}
-              </Button>
-              <span className="tnum ml-auto text-[11px] text-ink3">{text.length}/160</span>
+              {(() => {
+                const { units, max: maxLen } = smsMeasure(text)
+                const overLimit = units > maxLen
+                return (
+                  <>
+                    <Button type="submit" variant="primary" loading={sending} disabled={!to || !text || overLimit}>
+                      {t('Send')}
+                    </Button>
+                    <Button type="button" variant="ghost" onClick={() => setComposing(false)}>
+                      {t('Cancel')}
+                    </Button>
+                    <span className={`tnum ml-auto text-[11px] ${overLimit ? 'font-semibold text-danger' : 'text-ink3'}`}>
+                      {units}/{maxLen}
+                    </span>
+                  </>
+                )
+              })()}
             </div>
           </form>
         </Card>

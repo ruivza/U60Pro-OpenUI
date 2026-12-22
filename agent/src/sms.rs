@@ -147,12 +147,26 @@ fn encode_message(message: &str) -> String {
         .collect()
 }
 
+fn gsm7_septet_len(message: &str) -> Option<usize> {
+    // GSM 03.38 basic charset (1 septet each) and extension table (2 septets each: 0x1B + code).
+    const GSM7_BASIC: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ ÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
+    const GSM7_EXT: &str = "^{}\\[~]|€";
+    let mut septets = 0usize;
+    for ch in message.chars() {
+        if GSM7_BASIC.contains(ch) {
+            septets += 1;
+        } else if GSM7_EXT.contains(ch) {
+            septets += 2;
+        } else {
+            return None;
+        }
+    }
+    Some(septets)
+}
+
+#[cfg(test)]
 fn encode_type(message: &str) -> &'static str {
-    // A conservative subset of GSM 03.38. Anything else is sent as Unicode,
-    // which is also what the stock UI does when a character is absent from
-    // its GSM7 table.
-    const GSM7: &str = "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ ÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà^{}\\[~]|€";
-    if message.chars().all(|character| GSM7.contains(character)) {
+    if gsm7_septet_len(message).is_some() {
         "GSM7_default"
     } else {
         "UNICODE"
@@ -160,7 +174,9 @@ fn encode_type(message: &str) -> &'static str {
 }
 
 fn sms_timestamp() -> Result<String, String> {
+    let tz = crate::clock_sync::current_posix_tz();
     let output = Command::new("date")
+        .env("TZ", &tz)
         .arg("+%y;%m;%d;%H;%M;%S;%z")
         .bounded_output()
         .map_err(|error| format!("date exec: {error}"))?;
@@ -190,6 +206,8 @@ fn sms_timestamp() -> Result<String, String> {
     Ok(format!("{prefix};{offset}"))
 }
 
+static WMS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn wait_for_command(object: &str, command: u8) -> Result<(), String> {
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(500));
@@ -215,12 +233,18 @@ pub fn sms_send(_state: &AppState, body: &[u8]) -> (u16, Value) {
     if let Err(error) = validate_recipient(&request.number) {
         return (400, json!({"ok": false, "error": error}));
     }
-    let length = request.message.chars().count();
-    if length == 0 || length > 160 || request.message.chars().any(|character| character == '\0') {
-        return (
-            400,
-            json!({"ok": false, "error": "message must contain 1 to 160 characters"}),
-        );
+    let (enc, units, max_units) = match gsm7_septet_len(&request.message) {
+        Some(septets) => ("GSM7_default", septets, 160),
+        None => ("UNICODE", request.message.encode_utf16().count(), 70),
+    };
+    if units == 0 || units > max_units || request.message.chars().any(|character| character == '\0')
+    {
+        let msg = if enc == "UNICODE" {
+            "Unicode message must contain 1 to 70 UTF-16 characters"
+        } else {
+            "message must contain 1 to 160 characters"
+        };
+        return (400, json!({"ok": false, "error": msg}));
     }
     let payload = json!({
         "number": request.number,
@@ -230,8 +254,9 @@ pub fn sms_send(_state: &AppState, body: &[u8]) -> (u16, Value) {
         },
         "message_body": encode_message(&request.message),
         "id": "-1",
-        "encode_type": encode_type(&request.message),
+        "encode_type": enc,
     });
+    let _wms_guard = WMS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let object = wms_object();
     if let Err(error) = ubus::call(&object, "zte_libwms_send_sms", Some(&payload.to_string())) {
         return (503, json!({"ok": false, "error": error}));
@@ -269,6 +294,7 @@ pub fn sms_delete(_state: &AppState, body: &[u8]) -> (u16, Value) {
         Ok(ids) => ids,
         Err(error) => return (400, json!({"ok": false, "error": error})),
     };
+    let _wms_guard = WMS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let object = wms_object();
     if let Err(error) = ubus::call(
         &object,
@@ -297,6 +323,7 @@ pub fn sms_mark_read(_state: &AppState, body: &[u8]) -> (u16, Value) {
         Ok(ids) => ids,
         Err(error) => return (400, json!({"ok": false, "error": error})),
     };
+    let _wms_guard = WMS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match ubus::call(
         &wms_object(),
         "zwrt_wms_modify_tag",
@@ -341,5 +368,7 @@ mod audit_fix_tests {
     fn audit_fix_m14a_non_bmp_emoji_encodes_as_utf16be_surrogate_pair() {
         assert_eq!(encode_message("😀"), "D83DDE00");
         assert_eq!(encode_message("Hi😀"), "00480069D83DDE00");
+        assert_eq!(gsm7_septet_len("€{}"), Some(6));
+        assert_eq!(gsm7_septet_len("你好"), None);
     }
 }

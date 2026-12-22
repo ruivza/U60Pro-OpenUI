@@ -114,7 +114,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             revision: 0,
-            enabled: true,
+            enabled: false,
             interval_hours: 4,
             speed_test: true,
         }
@@ -569,6 +569,13 @@ fn test_profile(node: &Mapping, domain: &str, ips: &[Ipv4Addr]) -> Mapping {
     map.insert("mode".into(), "rule".into());
     map.insert("log-level".into(), "warning".into());
     map.insert("ipv6".into(), false.into());
+    let mut ntp = Mapping::new();
+    ntp.insert("enable".into(), true.into());
+    ntp.insert("server".into(), crate::clash_config::NTP_SERVER.into());
+    ntp.insert("port".into(), 123.into());
+    ntp.insert("interval".into(), crate::clash_config::NTP_INTERVAL.into());
+    ntp.insert("write-to-system".into(), false.into());
+    map.insert("ntp".into(), Yaml::Mapping(ntp));
     let mut dns = Mapping::new();
     dns.insert("enable".into(), false.into());
     map.insert("dns".into(), Yaml::Mapping(dns));
@@ -1535,7 +1542,11 @@ rules: [MATCH,Pick]
     }
     #[test]
     fn schedule_waits_the_interval_or_the_retry() {
-        let s = Settings::default();
+        assert!(!Settings::default().enabled);
+        let s = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
         let mut st = State {
             last_run: 1000,
             last_attempt: 1000,
@@ -1546,6 +1557,7 @@ rules: [MATCH,Pick]
         st.last_error = Some("x".into());
         assert_eq!(next_run(&s, &st), Some(2000 + RETRY_SECS));
         let manual = Settings {
+            enabled: true,
             interval_hours: 0,
             ..Settings::default()
         };

@@ -42,7 +42,9 @@ export function formatUptime(secs?: number): string {
 /** Relative time of an epoch-seconds timestamp ("3 min ago"). */
 export function ago(ts: number) {
   if (!ts) return t('never')
-  const s = Math.max(0, Math.round(Date.now() / 1000 - ts))
+  const diff = Math.round(Date.now() / 1000 - ts)
+  if (diff < -300) return t('clock skew')
+  const s = Math.max(0, diff)
   return s < 60 ? t('just now') : s < 3600 ? t('{n} min ago', { n: Math.round(s / 60) }) : s < 86400 ? t('{n} h ago', { n: Math.round(s / 3600) }) : t('{n} d ago', { n: Math.round(s / 86400) })
 }
 

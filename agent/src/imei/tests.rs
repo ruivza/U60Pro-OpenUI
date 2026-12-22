@@ -71,7 +71,7 @@ fn snapshot(count: usize) -> Snapshot {
         records,
         config: config(),
         mode: 0x8d00,
-        stamp: now(),
+        captured: Instant::now(),
     }
 }
 struct Fake {
@@ -114,7 +114,7 @@ impl Adapter for Fake {
     fn inspect(&self) -> Result<Snapshot> {
         self.inspects.fetch_add(1, Ordering::SeqCst);
         let mut s = self.state.lock().unwrap().clone();
-        s.stamp = now();
+        s.captured = Instant::now();
         s.validate()?;
         Ok(s)
     }

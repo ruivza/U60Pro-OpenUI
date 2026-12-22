@@ -246,7 +246,7 @@ static int drm_find_objects(struct qpic_ctx *d) {
   struct drm_mode_card_res res;
   struct drm_mode_get_plane_res pres;
   struct drm_mode_modeinfo tmp_mode;
-  uint32_t *conn_ids = NULL, *crtc_ids = NULL, *plane_ids = NULL;
+  uint32_t *conn_ids = NULL, *crtc_ids = NULL, *enc_ids = NULL, *plane_ids = NULL;
   int i, j, ok = -1;
   int crtc_idx = -1;
 
@@ -269,7 +269,7 @@ static int drm_find_objects(struct qpic_ctx *d) {
   res.connector_id_ptr = (uint64_t)(uintptr_t)conn_ids;
   res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
   if (res.count_encoders) {
-    uint32_t *enc_ids = calloc(res.count_encoders, sizeof(uint32_t));
+    enc_ids = calloc(res.count_encoders, sizeof(uint32_t));
     if (!enc_ids)
       goto out;
     res.encoder_id_ptr = (uint64_t)(uintptr_t)enc_ids;
@@ -278,8 +278,8 @@ static int drm_find_objects(struct qpic_ctx *d) {
     logline("GETRESOURCES fill: %s", strerror(errno));
     goto out;
   }
-  if (res.encoder_id_ptr)
-    free((void *)(uintptr_t)res.encoder_id_ptr);
+  free(enc_ids);
+  enc_ids = NULL;
 
   for (i = 0; i < (int)res.count_crtcs; i++)
     logline("crtc[%d] id=%u", i, crtc_ids[i]);
@@ -434,13 +434,14 @@ static int drm_find_objects(struct qpic_ctx *d) {
           d->plane_id = plane_ids[j];
           logline("plane %u supports RGB565", d->plane_id);
           free(formats);
+          free(modes);
+          free(encs);
           ok = 0;
           goto out;
         }
       }
       free(formats);
     }
-    continue;
 
   next_conn:
     free(modes);
@@ -453,6 +454,7 @@ static int drm_find_objects(struct qpic_ctx *d) {
 out:
   free(conn_ids);
   free(crtc_ids);
+  free(enc_ids);
   free(plane_ids);
   if (ok == 0)
     logline("conn=%u crtc=%u plane=%u mode=%ux%u", d->conn_id, d->crtc_id,

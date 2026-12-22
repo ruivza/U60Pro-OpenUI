@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import gzip
 import hashlib
 import io
 import os
@@ -43,13 +44,34 @@ def openssl(direction, src, dst, args):
     if not pw:
         sys.exit("error: set ZBACKUP_PW or pass --pw")
     cmd = ["openssl", "enc", f"-{args.cipher}", f"-{direction}",
-           "-pass", f"pass:{pw}", "-md", args.md, "-in", src, "-out", dst]
-    subprocess.run(cmd, check=True)
+           "-pass", "stdin", "-md", args.md, "-in", src, "-out", dst]
+    subprocess.run(cmd, input=(pw + "\n").encode(), check=True)
     with open(dst, "rb") as f:
         head = f.read(265)
     kind = ("gzip" if head[:2] == b"\x1f\x8b" else
             "tar" if head[257:262] == b"ustar" else "unknown")
     print(f"{dst}: {os.path.getsize(dst)} bytes, looks like {kind}")
+
+
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 4096
+
+
+def _read_bounded(stream, limit=MAX_ARCHIVE_BYTES):
+    if stream is None:
+        raise ValueError("archive member is not a regular file")
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"archive member exceeds {limit} bytes")
+    return data
+
+
+def _decompress_gz_bounded(src, limit=MAX_ARCHIVE_BYTES):
+    if isinstance(src, (bytes, bytearray)):
+        with gzip.GzipFile(fileobj=io.BytesIO(src), mode="rb") as gz:
+            return _read_bounded(gz, limit)
+    with gzip.open(src, "rb") as gz:
+        return _read_bounded(gz, limit)
 
 
 def cmd_dec(args):
@@ -62,11 +84,22 @@ def cmd_enc(args):
 
 def read_outer(path):
     """Return (inner_tgz_bytes, [(TarInfo, bytes|None), ...] of inner members)."""
-    with tarfile.open(path, "r:gz") as t:
-        inner = t.extractfile(INNER).read()
-    with tarfile.open(fileobj=io.BytesIO(inner), mode="r:gz") as t:
-        members = [(m, t.extractfile(m).read() if m.isfile() else None)
-                   for m in t.getmembers()]
+    outer_tar = _decompress_gz_bounded(path)
+    with tarfile.open(fileobj=io.BytesIO(outer_tar), mode="r:") as t:
+        inner = _read_bounded(t.extractfile(INNER))
+    inner_tar = _decompress_gz_bounded(inner)
+    with tarfile.open(fileobj=io.BytesIO(inner_tar), mode="r:") as t:
+        total = 0
+        members = []
+        for m in t.getmembers():
+            if len(members) >= MAX_ARCHIVE_MEMBERS:
+                raise ValueError(f"archive exceeds {MAX_ARCHIVE_MEMBERS} members")
+            if m.isfile():
+                data = _read_bounded(t.extractfile(m), MAX_ARCHIVE_BYTES - total)
+                total += len(data)
+                members.append((m, data))
+            else:
+                members.append((m, None))
     return inner, members
 
 
@@ -74,8 +107,9 @@ def cmd_peek(args):
     inner, members = read_outer(args.src)
     print(f"inner tgz: {len(inner)} bytes, {len(members)} members, "
           f"md5 {hashlib.md5(inner).hexdigest()}")
-    with tarfile.open(args.src, "r:gz") as t:
-        stored = t.extractfile(MD5).read().decode().strip()
+    outer_tar = _decompress_gz_bounded(args.src)
+    with tarfile.open(fileobj=io.BytesIO(outer_tar), mode="r:") as t:
+        stored = _read_bounded(t.extractfile(MD5), 4096).decode().strip()
     print(f"stored md5: {stored} ({'MATCH' if stored == hashlib.md5(inner).hexdigest() else 'MISMATCH!'})")
     for m, data in members:
         if m.name == RC_LOCAL and m.isfile():

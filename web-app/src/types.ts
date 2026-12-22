@@ -307,18 +307,41 @@ export interface BatteryDetail {
   time_to_empty_secs: number | null
 }
 
+export type ChargeMode = 'normal' | 'limit' | 'direct'
+
 export interface ChargeControlState {
   last_error?: string | null
   available: boolean
   battery_available: boolean
   charger_available: boolean
   charging_stopped: boolean | null
+  direct_power_active?: boolean
   battery_status: string | null
   capacity: number | null
+  mode?: ChargeMode
   charge_limit_enabled: boolean
   charge_limit: number
   hysteresis: number
+  direct_floor?: number
   manual_override: boolean
+  manual_override_state?: boolean | null
+}
+
+export interface SystemTimezone {
+  posix_tz: string
+  label: string
+  utc_epoch: number
+  clock_plausible: boolean
+  synced: boolean
+  skew_s: number | null
+  corrections: number
+  last_delta_s: number | null
+}
+
+export interface SystemTimezoneUpdate {
+  posix_tz?: string
+  label?: string
+  sync_now?: boolean
 }
 
 export interface ApnProfile {

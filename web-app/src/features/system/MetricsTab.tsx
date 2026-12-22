@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react'
 import { api } from '../../data/api'
 import { usePoll } from '../../data/poll'
 import { tempColorClass } from '../../format'
-import type { BatteryBspInfo, BatteryDetail, ChargeControlState, CpuInfo, MemInfo, ThermalAll } from '../../types'
+import type { BatteryBspInfo, BatteryDetail, ChargeControlState, ChargeMode, CpuInfo, MemInfo, ThermalAll } from '../../types'
 import { formatBytes } from '../../format'
 import { t, tm, N_ } from '../../i18n'
-import { Button, Toggle } from '../../ui/controls'
+import { Button, Segmented, Select } from '../../ui/controls'
 import { toastError } from '../../ui/feedback'
-import { Card, Meter, Skeleton } from '../../ui/primitives'
+import { Card, Chip, Meter, Skeleton } from '../../ui/primitives'
 
 interface MetricsData {
   thermal: ThermalAll | null
@@ -53,6 +53,9 @@ function ThermalBar({ label, value }: { label: string; value?: number | null }) 
 
 // ── Charge control ────────────────────────────────────────────────────────────
 
+// i18n-ignore: keyboard event key names
+const SLIDER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
+
 function ChargeControlCard() {
   const { data: cc, mutate } = usePoll('charge-control', api.chargeControl, 10000)
   const [busy, setBusy] = useState(false)
@@ -78,11 +81,17 @@ function ChargeControlCard() {
 
   if (!cc) return null
 
+  const mode: ChargeMode = cc.mode ?? (cc.charge_limit_enabled ? 'limit' : 'normal')
+  const directFloor = cc.direct_floor ?? 15
+  const directActive = Boolean(cc.direct_power_active)
   const batteryStatus = cc.battery_status != null ? supplyValue(cc.battery_status) : t('Battery data unavailable')
   const charge = cc.capacity != null ? t('{status} at {capacity}%', { status: batteryStatus, capacity: cc.capacity }) : batteryStatus
 
   return (
-    <Card title={t('Charge control')}>
+    <Card
+      title={t('Charge & direct power')}
+      action={directActive ? <Chip tone="ok">{t('Direct power active')}</Chip> : undefined}
+    >
       <div className="space-y-3">
         {cc.last_error && <p role="alert" className="text-[12px] text-danger">{tm(cc.last_error)}</p>}
         <div className="flex items-center justify-between gap-2">
@@ -103,46 +112,107 @@ function ChargeControlCard() {
           </Button>
         </div>
 
-        <div className="border-t border-line/8 pt-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-[13px] font-medium text-ink">{t('Charge limit')}</p>
-              <p className="text-[12px] text-ink2">
-                {t('Stop at limit, resume {n}% below', { n: cc.hysteresis })}
-              </p>
+        <div className="border-t border-line/8 pt-3 space-y-2.5">
+          <div>
+            <p className="text-[13px] font-medium text-ink">{t('Power supply mode')}</p>
+            <p className="text-[12px] text-ink2">
+              {mode === 'direct'
+                ? t('Runs directly from USB-C without charging the battery (recharges if below {floor}%).', { floor: directFloor })
+                : mode === 'limit'
+                  ? t('Charges to {limit}%, then switches to USB-C direct power (resumes {n}% below).', { limit: cc.charge_limit, n: cc.hysteresis })
+                  : t('Standard charging up to 100%.')}
+            </p>
+          </div>
+          <Segmented<ChargeMode>
+            value={mode}
+            disabled={busy || !cc.battery_available || !cc.charger_available}
+            options={[
+              { value: 'normal', label: t('Standard') },
+              { value: 'limit', label: t('Limit → Direct') },
+              { value: 'direct', label: t('Direct power') },
+            ]}
+            onChange={(next) => (next !== mode || cc.manual_override) && void apply({ mode: next })}
+          />
+
+          {mode === 'limit' && (
+            <div className="space-y-2.5 pt-1">
+              <div className="flex items-center gap-3">
+                <input
+                  type="range"
+                  min={50}
+                  max={100}
+                  step={5}
+                  value={limit ?? cc.charge_limit}
+                  disabled={busy || !cc.battery_available}
+                  onChange={(e) => setLimit(Number(e.target.value))}
+                  onPointerDown={(e) => {
+                    setDragging(true)
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId)
+                    } catch {
+                      /* synthetic/unsupported pointer */
+                    }
+                  }}
+                  onPointerUp={(e) => {
+                    setDragging(false)
+                    apply({ charge_limit: Number(e.currentTarget.value) })
+                  }}
+                  onPointerCancel={() => setDragging(false)}
+                  onKeyUp={(e) => {
+                    if (SLIDER_KEYS.has(e.key)) apply({ charge_limit: Number(e.currentTarget.value) })
+                  }}
+                  className="w-full accent-[rgb(var(--accent))] disabled:opacity-40"
+                />
+                <span className="tnum w-12 text-right text-[13px] font-semibold text-ink">
+                  {limit ?? cc.charge_limit}%
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] text-ink2">{t('Resume hysteresis')}</span>
+                <div className="w-28">
+                  <Select
+                    aria-label={t('Resume hysteresis')}
+                    value={cc.hysteresis}
+                    disabled={busy || !cc.battery_available}
+                    onChange={(e) => apply({ hysteresis: Number(e.target.value) })}
+                  >
+                    {Array.from(new Set([1, 3, 5, 10, 15, 20, cc.hysteresis]))
+                      .sort((a, b) => a - b)
+                      .map((h) => (
+                        <option key={h} value={h}>{h}%</option>
+                      ))}
+                  </Select>
+                </div>
+              </div>
             </div>
-            <Toggle
-              checked={cc.charge_limit_enabled}
-              disabled={busy || !cc.battery_available}
-              onChange={(v) => apply({ charge_limit_enabled: v })}
-              label={t('Charge limit enforcer')}
-            />
-          </div>
-          <div className="mt-2 flex items-center gap-3">
-            <input
-              type="range"
-              min={50}
-              max={100}
-              step={5}
-              value={limit ?? cc.charge_limit}
-              disabled={busy || !cc.charge_limit_enabled || !cc.battery_available}
-              onChange={(e) => setLimit(Number(e.target.value))}
-              onPointerDown={() => setDragging(true)}
-              onPointerUp={(e) => {
-                setDragging(false)
-                apply({ charge_limit: Number(e.currentTarget.value) })
-              }}
-              onKeyUp={(e) => apply({ charge_limit: Number(e.currentTarget.value) })}
-              className="w-full accent-[rgb(var(--accent))] disabled:opacity-40"
-            />
-            <span className="tnum w-12 text-right text-[13px] font-semibold text-ink">
-              {limit ?? cc.charge_limit}%
-            </span>
-          </div>
+          )}
+
+          {mode === 'direct' && (
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div>
+                <p className="text-[12px] font-medium text-ink">{t('Low-battery safety floor')}</p>
+                <p className="text-[11px] text-ink3">{t('Auto-recharges +5% if battery drops below this threshold')}</p>
+              </div>
+              <div className="w-28">
+                <Select
+                  aria-label={t('Low-battery safety floor')}
+                  value={directFloor}
+                  disabled={busy || !cc.battery_available}
+                  onChange={(e) => apply({ direct_floor: Number(e.target.value) })}
+                >
+                  {Array.from(new Set([10, 15, 20, 30, 40, directFloor]))
+                    .sort((a, b) => a - b)
+                    .map((f) => (
+                      <option key={f} value={f}>{f}%</option>
+                    ))}
+                </Select>
+              </div>
+            </div>
+          )}
         </div>
 
         <p className="text-[11px] leading-snug text-ink3">
-          {t('Firmware note: the charger switch is inverted (enable = stop). Charging auto-resumes when the charger is unplugged or the limit is disabled.')}
+          {t('Keep the battery installed for peak 5G bursts and seamless 0 ms failover: unplugging USB-C automatically switches back to battery power without rebooting.')}
         </p>
         {!cc.available && <p className="text-[12px] font-medium text-warn">{t('Battery and charger hardware data are unavailable; controls are disabled.')}</p>}
       </div>

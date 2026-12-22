@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -66,6 +66,42 @@ static LOGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static HEALTH: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 /// Numbers the scratch files of downloads, which run without the lock and may overlap.
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped when `clock_sync` performs a large wall-clock step so the
+/// supervisor reloads Mihomo's NTP offset promptly instead of double-correcting for 5 min.
+static CLOCK_STEP_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Single-flight guard for asynchronous scheduled subscription refreshes.
+static AUTO_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn notify_clock_step() {
+    CLOCK_STEP_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// True only when `ou-clash0` exists AND has `IFF_UP` (bit 0) set in sysfs flags.
+fn iface_is_up() -> bool {
+    fs::read_to_string(format!("/sys/class/net/{IFACE}/flags"))
+        .ok()
+        .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .is_some_and(|flags| (flags & 1) != 0)
+}
+
+fn ensure_tun_ready_and_rp_filter() -> Result<(), String> {
+    for _ in 0..50 {
+        if iface_is_up() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !iface_is_up() {
+        return Err("Clash TUN interface is not up".into());
+    }
+    fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
+        .map_err(|_| "Cannot set TUN reverse-path check".into())
+}
+
+fn rp_filter_loose() -> bool {
+    fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"))
+        .is_ok_and(|s| s.trim() == "2")
+}
 
 struct Core {
     child: Child,
@@ -663,7 +699,7 @@ fn start_core() -> Result<(), String> {
         if !core_running() {
             return Err(format!("Clash core exited: {}", last_log_message()));
         }
-        if Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
+        if iface_is_up() {
             if let Ok(v) = ctl("GET", "/version", None, 2) {
                 if let Some(c) = CORE.lock().unwrap().as_mut() {
                     c.version = v["version"]
@@ -860,6 +896,10 @@ fn reload_profile_locked(s: &Settings) -> Result<(), String> {
         60,
     )?;
     commit_composed_private_dns(env);
+    // If a TUN stack change or non-FlClash core recreated `ou-clash0`, restore loose
+    // rp_filter and table 10421's device route immediately instead of waiting for supervisor.
+    ensure_tun_ready_and_rp_filter()?;
+    egress_script(&EGRESS.arm_table_killswitch())?;
     Ok(())
 }
 /// Rewrites the running profile from saved settings and reloads the core, as a refresh
@@ -926,15 +966,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     }
     commit_composed_private_dns(env);
     // A stack change recreates the device; wait for it before routing to it.
-    for _ in 0..50 {
-        if Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // Loose reverse-path checking only on our device (replies come from the internet).
-    fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
-        .map_err(|_| "Cannot set TUN reverse-path check".into())
+    ensure_tun_ready_and_rp_filter()
 }
 fn egress_script(text: &str) -> Result<(), String> {
     *HEALTH.lock().unwrap() = None;
@@ -946,7 +978,7 @@ fn policy_healthy(max_age: Duration) -> bool {
             return ok;
         }
     }
-    let ok = EGRESS.healthy();
+    let ok = EGRESS.healthy() && rp_filter_loose();
     *HEALTH.lock().unwrap() = Some((Instant::now(), ok));
     ok
 }
@@ -994,6 +1026,7 @@ pub(crate) fn restart_locked(s: &Settings) -> Result<(), String> {
 /// re-applying policy fails mid-way after cleanup. The caller holds the lock.
 fn repair_policy_locked(s: &Settings) -> Result<(), String> {
     crate::tailscale::require_native_allowed()?;
+    ensure_tun_ready_and_rp_filter()?;
     let held = EGRESS.held();
     if let Err(e) = egress_script(&EGRESS.hold()) {
         if !held {
@@ -1155,7 +1188,7 @@ fn response(s: &Settings) -> Value {
             )
         })
         .unwrap_or_default();
-    let interface = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
+    let interface = iface_is_up();
     let healthy = !s.enabled || (running && policy_healthy(Duration::from_secs(10)));
     let error = ERROR.lock().unwrap().clone().or_else(|| {
         (!healthy).then(|| "Clash policy is incomplete; automatic recovery is pending".into())
@@ -1377,14 +1410,26 @@ pub(crate) fn update_locked(body: &[u8]) -> (u16, Value) {
             }
         } else if old.proxy_mode != next.proxy_mode || old.log_level != next.log_level {
             // Runtime-only: patch the live core, then keep the profile consistent for restarts.
+            // Roll back the live PATCH and on-disk profile if writing or persisting fails.
             ctl(
                 "PATCH",
                 "/configs",
                 Some(&json!({"mode":next.proxy_mode,"log-level":next.log_level})),
                 10,
             )
-            .and_then(|_| write_profile(&next))
-            .and_then(|_| persist(&next))
+            .and_then(|_| {
+                let res = write_profile(&next).and_then(|_| persist(&next));
+                if res.is_err() {
+                    let _ = ctl(
+                        "PATCH",
+                        "/configs",
+                        Some(&json!({"mode":old.proxy_mode,"log-level":old.log_level})),
+                        10,
+                    );
+                    let _ = write_profile(&old);
+                }
+                res
+            })
         } else {
             persist(&next)
         };
@@ -1660,6 +1705,7 @@ pub fn start() {
         let mut backoff = Duration::from_secs(5);
         let mut private_dns_debounce = PrivateDnsDebounce::default();
         let mut egress_tracker = crate::egress::EgressChangeTracker::default();
+        let mut seen_clock_step = CLOCK_STEP_EPOCH.load(Ordering::Acquire);
         loop {
             let first = tick == 0;
             let mut active_running = false;
@@ -1678,7 +1724,7 @@ pub fn start() {
                         );
                     } else if s.enabled {
                         let running = core_running();
-                        let iface_up = Path::new(&format!("/sys/class/net/{IFACE}")).exists();
+                        let iface_up = iface_is_up();
                         if (first || !running || !iface_up) && Instant::now() >= retry_at {
                             if !first && !running {
                                 log_line(&format!(
@@ -1754,9 +1800,16 @@ pub fn start() {
                     }
                 }
             }
-            // Unlocked: detect WAN IP / default-route / Wi-Fi-relay transitions and close
-            // stale proxy sockets immediately without ever blocking `transition::lock()`.
+            // Unlocked: detect WAN IP / default-route / Wi-Fi-relay transitions or large
+            // system clock steps without ever blocking `transition::lock()`.
             if active_running {
+                let cur_clock_step = CLOCK_STEP_EPOCH.load(Ordering::Acquire);
+                if cur_clock_step != seen_clock_step {
+                    seen_clock_step = cur_clock_step;
+                    let _ = reload_profile_if_running();
+                    let _ = ctl("DELETE", "/connections", None, 4);
+                    log_line("openui: system clock stepped; reloaded Clash NTP offset");
+                }
                 let route = crate::egress::default_ipv4_route();
                 let epoch = crate::egress::uplink_epoch();
                 if egress_tracker.observe(route, epoch, Instant::now(), Duration::from_secs(5)) {
@@ -1772,25 +1825,34 @@ pub fn start() {
             } else {
                 egress_tracker = crate::egress::EgressChangeTracker::default();
             }
-            // Every 5 minutes, refresh subscriptions that are due (downloads and their
-            // checks by the core run unlocked).
-            if tick % 60 == 30 {
-                if let Ok(s) = load() {
-                    for p in s.subscriptions.iter().filter(|p| p.interval_hours > 0) {
-                        let m = meta(p.id);
-                        let due = m.updated_at + u64::from(p.interval_hours) * 3600;
-                        // After a failure, wait an hour instead of retrying every pass.
-                        let retry = m.error.is_some() && now() < m.attempted_at + 3600;
-                        if now() >= due && !retry {
-                            if let Err(e) = refresh_subscription(p.id) {
-                                log_line(&format!(
-                                    "openui: subscription {} refresh failed: {e}",
-                                    p.id
-                                ));
+            // Every 5 minutes, refresh subscriptions that are due in a single-flight background
+            // thread so slow downloads never stall the 5 s Clash health/egress supervisor.
+            if tick % 60 == 30 && !AUTO_REFRESHING.swap(true, Ordering::AcqRel) {
+                std::thread::spawn(|| {
+                    struct Reset;
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            AUTO_REFRESHING.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = Reset;
+                    if let Ok(s) = load() {
+                        for p in s.subscriptions.iter().filter(|p| p.interval_hours > 0) {
+                            let m = meta(p.id);
+                            let due = m.updated_at + u64::from(p.interval_hours) * 3600;
+                            // After a failure, wait an hour instead of retrying every pass.
+                            let retry = m.error.is_some() && now() < m.attempted_at + 3600;
+                            if now() >= due && !retry {
+                                if let Err(e) = refresh_subscription(p.id) {
+                                    log_line(&format!(
+                                        "openui: subscription {} refresh failed: {e}",
+                                        p.id
+                                    ));
+                                }
                             }
                         }
                     }
-                }
+                });
             }
             tick = tick.wrapping_add(1);
             std::thread::sleep(Duration::from_secs(5));

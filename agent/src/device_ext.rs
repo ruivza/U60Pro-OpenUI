@@ -171,13 +171,19 @@ pub fn charge_control_get(state: &AppState) -> (u16, Value) {
         read_sysfs("/sys/class/power_supply/battery/capacity").and_then(|value| value.parse().ok());
 
     // Inverted firmware semantics: direct_power_supply_mode "enable" = charging STOPPED
-    let charging_stopped = crate::charge_policy::stopped_state().ok();
+    let (charging_stopped, otg_powerbank) = match crate::charge_policy::charger_and_otg_state() {
+        Ok((s, otg)) => (Some(s), otg),
+        Err(_) => (None, false),
+    };
     let battery_status =
         battery_status.map(|s| crate::system::effective_battery_status(s, charging_stopped));
     let battery_available = capacity.is_some() || battery_status.is_some();
     let charger_available = charging_stopped.is_some();
 
-    let (limit_enabled, limit_pct, hysteresis, manual_override) = state.charge_limit.get();
+    let view = state.charge_limit.view();
+    let direct_power_active = charging_stopped == Some(true)
+        && !otg_powerbank
+        && matches!(battery_status.as_deref(), Some(s) if s != "Discharging");
 
     (
         200,
@@ -188,19 +194,23 @@ pub fn charge_control_get(state: &AppState) -> (u16, Value) {
                 "battery_available": battery_available,
                 "charger_available": charger_available,
                 "charging_stopped": charging_stopped,
+                "direct_power_active": direct_power_active,
                 "battery_status": battery_status,
                 "capacity": capacity,
-                "charge_limit_enabled": limit_enabled,
-                "charge_limit": limit_pct,
-                "hysteresis": hysteresis,
-                "manual_override": manual_override,
+                "mode": view.mode.as_str(),
+                "charge_limit_enabled": view.limit_enabled,
+                "charge_limit": view.limit,
+                "hysteresis": view.hysteresis,
+                "direct_floor": view.direct_floor,
+                "manual_override": view.manual_override,
+                "manual_override_state": view.manual_override_state,
                 "last_error": state.charge_limit.last_error(),
             }
         }),
     )
 }
 
-/// PUT /api/device/charge-control — manual charge stop/resume and limit config
+/// PUT /api/device/charge-control — manual charge stop/resume, direct-power and limit config
 pub fn charge_control_set(state: &AppState, body: &[u8]) -> (u16, Value) {
     let update: crate::charge_policy::ChargeUpdate = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -212,7 +222,10 @@ pub fn charge_control_set(state: &AppState, body: &[u8]) -> (u16, Value) {
         }
     };
     if let Err(error) = state.charge_limit.update(update) {
-        return (503, json!({"ok": false, "error": error}));
+        return (
+            error.status_code(),
+            json!({"ok": false, "error": error.message()}),
+        );
     }
     charge_control_get(state)
 }

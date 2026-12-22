@@ -110,18 +110,26 @@ pub(crate) fn http_date(text: &str) -> Option<i64> {
 }
 
 fn clock() -> Value {
-    // Prefer the verified UTC anchor from clock_sync; fall back to a direct HTTP Date probe
-    // only if no anchor has been established yet.
+    // Prefer the verified UTC anchor from clock_sync; fall back to a region-neutral HTTP
+    // Date probe (global Cloudflare first, then Baidu) only if no anchor exists yet.
     let skew = crate::clock_sync::skew().or_else(|| {
-        let headers = output(CURL, &["-sI", "--max-time", "6", "http://www.baidu.com"], 8);
-        headers
-            .lines()
-            .find_map(|l| {
-                l.split_once(':')
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("date"))
-            })
-            .and_then(|(_, v)| http_date(v))
-            .map(|server| now() as i64 - server)
+        for url in [
+            "http://cp.cloudflare.com/generate_204",
+            "http://www.baidu.com",
+        ] {
+            let headers = output(CURL, &["-sI", "--max-time", "4", url], 6);
+            if let Some(server) = headers
+                .lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("date"))
+                })
+                .and_then(|(_, v)| http_date(v))
+            {
+                return Some(now() as i64 - server);
+            }
+        }
+        None
     });
     let ntp =
         fs::read_to_string(clash::PROFILE).is_ok_and(|p| p.lines().any(|l| l.starts_with("ntp:")));
@@ -154,8 +162,9 @@ fn resolves(name: &str) -> bool {
 }
 fn dns() -> Value {
     let (domestic, foreign) = (resolves("www.baidu.com"), resolves("www.google.com"));
-    // With fake-IP, proxied names never need a local answer; direct ones do.
-    let status = if domestic { "pass" } else { "fail" };
+    // Pass if either check resolves (overseas users may not reach Baidu cleanly; mainland
+    // users in fake-IP mode always resolve direct names).
+    let status = if domestic || foreign { "pass" } else { "fail" };
     let data = json!({"domestic": domestic, "foreign": foreign});
     check("dns", status, data, String::new())
 }

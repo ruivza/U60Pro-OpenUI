@@ -48,10 +48,10 @@ pub fn start(threads: usize, state: Arc<AppState>) {
     loop {
         let bind = state.binding.address();
         let generation = state.binding.generation.load(Ordering::Acquire);
-        let server = match Server::http(&bind) {
-            Ok(s) => {
+        let (server, shutdown_handle) = match bind_server_with_shutdown_handle(&bind) {
+            Ok((s, handle)) => {
                 retry = RETRY_MIN;
-                Arc::new(s)
+                (Arc::new(s), handle)
             }
             Err(e) => {
                 eprintln!(
@@ -95,10 +95,42 @@ pub fn start(threads: usize, state: Arc<AppState>) {
             let _ = h.join();
         }
 
+        shutdown_server_and_release(server, shutdown_handle);
+
+        if state.binding.generation.load(Ordering::Acquire) != generation {
+            // Intentional LAN IP rebind or rollback: release backoff and rebind promptly.
+            retry = RETRY_MIN;
+            continue;
+        }
+
         eprintln!("[server] listener down, rebuilding in {}s", retry.as_secs());
         std::thread::sleep(retry);
         retry = (retry * 2).min(RETRY_MAX);
     }
+}
+
+fn bind_server_with_shutdown_handle(
+    bind: &str,
+) -> Result<(Server, std::net::TcpListener), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = std::net::TcpListener::bind(bind)?;
+    let shutdown_handle = listener.try_clone()?;
+    let server = Server::from_listener(listener, None)?;
+    Ok((server, shutdown_handle))
+}
+
+fn shutdown_server_and_release(server: Arc<Server>, shutdown_handle: std::net::TcpListener) {
+    use std::os::unix::io::AsRawFd;
+    // Mark closing before waking accept() so the accept loop exits quietly without logging an error.
+    // SHUT_RDWR wakes Linux accept() in 0 ms even if the bound LAN IP was already deleted from br-lan,
+    // allowing Server::drop to join the accept thread and release the kernel socket immediately
+    // (avoiding EADDRINUSE when a 120s LAN rollback returns to the previous IP).
+    server.request_close();
+    let shutdown_ok = unsafe { libc::shutdown(shutdown_handle.as_raw_fd(), libc::SHUT_RDWR) == 0 };
+    if shutdown_ok {
+        server.mark_externally_woken();
+    }
+    drop(shutdown_handle);
+    drop(server);
 }
 
 const DESTRUCTIVE_PATHS: &[&str] = &[
@@ -669,6 +701,9 @@ pub fn route(
         (&Method::Put, "/api/usb/powerbank") => usb::usb_powerbank_set(state, body),
         (&Method::Get, "/api/usb/lan") => usb::usb_lan_get(),
         (&Method::Put, "/api/usb/lan") => usb::usb_lan_set(body),
+        // System timezone & verified clock
+        (&Method::Get, "/api/system/timezone") => crate::clock_sync::timezone_get(),
+        (&Method::Put, "/api/system/timezone") => crate::clock_sync::timezone_set(body),
         // TTL clamping
         (&Method::Get, "/api/ttl/status") => ttl_status(),
         (&Method::Put, "/api/ttl/set") => ttl_set(body),
@@ -845,6 +880,29 @@ pub fn ttl_status() -> (u16, Value) {
     )
 }
 
+fn delete_mangle_prerouting_rules(bin: &str, needle: &str) {
+    let Ok(out) = std::process::Command::new(bin)
+        .args(["-w", "2", "-t", "mangle", "-S", "PREROUTING"])
+        .bounded_output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if !line.contains(needle) {
+            continue;
+        }
+        let mut parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first() == Some(&"-A") {
+            parts[0] = "-D";
+            let _ = std::process::Command::new(bin)
+                .args(["-w", "2", "-t", "mangle"])
+                .args(&parts)
+                .bounded_output();
+        }
+    }
+}
+
 pub fn ttl_set(body: &[u8]) -> (u16, Value) {
     let val: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -854,55 +912,67 @@ pub fn ttl_set(body: &[u8]) -> (u16, Value) {
         Some(v) if (1..=255).contains(&v) => v as u32,
         _ => return (400, json!({"ok": false, "error": "ttl must be 1-255"})),
     };
-    // Clear existing rules first
-    let _ = std::process::Command::new("sh").args(["-c",
-        "iptables -t mangle -S PREROUTING 2>/dev/null | grep 'TTL --ttl-set' | while read -r rule; do iptables -t mangle $(echo \"$rule\" | sed 's/-A/-D/'); done"
-    ]).bounded_output();
-    let _ = std::process::Command::new("sh").args(["-c",
-        "ip6tables -t mangle -S PREROUTING 2>/dev/null | grep 'HL --hl-set' | while read -r rule; do ip6tables -t mangle $(echo \"$rule\" | sed 's/-A/-D/'); done"
-    ]).bounded_output();
-    // Add new rules
-    let r4 = std::process::Command::new("iptables")
-        .args([
-            "-t",
-            "mangle",
-            "-A",
-            "PREROUTING",
-            "-i",
-            "br-lan",
-            "-j",
-            "TTL",
-            "--ttl-set",
-            &ttl.to_string(),
-        ])
-        .bounded_output();
-    let r6 = std::process::Command::new("ip6tables")
-        .args([
-            "-t",
-            "mangle",
-            "-A",
-            "PREROUTING",
-            "-i",
-            "br-lan",
-            "-j",
-            "HL",
-            "--hl-set",
-            &ttl.to_string(),
-        ])
-        .bounded_output();
-    let ok4 = r4.map(|o| o.status.success()).unwrap_or(false);
-    let ok6 = r6.map(|o| o.status.success()).unwrap_or(false);
-    // Persist to start_ttl.sh
-    let script = format!(
-        "#!/bin/sh\niptables  -t mangle -C PREROUTING -i br-lan -j TTL --ttl-set {ttl} 2>/dev/null ||   iptables  -t mangle -A PREROUTING -i br-lan -j TTL --ttl-set {ttl}\nip6tables -t mangle -C PREROUTING -i br-lan -j HL  --hl-set  {ttl} 2>/dev/null ||   ip6tables -t mangle -A PREROUTING -i br-lan -j HL  --hl-set  {ttl}\n"
-    );
-    // Replaced, never rewritten in place: the agent runs this file as root at every
-    // start, so it must not keep a mode that lets another user edit it.
-    let _ = crate::storage::atomic_write(
-        std::path::Path::new("/data/local/tmp/start_ttl.sh"),
-        script.as_bytes(),
-    );
+    let (ok4, ok6) = crate::egress::with_iptables_lock(|| {
+        // Clear existing rules safely without shell word-splitting.
+        delete_mangle_prerouting_rules("iptables", "TTL --ttl-set");
+        delete_mangle_prerouting_rules("ip6tables", "HL --hl-set");
+        // Add new rules with xtables lock wait (`-w 2`).
+        let ttl_str = ttl.to_string();
+        let r4 = std::process::Command::new("iptables")
+            .args([
+                "-w",
+                "2",
+                "-t",
+                "mangle",
+                "-A",
+                "PREROUTING",
+                "-i",
+                "br-lan",
+                "-j",
+                "TTL",
+                "--ttl-set",
+                &ttl_str,
+            ])
+            .bounded_output();
+        let r6 = std::process::Command::new("ip6tables")
+            .args([
+                "-w",
+                "2",
+                "-t",
+                "mangle",
+                "-A",
+                "PREROUTING",
+                "-i",
+                "br-lan",
+                "-j",
+                "HL",
+                "--hl-set",
+                &ttl_str,
+            ])
+            .bounded_output();
+        (
+            r4.map(|o| o.status.success()).unwrap_or(false),
+            r6.map(|o| o.status.success()).unwrap_or(false),
+        )
+    });
     if ok4 || ok6 {
+        let mut script = String::from("#!/bin/sh\n");
+        if ok4 {
+            script.push_str(&format!(
+                "iptables -w 2 -t mangle -C PREROUTING -i br-lan -j TTL --ttl-set {ttl} 2>/dev/null || iptables -w 2 -t mangle -A PREROUTING -i br-lan -j TTL --ttl-set {ttl}\n"
+            ));
+        }
+        if ok6 {
+            script.push_str(&format!(
+                "ip6tables -w 2 -t mangle -C PREROUTING -i br-lan -j HL --hl-set {ttl} 2>/dev/null || ip6tables -w 2 -t mangle -A PREROUTING -i br-lan -j HL --hl-set {ttl}\n"
+            ));
+        }
+        // Replaced, never rewritten in place: the agent runs this file as root at every
+        // start, so it must not keep a mode that lets another user edit it.
+        let _ = crate::storage::atomic_write(
+            std::path::Path::new("/data/local/tmp/start_ttl.sh"),
+            script.as_bytes(),
+        );
         (
             200,
             json!({"ok": true, "data": {"ttl": ttl, "ipv4": ok4, "ipv6": ok6}}),
@@ -916,12 +986,10 @@ pub fn ttl_set(body: &[u8]) -> (u16, Value) {
 }
 
 pub fn ttl_clear() -> (u16, Value) {
-    let _ = std::process::Command::new("sh").args(["-c",
-        "iptables -t mangle -S PREROUTING 2>/dev/null | grep 'TTL --ttl-set' | while read -r rule; do iptables -t mangle $(echo \"$rule\" | sed 's/-A/-D/'); done"
-    ]).bounded_output();
-    let _ = std::process::Command::new("sh").args(["-c",
-        "ip6tables -t mangle -S PREROUTING 2>/dev/null | grep 'HL --hl-set' | while read -r rule; do ip6tables -t mangle $(echo \"$rule\" | sed 's/-A/-D/'); done"
-    ]).bounded_output();
+    crate::egress::with_iptables_lock(|| {
+        delete_mangle_prerouting_rules("iptables", "TTL --ttl-set");
+        delete_mangle_prerouting_rules("ip6tables", "HL --hl-set");
+    });
     // Remove persistence script content (keep file but make it a no-op)
     let _ = crate::storage::atomic_write(
         std::path::Path::new("/data/local/tmp/start_ttl.sh"),
@@ -1600,29 +1668,37 @@ mod audit_fix_tests {
             }
         });
 
-        // Attacker opens 64 idle TCP connections from 127.0.0.1 sending zero bytes.
-        // Per-IP cap (16) must fast-reject excess sockets with 503 instead of pinning 64 threads.
+        // Attacker opens 80 idle TCP connections from 127.0.0.1 sending zero bytes.
+        // Per-IP cap (32) must fast-reject excess sockets with CORS-annotated JSON 503 instead
+        // of pinning 80 threads.
         let mut held = Vec::new();
         let mut fast_503 = 0usize;
-        for _ in 0..64 {
+        let mut cors_json_503 = 0usize;
+        for _ in 0..80 {
             let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
             s.set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
             held.push(s);
         }
-        // Give accept thread a brief moment to process all 64 sockets, then inspect excess sockets.
-        std::thread::sleep(Duration::from_millis(100));
-        for s in held.iter_mut().skip(16) {
-            let mut buf = [0u8; 128];
+        // Give accept thread a brief moment to process all 80 sockets, then inspect excess sockets.
+        std::thread::sleep(Duration::from_millis(120));
+        for s in held.iter_mut().skip(32) {
+            let mut buf = [0u8; 512];
             if let Ok(n) = s.read(&mut buf) {
-                if String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 503") {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if text.starts_with("HTTP/1.1 503") {
                     fast_503 += 1;
+                    if text.contains("Access-Control-Allow-Origin: *")
+                        && text.contains(r#"{"ok":false"#)
+                    {
+                        cors_json_503 += 1;
+                    }
                 }
             }
         }
         assert!(
-            fast_503 >= 40,
-            "expected excess idle connections from one IP to receive fast 503, got {fast_503}"
+            fast_503 >= 40 && cors_json_503 == fast_503,
+            "expected excess idle connections from one IP to receive fast CORS JSON 503, got {fast_503} (cors_json={cors_json_503})"
         );
 
         // Meanwhile, a legitimate client from another IP (127.0.0.2 bound as source IP)
@@ -1756,5 +1832,27 @@ mod audit_fix_tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = worker.join();
+    }
+
+    #[test]
+    fn round1_c1_shutdown_server_releases_bound_socket_immediately_for_rebind() {
+        let (server, shutdown_handle) = bind_server_with_shutdown_handle("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap().to_string();
+        let server = Arc::new(server);
+        // Give the accept thread a brief moment to enter blocking accept().
+        std::thread::sleep(Duration::from_millis(20));
+
+        let t0 = Instant::now();
+        shutdown_server_and_release(server, shutdown_handle);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown_server_and_release must wake accept() immediately, took {elapsed:?}"
+        );
+
+        // Immediately rebinding the exact same address must succeed without EADDRINUSE.
+        let (rebound, rebound_handle) = bind_server_with_shutdown_handle(&addr)
+            .expect("exact same IP:port must be immediately rebindable after shutdown");
+        shutdown_server_and_release(Arc::new(rebound), rebound_handle);
     }
 }

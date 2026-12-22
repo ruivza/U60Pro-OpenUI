@@ -5,6 +5,9 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub(crate) fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap()
 }
+pub(crate) fn try_lock() -> Option<MutexGuard<'static, ()>> {
+    LOCK.try_lock().ok()
+}
 #[cfg(test)]
 mod tests {
     #[test]

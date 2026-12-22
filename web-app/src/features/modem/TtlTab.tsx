@@ -89,7 +89,7 @@ export default function TtlTab() {
     <Card title={t('TTL clamping')}>
       <div className="space-y-3">
         <p className="text-[12px] text-ink2">
-          {t('Overrides the TTL / hop limit on LAN ingress traffic to prevent carrier tethering detection. Applied immediately and persists across reboots.')}
+          {t('Overrides the TTL / hop limit on LAN ingress traffic to prevent carrier tethering detection. Router forwarding subtracts 1 (so 65 egresses as 64); applies to forwarded and WireGuard traffic (not Clash TUN sockets). Applied immediately and persists across reboots.')}
         </p>
 
         {status == null ? (

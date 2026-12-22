@@ -175,7 +175,10 @@ impl AuthState {
         let salt = self.salt.safe_lock();
         let hash = iterated_hash(&salt, credential);
         let stored = stored_hash.safe_lock();
-        if stored.as_deref() != Some(&hash) {
+        let matched = stored
+            .as_deref()
+            .is_some_and(|s| ct_eq(s.as_bytes(), hash.as_bytes()));
+        if !matched {
             drop(stored);
             drop(salt);
             self.record_failed_login(client_ip, now);
@@ -242,7 +245,10 @@ impl AuthState {
         let now = epoch_secs();
         let mut tokens = self.tokens.safe_lock();
         tokens.retain(|t| t.expires > now);
-        match tokens.iter_mut().find(|t| t.value == token) {
+        match tokens
+            .iter_mut()
+            .find(|t| ct_eq(t.value.as_bytes(), token.as_bytes()))
+        {
             Some(t) => {
                 t.expires = now + TOKEN_TTL_SECS;
                 true
@@ -279,6 +285,17 @@ fn iterated_hash(salt: &[u8], password: &str) -> String {
     hex_encode(&digest)
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn load_or_create_salt() -> Vec<u8> {
     if let Ok(salt_hex) = fs::read_to_string(SALT_PATH) {
         if let Ok(salt) = hex_decode(salt_hex.trim()) {
@@ -289,14 +306,36 @@ fn load_or_create_salt() -> Vec<u8> {
     }
     let mut salt = vec![0u8; 32];
     read_urandom(&mut salt);
-    let _ = fs::write(SALT_PATH, hex_encode(&salt));
+    let _ = crate::storage::atomic_write(
+        std::path::Path::new(SALT_PATH),
+        hex_encode(&salt).as_bytes(),
+    );
     salt
 }
 
 fn read_urandom(buf: &mut [u8]) {
     use std::io::Read;
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(buf);
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    // Fallback to kernel getrandom(2) if /dev/urandom is unavailable (e.g. FD exhaustion).
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                buf[filled..].as_mut_ptr(),
+                buf.len() - filled,
+                0 as libc::c_uint,
+            )
+        };
+        if n > 0 {
+            filled += n as usize;
+        } else {
+            panic!("failed to obtain cryptographic randomness from /dev/urandom and getrandom");
+        }
     }
 }
 

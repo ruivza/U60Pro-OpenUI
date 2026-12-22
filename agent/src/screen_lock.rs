@@ -36,6 +36,10 @@ struct Stored {
     timeout_seconds: u16,
     #[serde(default = "default_hide_sensitive")]
     hide_sensitive: bool,
+    #[serde(default)]
+    failed_attempts: u32,
+    #[serde(default)]
+    lockout_remaining_secs: u64,
 }
 
 impl fmt::Debug for Stored {
@@ -67,6 +71,8 @@ impl Default for Stored {
             pin_hash: None,
             timeout_seconds: default_timeout(),
             hide_sensitive: default_hide_sensitive(),
+            failed_attempts: 0,
+            lockout_remaining_secs: 0,
         }
     }
 }
@@ -98,11 +104,17 @@ struct Runtime {
 impl Runtime {
     fn new(cfg: Stored) -> Self {
         let locked = cfg.enabled && cfg.has_pin();
+        let failed_attempts = cfg.failed_attempts;
+        let lockout_until = if cfg.lockout_remaining_secs > 0 {
+            now_secs().saturating_add(cfg.lockout_remaining_secs.min(LOCKOUT_MAX_SECS))
+        } else {
+            0
+        };
         Self {
             cfg,
             locked,
-            failed_attempts: 0,
-            lockout_until: 0,
+            failed_attempts,
+            lockout_until,
         }
     }
 
@@ -144,6 +156,20 @@ impl Runtime {
             remaining,
             self.cfg.revision,
         )
+    }
+
+    fn retire_expired_lockout(
+        &mut self,
+        now: u64,
+        save: impl FnOnce(&Stored) -> std::io::Result<()>,
+    ) {
+        if self.lockout_until > 0 && now >= self.lockout_until {
+            self.lockout_until = 0;
+            if self.cfg.lockout_remaining_secs > 0 {
+                self.cfg.lockout_remaining_secs = 0;
+                let _ = save(&self.cfg);
+            }
+        }
     }
 }
 
@@ -245,8 +271,10 @@ fn state() -> &'static Mutex<Runtime> {
 }
 
 pub fn get() -> (u16, Value) {
-    let rt = state().lock().unwrap_or_else(|e| e.into_inner());
-    (200, json!({"ok": true, "data": rt.view(now_secs())}))
+    let mut rt = state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_secs();
+    rt.retire_expired_lockout(now, persist);
+    (200, json!({"ok": true, "data": rt.view(now)}))
 }
 
 pub fn is_locked() -> bool {
@@ -269,8 +297,10 @@ pub fn lock_now() {
 }
 
 pub fn ipc_record() -> String {
-    let rt = state().lock().unwrap_or_else(|e| e.into_inner());
-    rt.ipc_record(now_secs())
+    let mut rt = state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_secs();
+    rt.retire_expired_lockout(now, persist);
+    rt.ipc_record(now)
 }
 
 fn verify_in(rt: &mut Runtime, pin: &str, now: u64) -> Result<(), VerifyError> {
@@ -281,28 +311,37 @@ fn verify_in(rt: &mut Runtime, pin: &str, now: u64) -> Result<(), VerifyError> {
     if remaining_secs > 0 {
         return Err(VerifyError::LockedOut { remaining_secs });
     }
-    if rt.lockout_until > 0 && now >= rt.lockout_until {
-        rt.lockout_until = 0;
-    }
+    rt.retire_expired_lockout(now, persist);
     let (Some(salt), Some(expected)) = (rt.cfg.pin_salt.as_deref(), rt.cfg.pin_hash.as_deref())
     else {
         return Err(VerifyError::NotConfigured);
     };
     if valid_pin_digits(pin) && ct_eq(&hash_pin(salt, pin), expected) {
+        let need_persist = rt.cfg.failed_attempts > 0 || rt.cfg.lockout_remaining_secs > 0;
         rt.locked = false;
         rt.failed_attempts = 0;
         rt.lockout_until = 0;
+        rt.cfg.failed_attempts = 0;
+        rt.cfg.lockout_remaining_secs = 0;
+        if need_persist {
+            let _ = persist(&rt.cfg);
+        }
         return Ok(());
     }
     rt.failed_attempts = rt.failed_attempts.saturating_add(1);
+    rt.cfg.failed_attempts = rt.failed_attempts;
     if rt.failed_attempts >= MAX_ATTEMPTS {
         let extra = rt.failed_attempts.saturating_sub(MAX_ATTEMPTS).min(2);
         let dur = (LOCKOUT_BASE_SECS << extra).min(LOCKOUT_MAX_SECS);
         rt.lockout_until = now.saturating_add(dur);
+        rt.cfg.lockout_remaining_secs = dur;
+        let _ = persist(&rt.cfg);
         return Err(VerifyError::LockedOut {
             remaining_secs: dur,
         });
     }
+    rt.cfg.lockout_remaining_secs = 0;
+    let _ = persist(&rt.cfg);
     Err(VerifyError::Wrong {
         remaining: MAX_ATTEMPTS - rt.failed_attempts,
     })
@@ -372,20 +411,29 @@ pub fn update(body: &[u8]) -> (u16, Value) {
         Ok(v) => v,
         Err((code, msg)) => return (code, json!({"ok": false, "error": msg})),
     };
+    let turned_on = !rt.cfg.enabled && next.enabled;
+    let pin_changed = rt.cfg.pin_hash != next.pin_hash && next.has_pin();
+    let disabled = !next.enabled || !next.has_pin();
+    let now = now_secs();
+    let mut next = next;
+    if disabled || turned_on || pin_changed {
+        next.failed_attempts = 0;
+        next.lockout_remaining_secs = 0;
+    } else if rt.lockout_until == 0 || now >= rt.lockout_until {
+        next.lockout_remaining_secs = 0;
+    }
     if persist(&next).is_err() {
         return (
             500,
             json!({"ok": false, "error": "Cannot save DevUI lock settings"}),
         );
     }
-    let turned_on = !rt.cfg.enabled && next.enabled;
-    let disabled = !next.enabled || !next.has_pin();
     rt.cfg = next;
     if disabled {
         rt.locked = false;
         rt.failed_attempts = 0;
         rt.lockout_until = 0;
-    } else if turned_on {
+    } else if turned_on || pin_changed {
         rt.locked = true;
         rt.failed_attempts = 0;
         rt.lockout_until = 0;
@@ -399,7 +447,12 @@ struct StateBody {
     action: String,
 }
 
-fn apply_state_in(rt: &mut Runtime, body: &[u8], now: u64) -> (u16, Value) {
+fn apply_state_in(
+    rt: &mut Runtime,
+    body: &[u8],
+    now: u64,
+    save: impl FnOnce(&Stored) -> std::io::Result<()>,
+) -> (u16, Value) {
     let Ok(req) = serde_json::from_slice::<StateBody>(body) else {
         return (400, json!({"ok": false, "error": "Invalid lock action"}));
     };
@@ -415,6 +468,18 @@ fn apply_state_in(rt: &mut Runtime, body: &[u8], now: u64) -> (u16, Value) {
             (200, json!({"ok": true, "data": rt.view(now)}))
         }
         "unlock" => {
+            let mut next_cfg = rt.cfg.clone();
+            next_cfg.failed_attempts = 0;
+            next_cfg.lockout_remaining_secs = 0;
+            if (rt.cfg.failed_attempts > 0 || rt.cfg.lockout_remaining_secs > 0)
+                && save(&next_cfg).is_err()
+            {
+                return (
+                    500,
+                    json!({"ok": false, "error": "Cannot save DevUI lock settings"}),
+                );
+            }
+            rt.cfg = next_cfg;
             rt.locked = false;
             rt.failed_attempts = 0;
             rt.lockout_until = 0;
@@ -429,7 +494,7 @@ fn apply_state_in(rt: &mut Runtime, body: &[u8], now: u64) -> (u16, Value) {
 
 pub fn set_state(body: &[u8]) -> (u16, Value) {
     let mut rt = state().lock().unwrap_or_else(|e| e.into_inner());
-    apply_state_in(&mut rt, body, now_secs())
+    apply_state_in(&mut rt, body, now_secs(), persist)
 }
 
 #[cfg(test)]
@@ -520,19 +585,46 @@ mod tests {
         );
         assert_eq!(rt.ipc_record(t0 + 105), "p\t1\t1\t120\t1\t5\t200\t2\n");
 
-        // Authenticated web unlock immediately clears lockout & unlocks.
-        let (code, v) = apply_state_in(&mut rt, br#"{"action":"unlock"}"#, t0 + 110);
+        // Authenticated web unlock immediately clears lockout, persists cleared counters, & unlocks.
+        let mut persisted: Option<(u32, u64)> = None;
+        let (code, v) = apply_state_in(&mut rt, br#"{"action":"unlock"}"#, t0 + 110, |cfg| {
+            persisted = Some((cfg.failed_attempts, cfg.lockout_remaining_secs));
+            Ok(())
+        });
         assert_eq!(code, 200);
+        assert_eq!(persisted, Some((0, 0)));
         assert_eq!(v["data"]["locked"], false);
         assert_eq!(v["data"]["lockout_remaining_secs"], 0);
         assert_eq!(rt.ipc_record(t0 + 110), "p\t1\t0\t120\t1\t0\t0\t2\n");
 
         // Web lock immediately re-locks; correct PIN unlocks cleanly.
-        let (code, v) = apply_state_in(&mut rt, br#"{"action":"lock"}"#, t0 + 120);
+        let (code, v) = apply_state_in(&mut rt, br#"{"action":"lock"}"#, t0 + 120, |_| Ok(()));
         assert_eq!(code, 200);
         assert_eq!(v["data"]["locked"], true);
         assert_eq!(verify_in(&mut rt, "1357", t0 + 125), Ok(()));
         assert!(!rt.locked);
         assert_eq!(rt.failed_attempts, 0);
+
+        // Lockout expiring passively must retire and persist lockout_remaining_secs=0 once on observation.
+        rt.locked = true;
+        rt.lockout_until = t0 + 500;
+        rt.cfg.lockout_remaining_secs = LOCKOUT_BASE_SECS;
+        let mut saves = 0usize;
+        rt.retire_expired_lockout(t0 + 499, |_| {
+            saves += 1;
+            Ok(())
+        });
+        assert_eq!(saves, 0);
+        rt.retire_expired_lockout(t0 + 500, |cfg| {
+            assert_eq!(cfg.lockout_remaining_secs, 0);
+            saves += 1;
+            Ok(())
+        });
+        assert_eq!(saves, 1);
+        rt.retire_expired_lockout(t0 + 505, |_| {
+            saves += 1;
+            Ok(())
+        });
+        assert_eq!(saves, 1, "subsequent reads must not re-persist");
     }
 }

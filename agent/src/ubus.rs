@@ -60,20 +60,56 @@ pub fn uci_show(config: &str) -> HashMap<String, String> {
     map
 }
 
-/// Undo the shell-style quoting `uci show` applies to values.
+/// Undo the shell-style quoting `uci show` applies to single values and multi-item lists.
 ///
-/// Values are wrapped in single quotes and any embedded quote is written as
-/// `'\''`. Naively trimming quotes mangles Wi-Fi passphrases that contain one.
+/// Single options appear as `'value'` (with embedded quotes escaped as `'\''`), while
+/// UCI list options appear as space-separated single-quoted tokens (`'alpha' 'beta'`).
 fn uci_unquote(raw: &str) -> String {
     let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('\'')
-        .and_then(|v| v.strip_suffix('\''))
-        .unwrap_or(trimmed);
-    inner.replace("'\\''", "'")
+    if !trimmed.starts_with('\'') {
+        return trimmed.to_string();
+    }
+    let mut items: Vec<String> = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let Some(after_open) = rest.strip_prefix('\'') else {
+            // Fallback for unexpected non-quoted tail
+            return trimmed
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .unwrap_or(trimmed)
+                .replace("'\\''", "'");
+        };
+        let mut item = String::new();
+        let mut rem = after_open;
+        let mut closed = false;
+        while let Some(idx) = rem.find('\'') {
+            item.push_str(&rem[..idx]);
+            rem = &rem[idx + 1..];
+            if let Some(after_esc) = rem.strip_prefix("\\''") {
+                item.push('\'');
+                rem = after_esc;
+            } else {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return trimmed
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .unwrap_or(trimmed)
+                .replace("'\\''", "'");
+        }
+        items.push(item);
+        rest = rem;
+    }
+    items.join(" ")
 }
 
-/// Run `uci get <key>` and return the value.
+/// Run `uci get <key>` and return the value, stripping only trailing line endings so
+/// intentional leading/trailing spaces in SSIDs or passphrases match `uci_show()`.
 pub fn uci_get(key: &str) -> Result<String, String> {
     let output = Command::new("uci")
         .args(["get", key])
@@ -83,7 +119,9 @@ pub fn uci_get(key: &str) -> Result<String, String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("uci get {key}: {stderr}"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string())
 }
 
 /// Run `uci set <key>=<value>` followed by `uci commit <config>`.

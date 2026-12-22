@@ -1,6 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../../data/api'
+import { ApiError } from '../../data/client'
 import type { ClashStatus, ClashUpdate } from '../../types'
 import { toastError } from '../../ui/feedback'
 import { useProxy } from './ProxyContext'
@@ -27,7 +28,7 @@ export function useClash() {
 }
 
 export function ClashProvider({ children }: { children: ReactNode }) {
-  const { epoch, refresh: refreshProxy } = useProxy()
+  const { epoch, refresh: refreshProxy, beginSettingsUpdate, endSettingsUpdate } = useProxy()
   const [status, setStatus] = useState<ClashStatus | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -65,23 +66,27 @@ export function ClashProvider({ children }: { children: ReactNode }) {
   }, [epoch, refresh])
 
   const run = useCallback(async (task: () => Promise<ClashStatus>, failure: string) => {
-    if (busyRef.current) return null
+    if (busyRef.current || !beginSettingsUpdate()) return null
     generation.current += 1
     busyRef.current = true; setBusy(true); setError('')
+    let conflict = false
     try {
       const s = await task()
       if (mounted.current) { latest.current = s; setStatus(s) }
       // Readiness and the revision the selector switches against may have changed.
-      void refreshProxy()
       return s
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) conflict = true
       if (mounted.current) { setError(e instanceof Error ? e.message : failure); toastError(e, failure) }
       return null
     } finally {
       busyRef.current = false
+      endSettingsUpdate()
       if (mounted.current) setBusy(false)
+      void refreshProxy()
+      if (conflict) void refresh()
     }
-  }, [refreshProxy])
+  }, [beginSettingsUpdate, endSettingsUpdate, refresh, refreshProxy])
 
   const update = useCallback(async (change: Omit<ClashUpdate, 'expected_revision' | 'enabled'>, failure = t('Clash update failed'), revision?: number) => {
     const s = latest.current

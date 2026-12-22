@@ -38,8 +38,8 @@ function DnsSection() {
         dns_mode: 'manual',
         prefer_dns_manual: dns.primary,
         standby_dns_manual: dns.secondary,
-        ...(dns.ipv6_primary ? { ipv6_wan_prefer_dns_manual: dns.ipv6_primary } : {}),
-        ...(dns.ipv6_secondary ? { ipv6_wan_standby_dns_manual: dns.ipv6_secondary } : {}),
+        ipv6_wan_prefer_dns_manual: dns.ipv6_primary ?? '',
+        ipv6_wan_standby_dns_manual: dns.ipv6_secondary ?? '',
       })
       toast(t('DNS settings saved'))
     } catch (e) {
