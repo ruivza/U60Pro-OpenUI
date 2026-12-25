@@ -19,8 +19,8 @@ use crate::model::{InstallMode, InstallOutcome, InstallRequest, InstallerError, 
 use crate::process::{find_on_path, output_text, run};
 use crate::unlock;
 
-const REPOSITORY: &str = "wgltony/U60Pro-OpenUI";
-const RELEASE_API: &str = "https://api.github.com/repos/wgltony/U60Pro-OpenUI/releases/latest";
+const REPOSITORY: &str = "ruivza/U60Pro-OpenUI";
+const RELEASE_API: &str = "https://api.github.com/repos/ruivza/U60Pro-OpenUI/releases/latest";
 // Legacy GUI bundles/caches do not prove fork provenance or compatibility. Do not
 // enable deployment until a fork desktop release and bundle migration are verified.
 const DESKTOP_RELEASES_SUPPORTED: bool = false;
@@ -1173,7 +1173,7 @@ pub fn perform_install(
     if !DESKTOP_RELEASES_SUPPORTED {
         return Err(InstallerError::new(
             "Legacy desktop deployment is not supported for this fork",
-            "Use bash install.sh from wgltony/U60Pro-OpenUI. No compatible downloadable desktop distribution is promised.",
+            "Use bash install.sh from ruivza/U60Pro-OpenUI. No compatible downloadable desktop distribution is promised.",
             "Deployment writes are disabled before restore/upload/activation; earlier detection may read device status. Legacy online, cached and offline bundles do not establish fork provenance and compatibility.",
         ));
     }

@@ -14,7 +14,7 @@ The main shell flow requires interactive `YES` confirmation of the cable, or
 explicit `--acknowledge-usb` in noninteractive locked-first-install use. This is
 not cable detection; an empty ADB list proves nothing. `--adb-serial` selection
 is retained through waiting/deployment. Existing root-SSH updates may use Wi-Fi only. Ask the fork's
-[support channel](https://github.com/wgltony/U60Pro-OpenUI/issues) for acquisition
+[support channel](https://github.com/ruivza/U60Pro-OpenUI/issues) for acquisition
 guidance without posting secrets. Simple B31 `strings` extraction and offline
 patching tools do not solve obtaining the suffix.
 

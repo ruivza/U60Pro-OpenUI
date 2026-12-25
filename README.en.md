@@ -15,7 +15,7 @@ This repository builds on [wgltony/U60Pro-OpenUI](https://github.com/wgltony/U60
 [Acknowledgements](#acknowledgements). For low-level architecture, firewall/routing internals,
 and security hardening details, see the dedicated [Technical Reference](docs/TECHNICAL.md).
 
-![Web dashboard: home, Wi-Fi relay, Clash and Tailscale setup, clients, DevUI settings](docs/images/readme/en/web-tour.gif)
+![Web dashboard home: live speed chart, quick control center, direct power and proxy status](docs/images/readme/en/web-home.png)
 
 | Service | Address |
 | --- | --- |
@@ -44,8 +44,8 @@ B31; offline tools do not obtain it.
 ```bash
 git clone https://github.com/ruivza/U60Pro-OpenUI.git
 cd U60Pro-OpenUI
-bash install.sh --repo ruivza/U60Pro-OpenUI --dry-run     # no device writes; downloads and creates local material
-bash install.sh --repo ruivza/U60Pro-OpenUI               # install; add --with-tailscale for Tailscale
+bash install.sh --dry-run     # no device writes; downloads and creates local material
+bash install.sh               # install; add --with-tailscale for Tailscale
 ```
 
 The script checks the tools on your computer, downloads and verifies this repository's
@@ -60,7 +60,7 @@ explicit `--acknowledge-usb`. An empty `adb devices` list is not proof of a cabl
 Use `--adb-serial` when selecting among devices; waiting and deployment keep that
 selection.
 
-To update later: `bash install.sh --repo ruivza/U60Pro-OpenUI --update` (keeps your password, skips unchanged parts).
+To update later: `bash install.sh --update` (keeps your password, skips unchanged parts).
 
 ## Screenshots
 
@@ -71,21 +71,20 @@ the touchscreen preview build); none show a real device.
 
 | | |
 | --- | --- |
-| ![Home](docs/images/readme/en/web-home.png)<br>**Home**: signal, speed, battery, carriers and quick controls | ![Wi-Fi relay](docs/images/readme/en/web-relay.png)<br>**Wi-Fi relay**: join an upstream Wi-Fi, save several networks, scan nearby ones |
-| ![Clash setup guide](docs/images/readme/en/web-proxy-clash.png)<br>**Clash**: setup guide, subscriptions, nodes, per-device routing | ![Tailscale](docs/images/readme/en/web-proxy-tailscale.png)<br>**Tailscale**: sign in on the page, exit nodes, remote management |
-| ![WireGuard](docs/images/readme/en/web-proxy-wireguard.png)<br>**WireGuard**: import configurations, per-device routing, tunnel status | ![Clients](docs/images/readme/en/web-clients.png)<br>**Clients**: Wi-Fi, USB and Ethernet devices; block and unblock |
-| ![Signal](docs/images/readme/en/web-signal.png)<br>**Signal**: 5G / LTE carriers, cell details, band and cell locks | ![eSIM](docs/images/readme/en/web-esim.png)<br>**eSIM**: switch, download, rename and delete profiles |
-| ![DevUI settings](docs/images/readme/en/web-devui.png)<br>**DevUI**: open the touchscreen menu, ways to open it, brightness and idle | ![Tools](docs/images/readme/en/web-tools.png)<br>**System → Tools**: router log, signal and connection-event loggers |
+| ![Wi-Fi relay](docs/images/readme/en/web-relay.png)<br>**Wi-Fi relay**: local QR Wi-Fi import, join upstream Wi-Fi, saved list and nearby scan | ![Encrypted DNS](docs/images/readme/en/web-router-doh.png)<br>**Network → Router (Encrypted DNS)**: local/remote DoH presets, bootstrap DNS, Clash DNS policy and granular toggles |
+| ![Clash setup guide](docs/images/readme/en/web-proxy-clash.png)<br>**Clash**: setup guide, subscriptions, nodes, per-device routing | ![WireGuard](docs/images/readme/en/web-proxy-wireguard.png)<br>**WireGuard**: import configurations, per-device routing, live handshake and tunnel status |
+| ![Tailscale](docs/images/readme/en/web-proxy-tailscale.png)<br>**Tailscale**: sign in on the page, exit nodes, remote management | ![Clients](docs/images/readme/en/web-clients.png)<br>**Clients**: Wi-Fi, USB-C and Ethernet devices; block and unblock |
+| ![Signal](docs/images/readme/en/web-signal.png)<br>**Signal**: 5G / LTE carrier aggregation, cell details, band and cell locks | ![eSIM](docs/images/readme/en/web-esim.png)<br>**eSIM**: switch, QR download, rename and delete profiles |
+| ![DevUI settings](docs/images/readme/en/web-devui.png)<br>**DevUI**: 4-digit PIN lock with OLED preview, remote lock, startup triggers, brightness and idle | ![System metrics & direct power](docs/images/readme/en/web-system.png)<br>**System → Metrics**: battery health, direct-power / 80% limit-to-direct modes, thermal and resource monitors |
+| ![System settings & timezone](docs/images/readme/en/web-settings.png)<br>**System → Settings**: global POSIX timezone presets, one-click browser timezone sync, TLS clock sync and USB mode | ![Tools](docs/images/readme/en/web-tools.png)<br>**System → Tools**: router log, signal and connection-event CSV loggers |
 
 ### Touchscreen (DevUI)
 
-<p align="center"><img src="docs/images/readme/en/screen-tour.gif" width="240" alt="Touchscreen menu tour"></p>
-
 | | | | |
 | --- | --- | --- | --- |
-| ![Main menu](docs/images/readme/en/screen-menu.png)<br>Home: uplink, speed, proxy, devices online and the features | ![Wi-Fi relay](docs/images/readme/en/screen-relay.png)<br>Wi-Fi relay | ![Keyboard](docs/images/readme/en/screen-keyboard.png)<br>On-screen keyboard | ![Connected devices](docs/images/readme/en/screen-wifi-devices.png)<br>Connected devices, kick |
-| ![Tailscale](docs/images/readme/en/screen-tailscale.png)<br>Tailscale exit nodes | ![Clash](docs/images/readme/en/screen-clash.png)<br>Clash mode and nodes | ![WireGuard](docs/images/readme/en/screen-wireguard.png)<br>WireGuard | ![eSIM](docs/images/readme/en/screen-esim.png)<br>eSIM switching |
-| ![Signal](docs/images/readme/en/screen-signal.png)<br>Signal, network mode and speed chart | ![Battery](docs/images/readme/en/screen-battery.png)<br>Battery and charge limit | ![Overview](docs/images/readme/en/screen-overview.png)<br>Overview and USB LAN | ![Power menu](docs/images/readme/en/screen-power-menu.png)<br>Power-button menu |
+| ![Status home](docs/images/readme/en/screen-menu.png)<br>Page 1: live speed sparkline, proxy/DoH status and KPIs | ![Control center](docs/images/readme/en/screen-controls.png)<br>Page 2: swipeable control center tiles | ![PIN lock](docs/images/readme/en/screen-pin-lock.png)<br>4-digit PIN lock (5-try lockout backoff) | ![Battery & direct power](docs/images/readme/en/screen-battery.png)<br>Battery, charge limit and direct-power mode |
+| ![Signal](docs/images/readme/en/screen-signal.png)<br>Signal, network mode and speed chart | ![Wi-Fi relay](docs/images/readme/en/screen-relay.png)<br>Wi-Fi relay | ![Clash](docs/images/readme/en/screen-clash.png)<br>Clash mode and nodes | ![WireGuard](docs/images/readme/en/screen-wireguard.png)<br>WireGuard tunnel |
+| ![Tailscale](docs/images/readme/en/screen-tailscale.png)<br>Tailscale exit nodes | ![eSIM](docs/images/readme/en/screen-esim.png)<br>eSIM profile switching | ![Connected devices](docs/images/readme/en/screen-wifi-devices.png)<br>Connected devices & kick/block | ![Overview](docs/images/readme/en/screen-overview.png)<br>Overview, USB LAN & SSH/ADB |
 
 ## Features
 
@@ -102,8 +101,9 @@ the touchscreen preview build); none show a real device.
     Clash or WireGuard). Devices that Clash or WireGuard routes reach the tailnet too.
 - **Wi-Fi relay**: use an existing Wi-Fi network (home, hotel, office) as the internet
   connection and save mobile data; when it drops or has no internet, traffic returns to
-  cellular. Up to eight saved networks, tried in order; captive-portal logins supported;
-  each network can be told to avoid DFS channels (off by default).
+  cellular. Supports local browser Wi-Fi QR code import (images stay on-device), up to
+  eight saved networks tried in order, captive-portal logins, and per-network "avoid DFS
+  channels" (off by default).
   To avoid observed AP/STA conflicts, this repository's guard pauses the hotspot on the
   upstream's band while relaying and retains the other band. This is the current policy,
   not an absolute claim about all firmware or hardware capabilities. The guard commits
@@ -131,15 +131,20 @@ the touchscreen preview build); none show a real device.
   - **With Clash / WireGuard**: optionally let OpenUI manage Clash DNS (Rule / Global /
     Direct modes) or encrypt DNS inside the WireGuard tunnel.
   - See [Technical Reference](docs/TECHNICAL.md) for architecture, ports, and firewall internals.
-- **Battery and system**: charge limit, temperature and resource monitoring, stopping
+- **Battery, direct power and system**: three power modes (normal charging, charge to 80%
+  then auto-switch to direct USB-C power, and pure direct power with a low-SoC recharge
+  floor plus 0 ms seamless battery switchover on unplug), global POSIX timezone presets
+  with TLS-authenticated UTC clock sync, temperature and resource monitoring, stopping
   vendor services and freeing memory, shutdown and restart.
 - **USB**: USB LAN switch, RNDIS / ECM modes.
 - **Logs and diagnostics**: rotating router log (relay, Tailscale and blocklist events),
   signal and connection-event loggers with CSV download, AT console.
-- **Touchscreen menu (DevUI)**: a menu on the device's 320×480 screen in the dashboard's
-  language, in a smooth text face. Home shows the uplink in use, the live speed, the proxy
-  and the devices online; below it, up to nine features (five or more as a 3×3 grid)
-  chosen on the web page.
+- **Touchscreen menu (DevUI)**: a 3-page swipeable interface on the device's 320×480 screen
+  in the dashboard's language, with smooth typography and offline Material icons. Page 1
+  shows the active uplink, live speed sparkline, proxy/DoH status, and online clients;
+  pages 2–3 hold customizable control tiles, plus an optional **4-digit PIN lock** (5-try
+  lockout backoff, auto-lock, remote lock/unlock from the web dashboard, and hard command
+  gating while locked).
   See [screen documentation](docs/SCREEN.md).
 - **Checked deployment**: every deployment verifies the device and each file's checksum,
   keeps a snapshot and attempts recovery on observed deployment failures, not exact
@@ -203,10 +208,9 @@ compatibility with other models, hardware revisions or firmware.
 
 ## Updating
 
-- **macOS / Linux**: `bash install.sh --repo ruivza/U60Pro-OpenUI --update`.
-- **Windows**: run `.\scripts\windows\deploy.ps1 -Repo ruivza/U60Pro-OpenUI` from the
-  repository root (or update the default `-Repo` in `deploy.ps1` and double-click
-  `deploy-windows.cmd`). It updates a device that already runs OpenUI with SSH on port
+- **macOS / Linux**: `bash install.sh --update`.
+- **Windows**: double-click `deploy-windows.cmd` or run `.\scripts\windows\deploy.ps1` from
+  the repository root. It updates a device that already runs OpenUI with SSH on port
   2222 to the release matching the checkout (agent, dashboard, touchscreen, lpac, Clash
   core and SmartDNS) and keeps the password. Options:
   `Get-Help .\scripts\windows\deploy.ps1 -Detailed`. A first install from Windows is

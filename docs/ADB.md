@@ -54,7 +54,7 @@ The backup's encryption password is `<device IMEI><suffix>`:
   request of the researchers who found it, it is **not published** (publishing it
   gets it patched out in the next firmware), and it is not in this repository.
   **Obtain it externally before downloading installation payloads.** Ask the fork's
-  [support/issues channel](https://github.com/wgltony/U60Pro-OpenUI/issues) for current
+  [support/issues channel](https://github.com/ruivza/U60Pro-OpenUI/issues) for current
   acquisition guidance without posting suffixes, backups or device identities.
   Availability is not guaranteed; if unavailable, stop.
 

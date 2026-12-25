@@ -138,7 +138,7 @@ else
 			REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
 		fi
 		[ -n "$REPO" ] || fail 'Cannot identify an exact GitHub origin; pass --repo OWNER/NAME.'
-		[ "$REPO" = wgltony/U60Pro-OpenUI ] || fail 'Origin is not this fork (wgltony/U60Pro-OpenUI); pass --repo explicitly only if intentional.'
+		[ "$REPO" = ruivza/U60Pro-OpenUI ] || fail 'Origin is not this fork (ruivza/U60Pro-OpenUI); pass --repo explicitly only if intentional.'
 	fi
 	[[ "$REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || fail 'Invalid --repo; expected OWNER/NAME.'
 	[ -n "$TAG" ] || TAG=$(python3 scripts/download-release.py --repo "$REPO" --latest) \

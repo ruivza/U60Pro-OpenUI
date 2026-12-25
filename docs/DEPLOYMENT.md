@@ -38,7 +38,7 @@ installation recommendation.
 - For a locked device, obtain the admin password and **backup-key suffix before
   downloading installation payloads**. The suffix is an external prerequisite,
   not supplied by this repository. Ask via this fork's
-  [support/issues channel](https://github.com/wgltony/U60Pro-OpenUI/issues) for the
+  [support/issues channel](https://github.com/ruivza/U60Pro-OpenUI/issues) for the
   currently available acquisition guidance; do not post secrets or backups there.
   Availability is not guaranteed. If it cannot be obtained, stop before install.
 - Simple `strings` extraction does **not** recover the known B31 suffix. Offline

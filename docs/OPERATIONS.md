@@ -166,7 +166,7 @@ openssl version                              # must support des-ede3-cbc + sha25
 | Agent dashboard password | chosen at deploy time | becomes the OpenUI login |
 
 **Before downloading payloads**, obtain the suffix through the external
-[support channel](https://github.com/wgltony/U60Pro-OpenUI/issues); stop if unavailable.
+[support channel](https://github.com/ruivza/U60Pro-OpenUI/issues); stop if unavailable.
 Do not post the value or backups there. Simple B31 `strings` extraction does not
 work; offline patching still needs an already obtained suffix. No private author
 environment file is provided or assumed. Use hidden prompts rather than putting

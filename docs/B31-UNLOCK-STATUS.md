@@ -28,7 +28,7 @@ The backup-key suffix is deliberately not published or embedded in the repositor
 No private author environment file is needed or provided. You must obtain the
 appropriate suffix through an external support/community channel **before
 installation payload downloads**. The fork's
-[support/issues channel](https://github.com/wgltony/U60Pro-OpenUI/issues) can be used
+[support/issues channel](https://github.com/ruivza/U60Pro-OpenUI/issues) can be used
 to ask for current acquisition guidance, not to post suffixes, identities or
 backups. Neither availability nor a response is guaranteed; stop if unavailable.
 Use the hidden prompt or `ZTE_BACKUP_SUFFIX`; never paste the value into an issue.

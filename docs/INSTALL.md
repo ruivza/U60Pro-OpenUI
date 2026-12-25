@@ -50,7 +50,7 @@ In short:
   - the router's **admin password** (the login of `http://192.168.0.1`);
   - the **backup-key suffix** for this device family. It is deliberately not
     published. **Obtain it before downloading installation payloads**; ask the fork
-    [support/issues channel](https://github.com/wgltony/U60Pro-OpenUI/issues) for
+    [support/issues channel](https://github.com/ruivza/U60Pro-OpenUI/issues) for
     current acquisition guidance, without posting secrets. If unavailable, stop. See
     [ADB.md](ADB.md#the-backup-key-suffix). How ADB enabling works, step by step
     (automatic, script, or fully manual): [ADB.md](ADB.md).
@@ -65,7 +65,7 @@ redirect to this `install.sh` flow, not upstream desktop packages.
 ## 1. Get the code
 
 ```sh
-git clone https://github.com/wgltony/U60Pro-OpenUI.git
+git clone https://github.com/ruivza/U60Pro-OpenUI.git
 cd U60Pro-OpenUI
 ```
 

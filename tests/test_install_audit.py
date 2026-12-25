@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FORK = 'wgltony/U60Pro-OpenUI'
+FORK = 'ruivza/U60Pro-OpenUI'
 BASH = shutil.which('bash')
 
 
@@ -39,7 +39,7 @@ with open(os.environ['AUDIT_LOG'], 'a') as log:
     log.write(json.dumps([name, *args]) + '\n')
 if name == 'ssh': sys.exit(1)
 if name == 'git':
-    print(os.environ.get('MOCK_ORIGIN', 'https://github.com/wgltony/U60Pro-OpenUI.git'))
+    print(os.environ.get('MOCK_ORIGIN', 'https://github.com/ruivza/U60Pro-OpenUI.git'))
 elif name == 'adb':
     if args == ['devices']: print('List of devices attached\n' + os.environ.get('MOCK_ADB_DEVICES', ''))
     elif args[-1:] == ['get-state']: sys.exit(1)

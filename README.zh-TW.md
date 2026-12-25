@@ -10,7 +10,7 @@
 延續 [acloudpeng/U60Pro-OpenUI](https://github.com/acloudpeng/U60Pro-OpenUI)、[MU5250-OpenUI](https://github.com/dklasens/MU5250-OpenUI) 以及[致謝](#致謝)中的工作。
 如果你想了解底層架構、防火牆規則、加密 DNS 與安全加固等技術細節，請直接查看英文技術文件：[Technical Reference (EN)](docs/TECHNICAL.md)。
 
-![網頁控制台：首頁、無線中繼、Clash 與 Tailscale 設定、用戶端、DevUI 設定](docs/images/readme/zh/web-tour.gif)
+![網頁控制台首頁：即時速率曲線、快捷控制中心、直供電與代理狀態](docs/images/readme/zh/web-home.png)
 
 | 服務 | 位址 |
 | --- | --- |
@@ -31,8 +31,8 @@
 ```bash
 git clone https://github.com/ruivza/U60Pro-OpenUI.git
 cd U60Pro-OpenUI
-bash install.sh --repo ruivza/U60Pro-OpenUI --dry-run     # 先試執行，不寫入裝置；會下載並產生本機材料
-bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-tailscale 同時安裝 Tailscale
+bash install.sh --dry-run     # 先試執行，不寫入裝置；會下載並產生本機材料
+bash install.sh               # 安裝；加 --with-tailscale 同時安裝 Tailscale
 ```
 
 腳本會檢查電腦上的工具，下載並校驗本倉庫的發行檔案及加密 DNS 元件（SmartDNS），裝置仍鎖定時先開啟 ADB（需要路由器管理員密碼和備份金鑰後綴），
@@ -40,7 +40,7 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
 
 鎖定首次安裝復原前，互動執行必須輸入 `YES` 確認 USB 資料傳輸線已接到本機；非互動執行須明確加 `--acknowledge-usb`。空的 `adb devices` 清單不是接線證明；若有多台裝置，用 `--adb-serial` 指定，等待及部署都沿用該選擇。
 
-之後更新：`bash install.sh --repo ruivza/U60Pro-OpenUI --update`（保留密碼，略過沒有變更的部分）。
+之後更新：`bash install.sh --update`（保留密碼，略過沒有變更的部分）。
 
 ## 介面一覽
 
@@ -51,21 +51,20 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
 
 | | |
 | --- | --- |
-| ![首頁](docs/images/readme/zh/web-home.png)<br>**首頁**：訊號、速率、電池、載波和快捷操作 | ![無線中繼](docs/images/readme/zh/web-relay.png)<br>**無線中繼**：連接上游 Wi-Fi、儲存多個網路、掃描附近網路 |
-| ![Clash 設定精靈](docs/images/readme/zh/web-proxy-clash.png)<br>**Clash**：分步設定精靈、訂閱、節點、依裝置分流 | ![Tailscale](docs/images/readme/zh/web-proxy-tailscale.png)<br>**Tailscale**：網頁上登入、出口節點、遠端管理 |
-| ![WireGuard](docs/images/readme/zh/web-proxy-wireguard.png)<br>**WireGuard**：匯入設定、依裝置分流、通道狀態 | ![用戶端](docs/images/readme/zh/web-clients.png)<br>**用戶端**：Wi-Fi / USB / 網路線裝置，一鍵封鎖與解除 |
-| ![訊號](docs/images/readme/zh/web-signal.png)<br>**訊號**：5G / LTE 載波、基地台資訊、頻段與基地台鎖定 | ![eSIM](docs/images/readme/zh/web-esim.png)<br>**eSIM**：切換、下載、重新命名、刪除設定檔 |
-| ![DevUI 設定](docs/images/readme/zh/web-devui.png)<br>**DevUI**：開啟觸控選單、開啟方式、亮度與閒置設定 | ![工具](docs/images/readme/zh/web-tools.png)<br>**系統 → 工具**：路由器日誌、訊號與連線事件記錄 |
+| ![無線中繼](docs/images/readme/zh/web-relay.png)<br>**無線中繼**：本機 QR 碼匯入、連接上游 Wi-Fi、儲存多個網路、掃描附近熱點 | ![加密 DNS](docs/images/readme/zh/web-router-doh.png)<br>**網路 → 路由器（加密 DNS）**：本地 / 遠端 DoH 預設、引導 DNS、Clash DNS 策略與依需求接管 |
+| ![Clash 設定精靈](docs/images/readme/zh/web-proxy-clash.png)<br>**Clash**：分步設定精靈、訂閱、節點、依裝置分流 | ![WireGuard](docs/images/readme/zh/web-proxy-wireguard.png)<br>**WireGuard**：匯入設定、依裝置分流、即時交握與通道狀態 |
+| ![Tailscale](docs/images/readme/zh/web-proxy-tailscale.png)<br>**Tailscale**：網頁上登入、出口節點、遠端管理 | ![用戶端](docs/images/readme/zh/web-clients.png)<br>**用戶端**：Wi-Fi / USB-C / 網路線裝置，一鍵封鎖與解除 |
+| ![訊號](docs/images/readme/zh/web-signal.png)<br>**訊號**：5G / LTE 載波聚合詳情、基地台資訊、頻段與基地台鎖定 | ![eSIM](docs/images/readme/zh/web-esim.png)<br>**eSIM**：切換、QR 碼下載、重新命名、刪除設定檔 |
+| ![DevUI 設定](docs/images/readme/zh/web-devui.png)<br>**DevUI**：4 位 PIN 鎖屏與 OLED 預覽、遠端鎖屏、開啟方式、亮度與閒置設定 | ![系統監控與直供電](docs/images/readme/zh/web-system.png)<br>**系統 → 監控**：電池健康、直供電 / 限充轉直供電模式、溫度與資源監控 |
+| ![系統設定與時區](docs/images/readme/zh/web-settings.png)<br>**系統 → 設定**：全球 POSIX 時區預設、一鍵同步瀏覽器時區、TLS 自動校時與 USB 模式 | ![工具](docs/images/readme/zh/web-tools.png)<br>**系統 → 工具**：路由器日誌、訊號與連線事件記錄（CSV 下載） |
 
 ### 觸控螢幕（DevUI）
 
-<p align="center"><img src="docs/images/readme/zh/screen-tour.gif" width="240" alt="觸控選單示範"></p>
-
 | | | | |
 | --- | --- | --- | --- |
-| ![主選單](docs/images/readme/zh/screen-menu.png)<br>首頁：上行、網速、代理、線上裝置與功能入口 | ![無線中繼](docs/images/readme/zh/screen-relay.png)<br>無線中繼 | ![鍵盤](docs/images/readme/zh/screen-keyboard.png)<br>螢幕鍵盤輸入密碼 | ![已連線裝置](docs/images/readme/zh/screen-wifi-devices.png)<br>已連線裝置與踢出 |
-| ![Tailscale](docs/images/readme/zh/screen-tailscale.png)<br>Tailscale 出口節點 | ![Clash](docs/images/readme/zh/screen-clash.png)<br>Clash 模式與節點 | ![WireGuard](docs/images/readme/zh/screen-wireguard.png)<br>WireGuard | ![eSIM](docs/images/readme/zh/screen-esim.png)<br>eSIM 切換 |
-| ![訊號](docs/images/readme/zh/screen-signal.png)<br>訊號、網路模式與速率曲線 | ![電池](docs/images/readme/zh/screen-battery.png)<br>電池與充電上限 | ![概覽](docs/images/readme/zh/screen-overview.png)<br>概覽與 USB 網路共享 | ![電源選單](docs/images/readme/zh/screen-power-menu.png)<br>長按電源鍵選單 |
+| ![狀態首頁](docs/images/readme/zh/screen-menu.png)<br>第 1 頁：即時速率曲線、代理 / DoH 狀態與 KPI | ![控制中心](docs/images/readme/zh/screen-controls.png)<br>第 2 頁：滑動控制中心快捷入口 | ![PIN 鎖屏](docs/images/readme/zh/screen-pin-lock.png)<br>4 位 PIN 鎖屏（5 次輸錯退避） | ![電池與直供電](docs/images/readme/zh/screen-battery.png)<br>電池、充電上限與直供電模式 |
+| ![訊號](docs/images/readme/zh/screen-signal.png)<br>訊號、網路模式與速率曲線 | ![無線中繼](docs/images/readme/zh/screen-relay.png)<br>無線中繼 | ![Clash](docs/images/readme/zh/screen-clash.png)<br>Clash 模式與節點 | ![WireGuard](docs/images/readme/zh/screen-wireguard.png)<br>WireGuard 通道 |
+| ![Tailscale](docs/images/readme/zh/screen-tailscale.png)<br>Tailscale 出口節點 | ![eSIM](docs/images/readme/zh/screen-esim.png)<br>eSIM 設定檔切換 | ![已連線裝置](docs/images/readme/zh/screen-wifi-devices.png)<br>已連線裝置與封鎖管理 | ![概覽](docs/images/readme/zh/screen-overview.png)<br>概覽、USB 共享與 SSH / ADB |
 
 ## 功能
 
@@ -76,7 +75,7 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
     **遠端管理**（子網路由，在任何地方透過 tailnet 存取路由器和區域網路，可與 Clash / WireGuard 同時使用）；
     Clash 或 WireGuard 接管的裝置同樣能存取 tailnet。
 - **無線中繼**：連上既有的 Wi-Fi（家裡、飯店、辦公室）當作上網通道，省下行動數據；上游斷線或無法上網時自動回到行動網路。
-  最多儲存 8 個網路依序連線，支援需要網頁驗證的熱點；每個網路可選「避開 DFS 頻道」（預設關閉）。
+  支援網頁端本機掃碼匯入 Wi-Fi QR 碼（圖片不上傳），最多儲存 8 個網路依序連線，支援需要網頁驗證的熱點；每個網路可選「避開 DFS 頻道」（預設關閉）。
   本分支為規避已觀察到的 AP/STA 衝突，中繼時由守護暫停與上游同頻段的熱點，保留另一頻段；這是目前策略，不是對所有韌體或硬體能力的絕對結論。守護會提交 UCI，並在 `/data` 留持久復原標記；開啟前準備另一頻段或 USB 備用管理通道。
   見 [Wi-Fi 中繼文件](docs/WIFI-UPLINK.md)。
 - **Wi-Fi 與用戶端**：2.4G / 5G 開關、發射功率；檢視已連線裝置，在網頁或觸控螢幕上封鎖 / 解除封鎖（依裝置名稱識別隨機 MAC）。
@@ -88,12 +87,10 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
   - **本地加密 DNS**：加密路由器和區域網路裝置的網域解析，不影響原廠封鎖規則與區網裝置存取；上游不可用時自動切回一般 DNS 防斷線，開啟 Tailscale 出口節點或連接飯店／公共 Wi-Fi 驗證頁時也會自動避讓。
   - **搭配 Clash / WireGuard**：可選擇自動接管 Clash DNS（規則 / 全域 / 直連分流），或開啟 WireGuard 通道內加密 DNS。
   - 底層實作與網路架構詳見 [Technical Reference (EN)](docs/TECHNICAL.md)。
-- **電池與系統**：充電上限、溫度與資源監控、停止廠商服務與釋放記憶體、關機與重新開機。
+- **電池、直供電與系統**：支援三種供電模式（標準充電 / 充至 80% 自動轉直供電 / 純直供電並附低電量保護底線，拔掉 USB-C 電源 0 ms 自動切回電池不斷電）、全球 POSIX 時區與 TLS 自動校時、溫度與資源監控、停止廠商服務與釋放記憶體、關機與重新開機。
 - **USB**：USB 網路共享開關，RNDIS / ECM 模式切換。
 - **日誌與診斷**：路由器輪替日誌（中繼、Tailscale、封鎖事件），訊號記錄與連線事件記錄（CSV 下載），AT 主控台。
-- **觸控選單（DevUI）**：裝置 320×480 螢幕上的選單，語言跟隨網頁，平滑字型。首頁直接顯示目前上行、即時網速、代理狀態和線上裝置數；
-  下方最多顯示九個功能（五個以上排成九宮格），
-  在網頁上選擇要顯示哪些。見[螢幕文件](docs/SCREEN.md)。
+- **觸控選單（DevUI）**：裝置 320×480 螢幕上的 3 頁可滑動流暢介面，語言跟隨網頁，平滑字型與離線 Material 圖示。第 1 頁狀態首頁顯示目前上行、即時速率曲線、代理 / DoH 狀態與線上裝置數；第 2–3 頁為控制中心與功能入口，支援在網頁上自訂顯示項目，並提供 **4 位 PIN 鎖屏**（連續輸錯 5 次 5 分鐘退避、自動鎖屏、網頁遠端鎖屏/解鎖與鎖定態指令硬攔截）。見[螢幕文件](docs/SCREEN.md)。
 - **有校驗的部署**：核對裝置身分和檔案校驗碼，保留快照並在觀測到部署失敗時嘗試復原；不是任何失敗都精確還原的保證。新快照包含目前 UCI / 自有 sidecar（含 `smartdns`）生命週期覆蓋，舊快照只有舊覆蓋範圍，見[回退邊界](docs/DEPLOYMENT.md#rollback-scope-and-limits)。
 - **安全與日常體驗優化（相較上游 `v1.2.9`）**：
   - 後台網頁服務更抗異常請求，防暴力猜 PIN 與惡意網頁跨站存取；
@@ -132,8 +129,8 @@ bash install.sh --repo ruivza/U60Pro-OpenUI               # 安裝；加 --with-
 
 ## 更新
 
-- **macOS / Linux**：`bash install.sh --repo ruivza/U60Pro-OpenUI --update`。
-- **Windows**：在倉庫目錄執行 `.\scripts\windows\deploy.ps1 -Repo ruivza/U60Pro-OpenUI`（或將 `deploy.ps1` 預設倉庫改為本倉庫後雙擊 `deploy-windows.cmd`）。它把已經裝好、在 2222 連接埠開著 SSH 的裝置更新到與倉庫版本對應的發行版本
+- **macOS / Linux**：`bash install.sh --update`。
+- **Windows**：在倉庫目錄雙擊 `deploy-windows.cmd` 或執行 `.\scripts\windows\deploy.ps1`。它把已經裝好、在 2222 連接埠開著 SSH 的裝置更新到與倉庫版本對應的發行版本
   （agent、網頁、觸控螢幕、lpac、Clash 核心及 SmartDNS），保留原本的密碼。選項見 `Get-Help .\scripts\windows\deploy.ps1 -Detailed`。
   用 Windows 首次安裝未經測試。
 

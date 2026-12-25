@@ -482,8 +482,8 @@ def prepare_only(args):
             match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9-]+/[A-Za-z0-9._-]+)', origin)
             if status or not match: raise ValueError('Cannot identify an exact GitHub origin; pass --release-repo OWNER/NAME')
             repo = match[1]
-            if repo != 'wgltony/U60Pro-OpenUI':
-                raise ValueError('Origin is not this fork (wgltony/U60Pro-OpenUI); pass --release-repo explicitly only if intentional')
+            if repo != 'ruivza/U60Pro-OpenUI':
+                raise ValueError('Origin is not this fork (ruivza/U60Pro-OpenUI); pass --release-repo explicitly only if intentional')
         if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo): raise ValueError('Invalid --release-repo; expected OWNER/NAME')
     prepare_hardening(args.bundle, args.bundle_output)
     if args.release_agent:
