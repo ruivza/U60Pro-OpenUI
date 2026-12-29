@@ -264,8 +264,8 @@ export default function DohSection() {
             {t('Local :{port} · {mem}', { port: status.local_port, mem: formatMib(status.local_memory_kib) })}
           </Chip>
         )}
-        {status.wg_remote_active && (
-          <Chip tone="accent">
+        {(status.wg_remote_running || status.wg_remote_active) && (
+          <Chip tone={status.wg_remote_active && (status.wg_remote_healthy ?? true) ? 'accent' : 'warn'}>
             {t('WireGuard DoH :{port} · {mem}', { port: status.wg_remote_port, mem: formatMib(status.wg_remote_memory_kib) })}
           </Chip>
         )}
@@ -289,7 +289,13 @@ export default function DohSection() {
         </div>
       )}
       {status.wg_remote_error && (
-        <div className="mb-3 rounded-lg border border-danger/25 bg-danger/10 px-3 py-2 text-xs text-danger">
+        <div
+          className={
+            status.wg_remote_running && !status.wg_remote_active
+              ? 'mb-3 rounded-lg border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn'
+              : 'mb-3 rounded-lg border border-danger/25 bg-danger/10 px-3 py-2 text-xs text-danger'
+          }
+        >
           {tm(status.wg_remote_error)}
         </div>
       )}

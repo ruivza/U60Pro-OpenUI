@@ -81,8 +81,10 @@ The importer accepts one `[Interface]` and one `[Peer]`, with PrivateKey, Addres
 DNS, MTU, PublicKey, optional PresharedKey, Endpoint, AllowedIPs and
 PersistentKeepalive. An IPv4 address and `AllowedIPs = 0.0.0.0/0` are required.
 Endpoint is an IPv4 address or DNS hostname followed by port. Default keepalive is
-25 seconds, default DNS 1.1.1.1, default MTU 1280 (allowed 1280–1380 for this cellular
-WAN). Arbitrary hooks and additional peers are rejected.
+25 seconds, default DNS 1.1.1.1, default MTU 1280 (allowed 1200–1420; on lower-MTU
+roaming cellular WANs such as 1280, `ou-wg0` is automatically clamped to `wan_mtu - 60`,
+e.g. 1220, reported as `effective_mtu`, to eliminate outer IPv4 UDP fragmentation). Arbitrary
+hooks and additional peers are rejected.
 
 This version forwards **IPv4 only**. IPv6 entries in Address/AllowedIPs are not
 applied: IPv6 internet and IPv6 DNS queries to the router are blocked for tunnel

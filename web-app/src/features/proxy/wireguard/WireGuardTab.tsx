@@ -226,7 +226,14 @@ export default function WireGuardTab() {
               <Stat label={t('Downloaded')} value={bytes(status.rx_bytes)} />
               <Stat label={t('Uploaded')} value={bytes(status.tx_bytes)} />
               <Stat label={t('Handshake')} value={status.latest_handshake ? t('{n}s ago', { n: Math.max(0, Math.round(Date.now()/1000-status.latest_handshake)) }) : t('Not yet')} />
-              <Stat label={t('Tunnel MTU')} value={status.mtu ?? '1280'} />
+              <Stat
+                label={t('Tunnel MTU')}
+                value={
+                  status.effective_mtu && status.mtu && status.effective_mtu !== status.mtu
+                    ? `${status.effective_mtu} (${status.mtu})`
+                    : (status.effective_mtu ?? status.mtu ?? '1280')
+                }
+              />
             </div>
             {status.endpoint && <p className="break-all text-xs text-ink2">{status.endpoint} · {status.address} · DNS {status.dns}</p>}
           </>}
@@ -259,7 +266,7 @@ export default function WireGuardTab() {
 
       <Card title={t('Add client configuration')}>
         <div className="space-y-3">
-          <p className="text-xs leading-relaxed text-ink2">{t('Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1420). Shell hooks are not accepted. Saved private keys are never displayed again.')}</p>
+          <p className="text-xs leading-relaxed text-ink2">{t('Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1200–1420). Shell hooks are not accepted. Saved private keys are never displayed again.')}</p>
           <input aria-label={t('Import WireGuard configuration file')} type="file" accept=".conf,.txt" disabled={busy || profiles.length >= 5} className="block w-full text-xs text-ink2 file:mr-3 file:rounded-lg file:border-0 file:bg-surface2 file:px-3 file:py-2 file:text-ink" onChange={e => { void importFile(e.target.files?.[0]); e.target.value = '' }} />
           <label className="block text-xs font-medium text-ink2">{t('Profile name')}<Input aria-label={t('New profile name')} value={profileName} maxLength={48} disabled={busy || profiles.length >= 5} onChange={e => setProfileName(e.target.value)} placeholder={t('e.g. Home VPN')} className="mt-1" /></label>
           <textarea aria-label={t('WireGuard client configuration')} spellCheck={false} autoComplete="off" disabled={busy || profiles.length >= 5} value={config} onChange={e => setConfig(e.target.value)} rows={6} placeholder={ /* i18n-ignore: sample WireGuard config */ '[Interface]\nPrivateKey = …\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = …\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0'} className="w-full resize-y rounded-lg border border-line/15 bg-surface2/50 p-3 font-mono text-xs text-ink outline-none focus:border-accent" />

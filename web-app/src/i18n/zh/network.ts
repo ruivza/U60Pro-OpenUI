@@ -161,7 +161,7 @@ export default {
   'Switching keeps WireGuard on or off as it is. Turn it off or switch to another profile before deleting the running profile.': '切换配置不会改变 WireGuard 的开关状态。要删除正在运行的配置，请先关闭 WireGuard 或切换到其他配置。',
   'No saved configurations. Import your first profile below.': '暂无已保存的配置，请在下方导入第一个配置。',
   'Add client configuration': '添加客户端配置',
-  'Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1280–1420). Shell hooks are not accepted. Saved private keys are never displayed again.': '请导入标准的单对端 .conf 文件，需使用 IPv4 地址且 AllowedIPs = 0.0.0.0/0。建议 MTU 设为 1280（支持范围：1280–1420）。不接受 Shell 钩子。已保存的私钥不会再次显示。',
+  'Import a standard single-peer .conf file with an IPv4 address and AllowedIPs = 0.0.0.0/0. MTU 1280 is recommended (supported: 1200–1420). Shell hooks are not accepted. Saved private keys are never displayed again.': '请导入标准的单对端 .conf 文件，需使用 IPv4 地址且 AllowedIPs = 0.0.0.0/0。建议 MTU 设为 1280（支持范围：1200–1420，低 MTU 蜂窝网络会自动向下适配）。不接受 Shell 钩子。已保存的私钥不会再次显示。',
   'Import WireGuard configuration file': '导入 WireGuard 配置文件',
   'Profile name': '配置名称',
   'New profile name': '新配置名称',

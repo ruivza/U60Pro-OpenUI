@@ -22,19 +22,22 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Condvar, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const SMARTDNS: &str = "/data/bin/smartdns";
-/// Non-mDNS high ports (6053/6054/6055) avoid collisions with standard mDNS (5353/udp).
+/// Non-mDNS high ports (6053/6054/6055/6056) avoid collisions with standard mDNS (5353/udp).
 pub(crate) const LOCAL_PORT: u16 = 6053;
-/// Loopback-only uncached listener used for live upstream health probes (`-no-cache`), so
+/// Loopback-only uncached listener used for live Local DoH health probes (`-no-cache`), so
 /// `serve-expired yes` on `LOCAL_PORT` never masks an upstream DoH outage from fail-open detection.
 const LOCAL_PROBE_PORT: u16 = 6055;
 pub(crate) const WG_REMOTE_PORT: u16 = 6054;
+/// Loopback-only uncached listener used for live WireGuard Remote DoH health probes (`-no-cache`),
+/// so `serve-expired yes` on `WG_REMOTE_PORT` never masks wedged upstream DoH inside `ou-wg0`.
+const WG_REMOTE_PROBE_PORT: u16 = 6056;
 /// Distinct fwmark bit (bit 28) outside WireGuard (0x40000000), Clash (0x20000000), and
 /// Tailscale (0x00ff0000). Marks Local SmartDNS outbound/bootstrap packets to prevent loops.
 pub(crate) const BYPASS_MARK: &str = "0x10000000";
@@ -62,15 +65,24 @@ const MAX_SERVERS: usize = 6;
 const MAX_BOOTSTRAP: usize = 4;
 const MAX_EXTRA_FILTER: usize = 64;
 const LOOP_TICK: Duration = Duration::from_secs(5);
-/// Steady-state external DoH probe interval while Local DoH is healthy (avoids waking the
-/// cellular modem every 5 s). On startup, config change, restart, or probe failure the
-/// supervisor probes on `LOOP_TICK` (5 s) for rapid fail-open (~10 s) and recovery.
-const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(90);
+/// Steady-state external DoH probe interval while healthy (30 s keeps worst-case 2-strike
+/// fail-open at ~46 s — strictly inside stock `zte_cutoff_protect`'s 60 s reboot budget —
+/// while still letting the cellular baseband sleep between probes).
+const HEALTHY_PROBE_EVERY: Duration = Duration::from_secs(30);
+const EGRESS_CHECK_EVERY: Duration = Duration::from_secs(5);
 const HOOKS_EVERY: Duration = Duration::from_secs(15);
 const PROBE_DOMAINS: [&str; 2] = ["cloud.tencent.com", "example.com"];
+const WG_REMOTE_PROBE_DOMAINS: [&str; 2] = ["example.com", "dns.google"];
 const REMOTE_PROBE_DOMAIN: &str = "example.com";
-/// Single-query Local DoH probe timeout (5 s accommodates high-RTT cellular roaming + RRC wake-up).
-const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Single-query Local DoH probe timeout (4 s accommodates cellular roaming RTT + RRC wake).
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Single-query WireGuard Remote DoH probe timeout (5 s accommodates roaming + VPN + DoH RTT).
+const WG_REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rate-limit forced SmartDNS restarts after fail-open so wedged HTTP/2 sockets heal quickly
+/// without churning processes when upstream DoH is genuinely blocked.
+const FORCE_RESTART_COOLDOWN_INITIAL: Duration = Duration::from_secs(60);
+const FORCE_RESTART_COOLDOWN_MAX: Duration = Duration::from_secs(300);
+const MIN_UPTIME_BEFORE_FORCE_RESTART_SECS: u64 = 10;
 /// SmartDNS Release48.5 resolves domain-only DoH upstreams via `-bootstrap-dns` quickly,
 /// but waits ~4 s before promoting `pending_server` into the `local` group (returning
 /// immediate `RCODE 2` meanwhile). Retry `RCODE 2` during this cold-start grace window.
@@ -101,11 +113,25 @@ static WG_PROC_LOCK: Mutex<Option<Proc>> = Mutex::new(None);
 static LOCAL_PROC: Mutex<Option<Proc>> = Mutex::new(None);
 /// Lock-free active flag (used internally for 2-strike fail-open decisions).
 static LOCAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True ONLY when WireGuard Remote SmartDNS (`:6054`) has passed a live uncached `:6056`
+/// probe with a plausible clock. `wireguard::apply_with_endpoint` and firewall repairs read
+/// this so `OUWG_DNS` stays failed-open on tunnel plaintext `t.dns` until verified healthy.
+static WG_REMOTE_READY: AtomicBool = AtomicBool::new(false);
 /// Exact runtime DNS interception scope shared with `wifi_uplink.rs`, so `OUUP_DNS` /
 /// `OUUP_OUT` yield ONLY for traffic that `OUDNS_*` actually intercepts.
 static UPLINK_COVERAGE: Mutex<UplinkCoverage> = Mutex::new(UplinkCoverage::none());
 static RUNTIME_STATUS: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus::new());
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// Monotonic counter bumped ONLY when `PUT /api/dns/doh` persists a new settings revision,
+/// so non-config wakes (`clock_sync`, `wireguard`, `wifi_uplink`, `test`) never abort in-flight
+/// health probes or starve 2-strike fail-open.
+static SETTINGS_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counters bumped on large system clock steps (`|delta| >= 60 s`), WireGuard
+/// endpoint/tunnel refreshes, and `:6054` SmartDNS process starts/restarts/stops so stale
+/// probe state from an earlier process or tunnel can never arm `OUWG_DNS` on a new `:6054`.
+static CLOCK_STEP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static WG_REFRESH_EPOCH: AtomicU64 = AtomicU64::new(0);
+static WG_PROC_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Single-flight guard for background `:6054` domain warmup probes (non-blocking).
 static WG_WARMING: AtomicBool = AtomicBool::new(false);
 /// Single-flight guard for `POST /api/dns/doh/test` so repeated clicks cannot spawn unbounded threads.
@@ -146,6 +172,7 @@ struct RuntimeStatus {
     host_active: bool,
     ipv6_blocked: bool,
     suppressed_reason: Option<String>,
+    wg_remote_healthy: bool,
     wg_remote_error: Option<String>,
     error: Option<String>,
 }
@@ -157,6 +184,7 @@ impl RuntimeStatus {
             host_active: false,
             ipv6_blocked: false,
             suppressed_reason: None,
+            wg_remote_healthy: false,
             wg_remote_error: None,
             error: None,
         }
@@ -572,26 +600,48 @@ pub(crate) fn uplink_coverage() -> UplinkCoverage {
         .clone()
 }
 
+pub(crate) fn wg_remote_redirect_ready() -> bool {
+    WG_REMOTE_READY.load(Ordering::Acquire) && clock_sync::clock_plausible()
+}
+
 pub(crate) fn wake() {
     *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
     WAKE.1.notify_all();
 }
 
-fn wake_pending() -> bool {
-    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn notify_clock_step() {
+    CLOCK_STEP_EPOCH.fetch_add(1, Ordering::AcqRel);
+    wake();
 }
 
-/// Sleeps up to `dur`, returning `true` immediately when `wake()` has been signaled.
-fn wait_for_wake(dur: Duration) -> bool {
-    let (lock, cvar) = &WAKE;
-    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard {
-        return true;
+pub(crate) fn notify_wg_refresh() {
+    WG_REFRESH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    wake();
+}
+
+fn settings_changed_since(epoch: u64) -> bool {
+    SETTINGS_EPOCH.load(Ordering::Acquire) != epoch
+}
+
+/// Sleeps up to `dur`, returning `true` immediately when `SETTINGS_EPOCH` advances.
+fn wait_for_settings_change(dur: Duration, seen_epoch: u64) -> bool {
+    let deadline = Instant::now() + dur;
+    loop {
+        if settings_changed_since(seen_epoch) {
+            return true;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if rem.is_zero() {
+            return false;
+        }
+        let (lock, cvar) = &WAKE;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cvar
+            .wait_timeout(guard, rem.min(Duration::from_millis(100)))
+            .unwrap_or_else(|e| e.into_inner());
     }
-    let (guard, _) = cvar
-        .wait_timeout(guard, dur)
-        .unwrap_or_else(|e| e.into_inner());
-    *guard
 }
 
 // ---------- SmartDNS config rendering ----------
@@ -674,6 +724,7 @@ pub(crate) fn render_wg_conf(
         "server-name openui-wg-dns\n\
          bind 0.0.0.0:{port} -group wg-remote\n\
          bind-tcp 0.0.0.0:{port} -group wg-remote\n\
+         bind 127.0.0.1:{WG_REMOTE_PROBE_PORT} -group wg-remote -no-cache\n\
          cache-size 2048\n\
          cache-persist no\n\
          prefetch-domain yes\n\
@@ -1063,12 +1114,23 @@ where
 
 fn probe_local_port(
     timeout: Duration,
-    abort_on_wake: bool,
+    abort_settings_epoch: Option<u64>,
 ) -> Result<(u64, Vec<Ipv4Addr>), String> {
     probe_domains_parallel(
         &PROBE_DOMAINS,
-        || abort_on_wake && wake_pending(),
+        || abort_settings_epoch.is_some_and(settings_changed_since),
         move |domain| udp_probe(LOCAL_PROBE_PORT, domain, timeout),
+    )
+}
+
+fn probe_wg_remote_port(
+    timeout: Duration,
+    abort_settings_epoch: Option<u64>,
+) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    probe_domains_parallel(
+        &WG_REMOTE_PROBE_DOMAINS,
+        || abort_settings_epoch.is_some_and(settings_changed_since),
+        move |domain| udp_probe(WG_REMOTE_PROBE_PORT, domain, timeout),
     )
 }
 
@@ -1096,56 +1158,31 @@ fn has_domain_upstream(servers: &[String]) -> bool {
 fn probe_local_with_warmup(
     timeout: Duration,
     enable_warmup: bool,
-    abort_on_wake: bool,
+    abort_settings_epoch: Option<u64>,
 ) -> Result<(u64, Vec<Ipv4Addr>), String> {
     if !enable_warmup {
-        return probe_local_port(timeout, abort_on_wake);
+        return probe_local_port(timeout, abort_settings_epoch);
     }
     let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
     loop {
         let now = Instant::now();
-        if abort_on_wake && wake_pending() {
+        if abort_settings_epoch.is_some_and(settings_changed_since) {
             return Err("Probe interrupted by configuration update".into());
         }
         let step_timeout = deadline
             .saturating_duration_since(now)
             .min(timeout)
             .max(Duration::from_millis(500));
-        match probe_local_port(step_timeout, abort_on_wake) {
+        match probe_local_port(step_timeout, abort_settings_epoch) {
             Ok(res) => return Ok(res),
             Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
-                if abort_on_wake {
-                    if wait_for_wake(DOMAIN_COLD_START_POLL) {
+                if let Some(epoch) = abort_settings_epoch {
+                    if wait_for_settings_change(DOMAIN_COLD_START_POLL, epoch) {
                         return Err("Probe interrupted by configuration update".into());
                     }
                 } else {
                     std::thread::sleep(DOMAIN_COLD_START_POLL);
                 }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn udp_probe_with_warmup(
-    port: u16,
-    domain: &str,
-    timeout: Duration,
-    enable_warmup: bool,
-) -> Result<(u64, Vec<Ipv4Addr>), String> {
-    if !enable_warmup {
-        return udp_probe(port, domain, timeout);
-    }
-    let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
-    loop {
-        let step_timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(timeout)
-            .max(Duration::from_millis(500));
-        match udp_probe(port, domain, step_timeout) {
-            Ok(res) => return Ok(res),
-            Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
-                std::thread::sleep(DOMAIN_COLD_START_POLL);
             }
             Err(e) => return Err(e),
         }
@@ -1435,6 +1472,40 @@ fn pid_owns_listeners(pid: u32, port: u16, extra_udp_port: Option<u16>) -> bool 
     has_tcp && has_udp && has_extra
 }
 
+fn probe_wg_remote_with_warmup(
+    timeout: Duration,
+    enable_warmup: bool,
+    abort_settings_epoch: Option<u64>,
+) -> Result<(u64, Vec<Ipv4Addr>), String> {
+    if !enable_warmup {
+        return probe_wg_remote_port(timeout, abort_settings_epoch);
+    }
+    let deadline = Instant::now() + DOMAIN_COLD_START_GRACE;
+    loop {
+        let now = Instant::now();
+        if abort_settings_epoch.is_some_and(settings_changed_since) {
+            return Err("Probe interrupted by configuration update".into());
+        }
+        let step_timeout = deadline
+            .saturating_duration_since(now)
+            .min(timeout)
+            .max(Duration::from_millis(500));
+        match probe_wg_remote_port(step_timeout, abort_settings_epoch) {
+            Ok(res) => return Ok(res),
+            Err(e) if e.contains("RCODE 2") && Instant::now() < deadline => {
+                if let Some(epoch) = abort_settings_epoch {
+                    if wait_for_settings_change(DOMAIN_COLD_START_POLL, epoch) {
+                        return Err("Probe interrupted by configuration update".into());
+                    }
+                } else {
+                    std::thread::sleep(DOMAIN_COLD_START_POLL);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn start_smartdns(
     slot: &mut Option<Proc>,
     conf_path: &str,
@@ -1443,11 +1514,53 @@ fn start_smartdns(
     port: u16,
     extra_udp_port: Option<u16>,
 ) -> Result<bool, String> {
+    start_smartdns_inner(
+        slot,
+        conf_path,
+        pidfile,
+        conf_text,
+        port,
+        extra_udp_port,
+        false,
+    )
+}
+
+fn restart_smartdns(
+    slot: &mut Option<Proc>,
+    conf_path: &str,
+    pidfile: &str,
+    conf_text: String,
+    port: u16,
+    extra_udp_port: Option<u16>,
+) -> Result<bool, String> {
+    start_smartdns_inner(
+        slot,
+        conf_path,
+        pidfile,
+        conf_text,
+        port,
+        extra_udp_port,
+        true,
+    )
+}
+
+fn start_smartdns_inner(
+    slot: &mut Option<Proc>,
+    conf_path: &str,
+    pidfile: &str,
+    conf_text: String,
+    port: u16,
+    extra_udp_port: Option<u16>,
+    force_restart: bool,
+) -> Result<bool, String> {
     if !Path::new(SMARTDNS).is_file() {
         return Err("SmartDNS binary missing: install /data/bin/smartdns".into());
     }
     ensure_run_dir()?;
-    if proc_alive(slot).is_some() && slot.as_ref().is_some_and(|p| p.conf_text == conf_text) {
+    if !force_restart
+        && proc_alive(slot).is_some()
+        && slot.as_ref().is_some_and(|p| p.conf_text == conf_text)
+    {
         return Ok(false);
     }
     stop_proc(slot, pidfile);
@@ -1570,7 +1683,13 @@ pub(crate) fn tailscale_magicdns_routed() -> bool {
 /// waking the DNS supervisor or stalling under `OUWG_HOLD`. Callers release `OUWG_HOLD`,
 /// then call `wake()` and `warm_wg_remote_async()`.
 pub(crate) fn sync_wg_remote_quiet(wg_tunnel_dns: Option<&str>) -> Result<bool, String> {
-    sync_wg_remote_inner(wg_tunnel_dns, false)
+    sync_wg_remote_inner(wg_tunnel_dns, false, false)
+}
+
+/// Force-restarts WireGuard Remote DoH SmartDNS (`:6054`) to clear wedged HTTP/2/TLS sockets.
+/// Caller MUST have already failed `OUWG_DNS` open to tunnel plaintext DNS (`t.dns`) first.
+pub(crate) fn restart_wg_remote_quiet(wg_tunnel_dns: &str) -> Result<bool, String> {
+    sync_wg_remote_inner(Some(wg_tunnel_dns), false, true)
 }
 
 /// Non-blocking single-flight warmup for domain-based WireGuard Remote DoH upstreams.
@@ -1597,7 +1716,7 @@ pub(crate) fn warm_wg_remote_async() {
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline && wg_remote_running() {
             match udp_probe(
-                WG_REMOTE_PORT,
+                WG_REMOTE_PROBE_PORT,
                 REMOTE_PROBE_DOMAIN,
                 Duration::from_millis(300),
             ) {
@@ -1613,11 +1732,17 @@ pub(crate) fn warm_wg_remote_async() {
 fn sync_wg_remote_inner(
     wg_tunnel_dns: Option<&str>,
     notify_supervisor: bool,
+    force_restart: bool,
 ) -> Result<bool, String> {
     {
         let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tunnel_dns) = wg_tunnel_dns else {
+            let had_proc = slot.is_some();
             stop_proc(&mut slot, WG_PID);
+            let was_ready = WG_REMOTE_READY.swap(false, Ordering::AcqRel);
+            if had_proc || was_ready {
+                WG_PROC_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
             RUNTIME_STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1630,7 +1755,12 @@ fn sync_wg_remote_inner(
         };
         let s = load()?;
         if !s.wireguard_remote_doh {
+            let had_proc = slot.is_some();
             stop_proc(&mut slot, WG_PID);
+            let was_ready = WG_REMOTE_READY.swap(false, Ordering::AcqRel);
+            if had_proc || was_ready {
+                WG_PROC_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
             RUNTIME_STATUS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1644,17 +1774,35 @@ fn sync_wg_remote_inner(
         let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
         let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
         let conf = render_wg_conf(&s, tunnel_dns, WG_REMOTE_PORT, ca, hosts)?;
-        if let Err(e) = start_smartdns(&mut slot, WG_CONF, WG_PID, conf, WG_REMOTE_PORT, None) {
-            stop_proc(&mut slot, WG_PID);
-            RUNTIME_STATUS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .wg_remote_error = Some(e.clone());
-            drop(slot);
-            if notify_supervisor {
-                wake();
+        match start_smartdns_inner(
+            &mut slot,
+            WG_CONF,
+            WG_PID,
+            conf,
+            WG_REMOTE_PORT,
+            Some(WG_REMOTE_PROBE_PORT),
+            force_restart,
+        ) {
+            Ok(restarted) => {
+                if restarted {
+                    WG_REMOTE_READY.store(false, Ordering::Release);
+                    WG_PROC_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
             }
-            return Err(e);
+            Err(e) => {
+                stop_proc(&mut slot, WG_PID);
+                WG_REMOTE_READY.store(false, Ordering::Release);
+                WG_PROC_EPOCH.fetch_add(1, Ordering::AcqRel);
+                RUNTIME_STATUS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wg_remote_error = Some(e.clone());
+                drop(slot);
+                if notify_supervisor {
+                    wake();
+                }
+                return Err(e);
+            }
         }
     }
     RUNTIME_STATUS
@@ -1693,9 +1841,24 @@ struct SupervisorState {
     last_healthy: bool,
     consecutive_fails: u32,
     wan_down: bool,
+    local_last_force_restart: Option<Instant>,
+    local_restart_cooldown: Duration,
+    local_probe_after_restart: bool,
     config_error_cleaned: bool,
     wg_retry_at: Instant,
     wg_backoff: Duration,
+    wg_last_probe: Option<Instant>,
+    wg_healthy: bool,
+    wg_consecutive_fails: u32,
+    wg_wan_down: bool,
+    wg_last_force_restart: Option<Instant>,
+    wg_restart_cooldown: Duration,
+    wg_probe_after_restart: bool,
+    egress_tracker: egress::EgressChangeTracker,
+    last_egress_check: Option<Instant>,
+    seen_clock_step: u64,
+    seen_wg_refresh: u64,
+    seen_wg_proc_epoch: u64,
 }
 
 impl SupervisorState {
@@ -1707,15 +1870,82 @@ impl SupervisorState {
             last_healthy: false,
             consecutive_fails: 0,
             wan_down: false,
+            local_last_force_restart: None,
+            local_restart_cooldown: FORCE_RESTART_COOLDOWN_INITIAL,
+            local_probe_after_restart: false,
             config_error_cleaned: false,
             wg_retry_at: Instant::now(),
             wg_backoff: LOOP_TICK,
+            wg_last_probe: None,
+            wg_healthy: false,
+            wg_consecutive_fails: 0,
+            wg_wan_down: false,
+            wg_last_force_restart: None,
+            wg_restart_cooldown: FORCE_RESTART_COOLDOWN_INITIAL,
+            wg_probe_after_restart: false,
+            egress_tracker: egress::EgressChangeTracker::default(),
+            last_egress_check: None,
+            seen_clock_step: CLOCK_STEP_EPOCH.load(Ordering::Acquire),
+            seen_wg_refresh: WG_REFRESH_EPOCH.load(Ordering::Acquire),
+            seen_wg_proc_epoch: WG_PROC_EPOCH.load(Ordering::Acquire),
         }
+    }
+
+    fn reset_wg_probe_state(&mut self) {
+        self.wg_last_probe = None;
+        self.wg_healthy = false;
+        self.wg_consecutive_fails = 0;
+        self.wg_wan_down = false;
+        self.wg_restart_cooldown = FORCE_RESTART_COOLDOWN_INITIAL;
+        self.wg_probe_after_restart = false;
+        WG_REMOTE_READY.store(false, Ordering::Release);
     }
 }
 
+/// Computes the next supervisor sleep duration so probe timeouts never pad an extra full
+/// `LOOP_TICK` onto strike-2 fail-open or post-restart recovery checks.
+fn next_loop_sleep(
+    elapsed: Duration,
+    local_fails: u32,
+    wg_fails: u32,
+    pending_fast_probe: bool,
+) -> Duration {
+    let strike_pending =
+        (1..=2).contains(&local_fails) || (1..=2).contains(&wg_fails) || pending_fast_probe;
+    if strike_pending {
+        LOOP_TICK
+            .saturating_sub(elapsed)
+            .max(Duration::from_secs(1))
+    } else {
+        LOOP_TICK
+    }
+}
+
+/// Decides whether an alive-but-failing SmartDNS instance should be force-restarted
+/// (strictly AFTER fail-open detaches client traffic from it) to clear wedged HTTP/2 or
+/// TLS sockets after a WAN IP change, roaming CGNAT drop, or large wall-clock step.
+#[allow(clippy::too_many_arguments)]
+fn should_force_restart_wedged(
+    proc_up: bool,
+    detached: bool,
+    has_default_route: bool,
+    consecutive_fails: u32,
+    uptime_secs: u64,
+    last_restart: Option<Instant>,
+    restart_cooldown: Duration,
+    now: Instant,
+) -> bool {
+    proc_up
+        && detached
+        && has_default_route
+        && consecutive_fails >= 2
+        && uptime_secs >= MIN_UPTIME_BEFORE_FORCE_RESTART_SECS
+        && last_restart.is_none_or(|t| now.saturating_duration_since(t) >= restart_cooldown)
+}
+
 /// Adaptive probe cadence:
-/// - Healthy steady-state: `healthy_interval` (90 s) to let the cellular baseband sleep.
+/// - Healthy steady-state: `healthy_interval` (30 s) to let the cellular baseband sleep
+///   while staying strictly below stock `zte_cutoff_protect`'s 60 s reboot threshold.
 /// - First failure while active / initial startup: `LOOP_TICK` (5 s) for rapid fail-open (~5–10 s).
 /// - Sustained outage (`!last_healthy`, `consecutive_fails >= 3`): progressive backoff
 ///   15 s -> 30 s -> 60 s so offline devices do not wake the modem every 10 s.
@@ -1782,6 +2012,24 @@ fn local_health_after_probe_failure(
     *consecutive_fails < 2 && currently_active
 }
 
+/// Computes the user-facing WireGuard Remote DoH fallback status message.
+/// Always clears (`None`) when WireGuard is disabled, `:6054` is stopped, or redirect is healthy,
+/// so a race during WG shutdown can never leave a stuck red banner in the UI.
+fn wg_remote_status_message(
+    wg_enabled: bool,
+    wg_running: bool,
+    want_redirect: bool,
+    clock_ok: bool,
+) -> Option<String> {
+    if !wg_enabled || !wg_running || want_redirect {
+        None
+    } else if !clock_ok {
+        Some("Waiting for system clock sync; using tunnel DNS".into())
+    } else {
+        Some("Remote DoH probe failed; fell back to tunnel DNS".into())
+    }
+}
+
 fn should_reload_clash(old: &Settings, next: &Settings) -> bool {
     old.clash_dns_policy != next.clash_dns_policy
         || (next.clash_dns_policy == "managed"
@@ -1806,7 +2054,7 @@ fn set_uplink_coverage(cov: UplinkCoverage) {
     }
 }
 
-fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
+fn reconcile_once(sup: &mut SupervisorState, woken: bool, pass_started: Instant) {
     let s = match load() {
         Ok(s) => {
             sup.config_error_cleaned = false;
@@ -1828,6 +2076,11 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             sup.last_healthy = false;
             sup.consecutive_fails = 0;
             sup.wan_down = false;
+            sup.local_probe_after_restart = false;
+            sup.local_restart_cooldown = FORCE_RESTART_COOLDOWN_INITIAL;
+            sup.reset_wg_probe_state();
+            sup.egress_tracker = egress::EgressChangeTracker::default();
+            sup.last_egress_check = None;
             LOCAL_ACTIVE.store(false, Ordering::SeqCst);
             set_uplink_coverage(UplinkCoverage::none());
             let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1836,11 +2089,56 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
             st.host_active = false;
             st.ipv6_blocked = false;
             st.suppressed_reason = None;
+            st.wg_remote_healthy = false;
             st.error = Some(e);
             return;
         }
     };
+    let seen_settings_epoch = SETTINGS_EPOCH.load(Ordering::Acquire);
     let installed = Path::new(SMARTDNS).is_file();
+    let cur_clock_step = CLOCK_STEP_EPOCH.load(Ordering::Acquire);
+    let clock_stepped = cur_clock_step != sup.seen_clock_step;
+    if clock_stepped {
+        sup.seen_clock_step = cur_clock_step;
+    }
+    let cur_wg_refresh = WG_REFRESH_EPOCH.load(Ordering::Acquire);
+    let wg_refreshed = cur_wg_refresh != sup.seen_wg_refresh;
+    if wg_refreshed {
+        sup.seen_wg_refresh = cur_wg_refresh;
+    }
+    let cur_wg_proc_epoch = WG_PROC_EPOCH.load(Ordering::Acquire);
+    let wg_proc_changed = cur_wg_proc_epoch != sup.seen_wg_proc_epoch;
+    if wg_proc_changed {
+        sup.seen_wg_proc_epoch = cur_wg_proc_epoch;
+    }
+    let mut egress_changed = false;
+    if (s.enabled || s.wireguard_remote_doh) && installed {
+        let now_eg = Instant::now();
+        let due = woken
+            || clock_stepped
+            || wg_refreshed
+            || !sup.last_healthy
+            || sup.wan_down
+            || !sup.wg_healthy
+            || sup.wg_wan_down
+            || sup
+                .last_egress_check
+                .is_none_or(|t| now_eg.saturating_duration_since(t) >= EGRESS_CHECK_EVERY);
+        if due {
+            sup.last_egress_check = Some(now_eg);
+            let route = egress::default_ipv4_route();
+            egress_changed = sup.egress_tracker.observe(
+                route,
+                egress::uplink_epoch(),
+                now_eg,
+                Duration::from_secs(5),
+            );
+        }
+    } else {
+        sup.egress_tracker = egress::EgressChangeTracker::default();
+        sup.last_egress_check = None;
+    }
+
     let mut local_up = false;
     let mut local_restarted = false;
     let mut local_uptime: u64 = 0;
@@ -1899,72 +2197,204 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         }
         let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
         stop_proc(&mut slot, LOCAL_PID);
+        sup.local_probe_after_restart = false;
+        sup.local_restart_cooldown = FORCE_RESTART_COOLDOWN_INITIAL;
         if s.enabled && !installed {
             local_error = Some("SmartDNS binary missing: install /data/bin/smartdns".into());
         }
     }
 
-    // Supervise WG Remote SmartDNS (:6054) atomically under WireGuard's lock so arming check,
-    // `:6054` start/stop, and `OUWG_DNS` update never race or blackhole on a dead `:6054`.
+    // Ensure WG Remote SmartDNS (:6054) process state before probing, and immediately detach
+    // `OUWG_DNS` if it is still redirecting to an unhealthy/unverified `:6054` (e.g. after a
+    // prior `RemoteDohOutcome::Busy` skip).
     let want_wg_remote = s.wireguard_remote_doh && installed;
     let allow_respawn = Instant::now() >= sup.wg_retry_at;
-    match wireguard::reconcile_remote_doh(want_wg_remote, allow_respawn) {
-        Ok(()) => {
-            if want_wg_remote && wg_remote_running() {
-                sup.wg_backoff = LOOP_TICK;
-            } else if !want_wg_remote {
-                RUNTIME_STATUS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wg_remote_error = None;
-                sup.wg_backoff = LOOP_TICK;
-                sup.wg_retry_at = Instant::now();
+    let clock_ok_pre = clock_sync::clock_plausible();
+    let mut wg_remote_status_msg: Option<Option<String>> = None;
+    let mut wg_just_started = false;
+    let mut wg_up_pre = false;
+    let mut wg_uptime: u64 = 0;
+    if !want_wg_remote {
+        let _ = wireguard::reconcile_remote_doh(false, false, false, false);
+        sup.seen_wg_proc_epoch = WG_PROC_EPOCH.load(Ordering::Acquire);
+        sup.reset_wg_probe_state();
+        sup.wg_backoff = LOOP_TICK;
+        sup.wg_retry_at = Instant::now();
+        wg_remote_status_msg = Some(None);
+    } else {
+        // Any external `:6054` crash, respawn/stop (e.g. WireGuard profile switch or
+        // `PUT /api/dns/doh` `remote_servers` edit), or cleared `WG_REMOTE_READY` invalidates
+        // cached probe health so Strike 1 on a dead/fresh/unverified `:6054` can never attach
+        // or keep `OUWG_DNS` pointed at `:6054`.
+        let was_wg_running = wg_remote_running();
+        if !was_wg_running
+            || wg_proc_changed
+            || (sup.wg_healthy && !WG_REMOTE_READY.load(Ordering::Acquire))
+        {
+            sup.reset_wg_probe_state();
+            if was_wg_running {
+                wg_just_started = true;
             }
         }
-        Err(_) => {
-            sup.wg_retry_at = Instant::now() + sup.wg_backoff;
-            sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+        let wg_enabled_pre = wireguard::stored_enabled();
+        let need_detach_now =
+            (!sup.wg_healthy || !clock_ok_pre) && wireguard::remote_doh_redirect_active();
+        if !was_wg_running || !wg_enabled_pre || need_detach_now {
+            match wireguard::reconcile_remote_doh(
+                true,
+                sup.wg_healthy && clock_ok_pre,
+                allow_respawn,
+                false,
+            ) {
+                Ok(wireguard::RemoteDohOutcome::Applied { .. }) => {
+                    if wg_remote_running() {
+                        sup.wg_backoff = LOOP_TICK;
+                    }
+                }
+                Ok(wireguard::RemoteDohOutcome::Busy) => {}
+                Err(_) => {
+                    sup.wg_retry_at = Instant::now() + sup.wg_backoff;
+                    sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+                }
+            }
+            let post_pre_wg_proc = WG_PROC_EPOCH.load(Ordering::Acquire);
+            if post_pre_wg_proc != sup.seen_wg_proc_epoch {
+                sup.seen_wg_proc_epoch = post_pre_wg_proc;
+                sup.reset_wg_probe_state();
+                wg_just_started = true;
+            }
+        }
+        let (up_now, uptime_now) = {
+            let mut slot = WG_PROC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match proc_alive(&mut slot) {
+                Some((_, up)) => (true, up),
+                None => (false, 0),
+            }
+        };
+        wg_up_pre = up_now;
+        wg_uptime = uptime_now;
+        if !wg_up_pre {
+            sup.reset_wg_probe_state();
+            wg_just_started = false;
+            if !wireguard::stored_enabled() {
+                wg_remote_status_msg = Some(None);
+            }
+        } else if !was_wg_running {
+            wg_just_started = true;
         }
     }
-    let wg_up = wg_remote_running();
 
-    // Check dynamic suppression gates BEFORE spending up to 5–10 s on external DoH probes so
+    // Check dynamic suppression gates BEFORE spending time on external DoH probes so
     // entering Wi-Fi captive-portal login or Tailscale Exit Node detaches OUDNS_* immediately.
-    let pre_gated = !clock_sync::clock_plausible()
-        || tailscale::exit_node_active()
-        || wifi_uplink::portal_active();
+    let pre_gated = !clock_ok_pre || tailscale::exit_node_active() || wifi_uplink::portal_active();
 
     let now = Instant::now();
-    // If we previously paused fail-open while WAN had no default route, probe immediately
-    // as soon as a route comes back so a genuine upstream DoH failure still fails open fast.
     let wan_returned = sup.wan_down && egress::has_default_ipv4_route();
-    let local_healthy = if local_up && !pre_gated {
-        if should_run_probe(
-            woken || local_restarted || wan_returned,
+    let run_local_probe = local_up
+        && !pre_gated
+        && should_run_probe(
+            woken
+                || local_restarted
+                || wan_returned
+                || egress_changed
+                || clock_stepped
+                || sup.local_probe_after_restart,
             sup.last_healthy,
             sup.consecutive_fails,
             sup.wan_down,
             sup.last_probe,
             now,
             HEALTHY_PROBE_EVERY,
-        ) {
-            sup.last_probe = Some(now);
-            let warmup = (local_restarted || local_uptime < DOMAIN_COLD_START_GRACE.as_secs())
-                && has_domain_upstream(&s.local_servers);
-            if probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, true).is_ok() {
+        );
+    let wg_wan_returned = sup.wg_wan_down && egress::has_default_ipv4_route();
+    let run_wg_probe = want_wg_remote
+        && wg_up_pre
+        && clock_ok_pre
+        && should_run_probe(
+            woken
+                || wg_just_started
+                || wg_refreshed
+                || egress_changed
+                || clock_stepped
+                || wg_wan_returned
+                || sup.wg_probe_after_restart,
+            sup.wg_healthy,
+            sup.wg_consecutive_fails,
+            sup.wg_wan_down,
+            sup.wg_last_probe,
+            now,
+            HEALTHY_PROBE_EVERY,
+        );
+
+    let local_warmup = (local_restarted || local_uptime < DOMAIN_COLD_START_GRACE.as_secs())
+        && has_domain_upstream(&s.local_servers);
+    let wg_warmup = (wg_just_started || wg_uptime < DOMAIN_COLD_START_GRACE.as_secs())
+        && has_domain_upstream(&s.remote_servers);
+    let wg_proc_epoch_before_probe = WG_PROC_EPOCH.load(Ordering::Acquire);
+
+    // Run Local (:6055) and WG Remote (:6056) probes CONCURRENTLY so a stalled VPN tunnel
+    // can never double Local DoH's fail-open latency or push `OUDNS_OUT` past stock
+    // `zte_cutoff_protect`'s 60 s reboot budget. Only abort probes on real `SETTINGS_EPOCH`
+    // changes (never on `clock_sync` / `wireguard` / `test` wakes).
+    let (local_probe_res, wg_probe_res) = std::thread::scope(|scope| {
+        let local_handle = run_local_probe.then(|| {
+            scope.spawn(move || {
+                probe_local_with_warmup(
+                    LOCAL_PROBE_TIMEOUT,
+                    local_warmup,
+                    Some(seen_settings_epoch),
+                )
+            })
+        });
+        let wg_handle = run_wg_probe.then(|| {
+            scope.spawn(move || {
+                probe_wg_remote_with_warmup(
+                    WG_REMOTE_PROBE_TIMEOUT,
+                    wg_warmup,
+                    Some(seen_settings_epoch),
+                )
+            })
+        });
+        (
+            local_handle.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("Local DoH probe thread panicked".into()))
+            }),
+            wg_handle.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("WireGuard Remote DoH probe thread panicked".into()))
+            }),
+        )
+    });
+
+    // Abort ONLY if `PUT /api/dns/doh` persisted newer settings while probes were in flight.
+    if settings_changed_since(seen_settings_epoch)
+        || load().is_ok_and(|cur| cur.revision != s.revision)
+    {
+        return;
+    }
+
+    // 1) Process Local DoH probe result and apply `OUDNS_*` FIRST so host DNS (`OUDNS_OUT`)
+    // fails open immediately without waiting on WireGuard firewall swaps or `:6054` restarts.
+    // Stamp `last_probe = Some(pass_started)` (matching `next_loop_sleep`'s `pass_started.elapsed()`)
+    // so fast-failing probes (< 4 s, e.g. RCODE 2) can never wake a few milliseconds early and
+    // skip Strike 2 for an extra 5 s tick.
+    let local_healthy = if local_up && !pre_gated {
+        if let Some(res) = local_probe_res {
+            sup.last_probe = Some(pass_started);
+            sup.local_probe_after_restart = false;
+            if res.is_ok() {
                 sup.consecutive_fails = 0;
                 sup.wan_down = false;
+                sup.local_restart_cooldown = FORCE_RESTART_COOLDOWN_INITIAL;
                 true
             } else {
-                if wake_pending() {
-                    // Interrupted by a newer settings update; skip stale firewall apply and
-                    // immediately reconcile the latest state on the next loop pass.
-                    return;
-                }
+                // Fail open immediately if a freshly-restarted `:6053` (empty cache) fails its
+                // warmup probe; keep 2-strike grace for a warm steady-state process.
                 local_health_after_probe_failure(
                     &mut sup.consecutive_fails,
                     &mut sup.wan_down,
-                    LOCAL_ACTIVE.load(Ordering::SeqCst),
+                    !local_restarted && LOCAL_ACTIVE.load(Ordering::SeqCst),
                     egress::has_default_ipv4_route(),
                 )
             }
@@ -1977,17 +2407,45 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         sup.last_probe = None;
         false
     };
-    // Abort before applying hooks if a settings/state update arrived while probing,
-    // so an older snapshot can never re-attach `OUDNS_*` after the user disabled Local DoH.
-    if wake_pending() || load().is_ok_and(|cur| cur.revision != s.revision) {
-        return;
-    }
     sup.last_healthy = local_healthy;
 
     // Re-sample dynamic gates after the probe so transitions during warmup take effect immediately.
     let clock_ok = clock_sync::clock_plausible();
     let ts_exit = tailscale::exit_node_active();
     let portal = wifi_uplink::portal_active();
+
+    // Update WG Remote health from concurrent probe result before computing `wg_up` / `OUDNS_IN`.
+    // Discard any probe result if `:6054` was restarted/stopped mid-probe (`WG_PROC_EPOCH` moved).
+    let wg_proc_epoch_after_probe = WG_PROC_EPOCH.load(Ordering::Acquire);
+    let wg_proc_changed_during_probe = wg_proc_epoch_after_probe != wg_proc_epoch_before_probe;
+    if wg_proc_changed_during_probe {
+        sup.seen_wg_proc_epoch = wg_proc_epoch_after_probe;
+        sup.reset_wg_probe_state();
+        sup.wg_probe_after_restart = want_wg_remote && wg_remote_running();
+    } else if want_wg_remote && wg_up_pre {
+        if let Some(res) = wg_probe_res {
+            sup.wg_last_probe = Some(pass_started);
+            sup.wg_probe_after_restart = false;
+            if res.is_ok() {
+                sup.wg_consecutive_fails = 0;
+                sup.wg_wan_down = false;
+                sup.wg_healthy = true;
+                sup.wg_restart_cooldown = FORCE_RESTART_COOLDOWN_INITIAL;
+            } else {
+                let wg_currently_active =
+                    sup.wg_healthy && !wg_just_started && wireguard::remote_doh_redirect_active();
+                sup.wg_healthy = local_health_after_probe_failure(
+                    &mut sup.wg_consecutive_fails,
+                    &mut sup.wg_wan_down,
+                    wg_currently_active,
+                    egress::has_default_ipv4_route(),
+                );
+            }
+        }
+        WG_REMOTE_READY.store(sup.wg_healthy && clock_ok, Ordering::Release);
+    } else {
+        WG_REMOTE_READY.store(false, Ordering::Release);
+    }
 
     let suppressed_reason = if !s.enabled {
         None
@@ -2026,6 +2484,7 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
     let ipv6_block = lan_active && s.block_lan_ipv6_dns;
     let tailscale_magicdns = host_active && tailscale_magicdns_routed();
 
+    let wg_up = wg_remote_running();
     let key = PlanKey {
         local_up,
         wg_up,
@@ -2090,12 +2549,135 @@ fn reconcile_once(sup: &mut SupervisorState, woken: bool) {
         ts_exit_node: ts_exit,
     });
 
+    // Once `OUDNS_LAN` / `OUDNS_OUT` are safely detached on probe failure while a WAN route
+    // exists, force-restart wedged Local SmartDNS (rate-limited) so stale HTTP/2 sockets heal
+    // cleanly without any client blackhole window.
+    if s.enabled
+        && installed
+        && local_up
+        && !pre_gated
+        && !effective_lan
+        && !effective_host
+        && !settings_changed_since(seen_settings_epoch)
+        && should_force_restart_wedged(
+            local_up,
+            true,
+            egress::has_default_ipv4_route(),
+            sup.consecutive_fails,
+            local_uptime,
+            sup.local_last_force_restart,
+            sup.local_restart_cooldown,
+            Instant::now(),
+        )
+    {
+        let ca = Path::new(CA_FILE).is_file().then_some(CA_FILE);
+        let hosts = Path::new(HOSTS_FILE).is_file().then_some(HOSTS_FILE);
+        let leases = Path::new(DHCP_LEASES).is_file().then_some(DHCP_LEASES);
+        if let Ok(conf) = render_local_conf(&s, LOCAL_PORT, ca, hosts, leases) {
+            let mut slot = LOCAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+            match restart_smartdns(
+                &mut slot,
+                LOCAL_CONF,
+                LOCAL_PID,
+                conf,
+                LOCAL_PORT,
+                Some(LOCAL_PROBE_PORT),
+            ) {
+                Ok(_) => {
+                    sup.local_last_force_restart = Some(Instant::now());
+                    sup.local_restart_cooldown =
+                        (sup.local_restart_cooldown * 2).min(FORCE_RESTART_COOLDOWN_MAX);
+                    sup.local_probe_after_restart = true;
+                    eprintln!(
+                        "[dns_doh] restarted Local SmartDNS (:6053) after probe failures (OUDNS_* failed open)"
+                    );
+                }
+                Err(e) => local_error = Some(e),
+            }
+        }
+    }
+
+    // 2) Reconcile WireGuard Remote DoH (`OUWG_DNS` redirect vs fail-open `t.dns`, plus
+    // rate-limited `:6054` restart strictly AFTER failing open) now that Local DoH is settled.
+    if want_wg_remote
+        && wg_up_pre
+        && !wg_proc_changed_during_probe
+        && WG_PROC_EPOCH.load(Ordering::Acquire) == wg_proc_epoch_before_probe
+        && !settings_changed_since(seen_settings_epoch)
+    {
+        let clock_ok_wg = clock_sync::clock_plausible();
+        let want_redirect = sup.wg_healthy && clock_ok_wg;
+        WG_REMOTE_READY.store(want_redirect, Ordering::Release);
+        let has_route_wg = !want_redirect && egress::has_default_ipv4_route();
+        let force_restart_wg = clock_ok_wg
+            && should_force_restart_wedged(
+                true,
+                !want_redirect,
+                has_route_wg,
+                sup.wg_consecutive_fails,
+                wg_uptime,
+                sup.wg_last_force_restart,
+                sup.wg_restart_cooldown,
+                Instant::now(),
+            );
+        match wireguard::reconcile_remote_doh(true, want_redirect, allow_respawn, force_restart_wg)
+        {
+            Ok(wireguard::RemoteDohOutcome::Applied { restarted }) => {
+                sup.wg_backoff = LOOP_TICK;
+                if restarted {
+                    // Sync epoch for our own force-restart so the next tick does not reset
+                    // `wg_restart_cooldown` exponential backoff.
+                    sup.seen_wg_proc_epoch = WG_PROC_EPOCH.load(Ordering::Acquire);
+                    sup.wg_last_force_restart = Some(Instant::now());
+                    sup.wg_restart_cooldown =
+                        (sup.wg_restart_cooldown * 2).min(FORCE_RESTART_COOLDOWN_MAX);
+                    sup.wg_probe_after_restart = true;
+                    sup.wg_healthy = false;
+                    eprintln!(
+                        "[dns_doh] restarted WireGuard Remote SmartDNS (:6054) after probe failures (OUWG_DNS failed open to tunnel DNS)"
+                    );
+                }
+                wg_remote_status_msg = Some(wg_remote_status_message(
+                    wireguard::stored_enabled(),
+                    wg_remote_running(),
+                    want_redirect,
+                    clock_ok_wg,
+                ));
+            }
+            Ok(wireguard::RemoteDohOutcome::Busy) => {
+                let wg_enabled_now = wireguard::stored_enabled();
+                if !wg_enabled_now || !want_redirect {
+                    wg_remote_status_msg = Some(wg_remote_status_message(
+                        wg_enabled_now,
+                        wg_remote_running(),
+                        want_redirect,
+                        clock_ok_wg,
+                    ));
+                }
+            }
+            Err(_) => {
+                sup.wg_retry_at = Instant::now() + sup.wg_backoff;
+                sup.wg_backoff = (sup.wg_backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+
+    if !want_wg_remote || !wireguard::stored_enabled() {
+        wg_remote_status_msg = Some(None);
+    }
+
+    let wg_up_final = wg_remote_running();
     let mut st = RUNTIME_STATUS.lock().unwrap_or_else(|e| e.into_inner());
     st.local_healthy = local_healthy;
     st.local_active = effective_lan;
     st.host_active = effective_host;
     st.ipv6_blocked = ipv6_block && fw_ok;
     st.suppressed_reason = suppressed_reason;
+    st.wg_remote_healthy =
+        wg_up_final && sup.wg_healthy && clock_ok && WG_REMOTE_READY.load(Ordering::Acquire);
+    if let Some(msg) = wg_remote_status_msg {
+        st.wg_remote_error = msg;
+    }
     st.error = local_error.or(fw_error);
 }
 
@@ -2112,12 +2694,19 @@ pub fn start() {
         let mut sup = SupervisorState::new();
         let mut woken = true;
         loop {
-            reconcile_once(&mut sup, woken);
+            let pass_started = Instant::now();
+            reconcile_once(&mut sup, woken, pass_started);
+            let wait_dur = next_loop_sleep(
+                pass_started.elapsed(),
+                sup.consecutive_fails,
+                sup.wg_consecutive_fails,
+                sup.local_probe_after_restart || sup.wg_probe_after_restart,
+            );
             let (lock, cvar) = &WAKE;
             let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !*flag {
                 let (next_flag, _) = cvar
-                    .wait_timeout(flag, LOOP_TICK)
+                    .wait_timeout(flag, wait_dur)
                     .unwrap_or_else(|e| e.into_inner());
                 flag = next_flag;
             }
@@ -2190,7 +2779,10 @@ fn response(s: &Settings) -> Value {
         "wg_remote_running": wg_running,
         "wg_remote_pid": wg_pid,
         "wg_remote_memory_kib": wg_mem,
-        "wg_remote_active": wg_running && wireguard::stored_enabled(),
+        "wg_remote_healthy": wg_running && rt.wg_remote_healthy,
+        "wg_remote_active": wg_running
+            && wireguard::stored_enabled()
+            && wireguard::remote_doh_redirect_active(),
         "wg_remote_error": rt.wg_remote_error,
         "clash_managed_active": s.clash_dns_policy == "managed" && clash_on,
         "clash_proxy_mode": clash_mode,
@@ -2243,25 +2835,34 @@ pub fn update(body: &[u8]) -> (u16, Value) {
         if let Err(e) = persist(&next) {
             return (500, json!({"ok": false, "error": e}));
         }
+        SETTINGS_EPOCH.fetch_add(1, Ordering::AcqRel);
         (old, next)
     };
-
-    // Wake supervisor immediately to apply SmartDNS + OUDNS_* changes.
-    wake();
-
-    // Propagate changes into running Clash / WireGuard without holding SETTINGS_LOCK.
-    let mut warnings: Vec<String> = Vec::new();
-    if should_reload_clash(&old, &next) {
-        if let Err(e) = clash::reload_profile_if_running() {
-            warnings.push(format!("Clash reload: {e}"));
-        }
-    }
 
     let wg_dns_changed = old.wireguard_remote_doh != next.wireguard_remote_doh
         || (next.wireguard_remote_doh && old.remote_servers != next.remote_servers);
     if wg_dns_changed {
+        // Require a fresh `:6056` probe after Remote DoH upstream/toggle edits before
+        // attaching `OUWG_DNS` to `:6054` (zero SERVFAIL on domain preset changes).
+        WG_REMOTE_READY.store(false, Ordering::Release);
+    }
+
+    // Propagate WireGuard Remote DoH config changes BEFORE waking the supervisor so `:6054`
+    // restarts with the new `wg.conf` (and `OUWG_DNS` fails open to `t.dns`) before `:6056`
+    // is probed. Never hold SETTINGS_LOCK across cross-module calls.
+    let mut warnings: Vec<String> = Vec::new();
+    if wg_dns_changed {
         if let Err(e) = wireguard::reapply_dns_policy() {
             warnings.push(format!("WireGuard DNS update: {e}"));
+        }
+    }
+
+    // Wake supervisor immediately to apply SmartDNS + OUDNS_* changes and probe fresh `:6054`.
+    wake();
+
+    if should_reload_clash(&old, &next) {
+        if let Err(e) = clash::reload_profile_if_running() {
+            warnings.push(format!("Clash reload: {e}"));
         }
     }
 
@@ -2298,7 +2899,7 @@ pub fn test() -> (u16, Value) {
         if let Some(uptime) = running_uptime {
             let warmup =
                 uptime < DOMAIN_COLD_START_GRACE.as_secs() && has_domain_upstream(&s.local_servers);
-            match probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, false) {
+            match probe_local_with_warmup(LOCAL_PROBE_TIMEOUT, warmup, None) {
                 Ok((ms, ips)) => json!({
                     "ok": true,
                     "via": "smartdns-local",
@@ -2308,7 +2909,7 @@ pub fn test() -> (u16, Value) {
                 }),
                 Err(e) => {
                     // Prompt the supervisor to run an immediate health probe instead of waiting
-                    // for the steady-state 90 s interval.
+                    // for the steady-state 30 s interval.
                     wake();
                     json!({
                         "ok": false,
@@ -2391,12 +2992,7 @@ pub fn test() -> (u16, Value) {
     let remote = if let Some(uptime) = wg_uptime {
         let warmup =
             uptime < DOMAIN_COLD_START_GRACE.as_secs() && has_domain_upstream(&s.remote_servers);
-        match udp_probe_with_warmup(
-            WG_REMOTE_PORT,
-            REMOTE_PROBE_DOMAIN,
-            Duration::from_secs(5),
-            warmup,
-        ) {
+        match probe_wg_remote_with_warmup(WG_REMOTE_PROBE_TIMEOUT, warmup, None) {
             Ok((ms, ips)) => json!({
                 "ok": true,
                 "via": "smartdns-wireguard",
@@ -2404,13 +3000,16 @@ pub fn test() -> (u16, Value) {
                 "ips": ips.into_iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
                 "error": null,
             }),
-            Err(e) => json!({
-                "ok": false,
-                "via": "smartdns-wireguard",
-                "latency_ms": null,
-                "ips": [],
-                "error": e,
-            }),
+            Err(e) => {
+                wake();
+                json!({
+                    "ok": false,
+                    "via": "smartdns-wireguard",
+                    "latency_ms": null,
+                    "ips": [],
+                    "error": e,
+                })
+            }
         }
     } else if clash::core_running() {
         let started = Instant::now();
@@ -2567,6 +3166,7 @@ mod tests {
         )
         .unwrap();
         assert!(wg.contains("bind 0.0.0.0:6054 -group wg-remote"));
+        assert!(wg.contains("bind 127.0.0.1:6056 -group wg-remote -no-cache"));
         assert!(wg.contains("serve-expired yes"));
         assert!(wg.contains("serve-expired-ttl 3600"));
         assert!(!wg.contains("-set-mark 0x"));
@@ -3104,6 +3704,119 @@ mod tests {
     }
 
     #[test]
+    fn force_restart_wedged_requires_fail_open_route_strikes_uptime_and_cooldown() {
+        let now = Instant::now();
+        let cd = FORCE_RESTART_COOLDOWN_INITIAL;
+        // Eligible once detached (failed-open), WAN route exists, >= 2 strikes, uptime >= 10 s.
+        assert!(should_force_restart_wedged(
+            true, true, true, 2, 10, None, cd, now
+        ));
+        // Never restart while client traffic is still attached (prevents blackhole window).
+        assert!(!should_force_restart_wedged(
+            true, false, true, 2, 30, None, cd, now
+        ));
+        // Never restart without a WAN route, before 2 strikes, or on a freshly spawned process.
+        assert!(!should_force_restart_wedged(
+            true, true, false, 2, 30, None, cd, now
+        ));
+        assert!(!should_force_restart_wedged(
+            true, true, true, 1, 30, None, cd, now
+        ));
+        assert!(!should_force_restart_wedged(
+            true, true, true, 2, 9, None, cd, now
+        ));
+        assert!(!should_force_restart_wedged(
+            false, true, true, 2, 30, None, cd, now
+        ));
+        // Respects cooldown after a prior restart.
+        assert!(!should_force_restart_wedged(
+            true,
+            true,
+            true,
+            3,
+            60,
+            Some(now),
+            cd,
+            now + Duration::from_secs(30)
+        ));
+        assert!(should_force_restart_wedged(
+            true,
+            true,
+            true,
+            3,
+            60,
+            Some(now),
+            cd,
+            now + Duration::from_secs(60)
+        ));
+
+        // Non-config `wake()` must never advance `SETTINGS_EPOCH` or starve probe strikes,
+        // and worst-case steady-state fail-open latency must stay strictly below stock
+        // `zte_cutoff_protect`'s 60 s reboot threshold.
+        let epoch_before = SETTINGS_EPOCH.load(Ordering::Acquire);
+        wake();
+        notify_clock_step();
+        notify_wg_refresh();
+        assert!(!settings_changed_since(epoch_before));
+        assert_eq!(
+            next_loop_sleep(Duration::from_secs(5), 1, 0, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_loop_sleep(Duration::from_secs(0), 0, 0, false),
+            LOOP_TICK
+        );
+        let worst_case_fail_open_secs = HEALTHY_PROBE_EVERY.as_secs()
+            + LOOP_TICK.as_secs()
+            + WG_REMOTE_PROBE_TIMEOUT.as_secs()
+            + next_loop_sleep(WG_REMOTE_PROBE_TIMEOUT, 1, 1, false).as_secs()
+            + WG_REMOTE_PROBE_TIMEOUT.as_secs()
+            + 1; // OUDNS_* withdraw budget
+        assert!(
+            worst_case_fail_open_secs < 60,
+            "worst-case fail-open {worst_case_fail_open_secs}s must stay < 60s zte_cutoff_protect window"
+        );
+
+        // Freshly restarted / detached SmartDNS must fail open on Strike 1 (never attach on error).
+        let mut fails = 0;
+        let mut wan_down = false;
+        assert!(!local_health_after_probe_failure(
+            &mut fails,
+            &mut wan_down,
+            false,
+            true
+        ));
+        assert_eq!(fails, 1);
+
+        // WG Remote DoH error banner clears whenever WG turns OFF or `:6054` is not running.
+        assert_eq!(wg_remote_status_message(false, false, false, true), None);
+        assert_eq!(wg_remote_status_message(false, true, false, true), None);
+        assert_eq!(wg_remote_status_message(true, false, false, true), None);
+        assert_eq!(wg_remote_status_message(true, true, true, true), None);
+        assert!(wg_remote_status_message(true, true, false, true)
+            .is_some_and(|m| m.contains("fell back to tunnel DNS")));
+        assert!(wg_remote_status_message(true, true, false, false)
+            .is_some_and(|m| m.contains("clock sync")));
+
+        // Fast-failing probe (e.g. RCODE 2 in 20 ms after 80 ms pre-work): stamping
+        // `last_probe = Some(pass_started)` guarantees the very next wake satisfies `LOOP_TICK`
+        // instead of missing by a few ms and doubling Strike 1 -> Strike 2 from 5 s to 10 s.
+        let t_pass1 = Instant::now();
+        let elapsed1 = Duration::from_millis(100);
+        let sleep1 = next_loop_sleep(elapsed1, 1, 0, false);
+        let t_pass2_now = t_pass1 + elapsed1 + sleep1 + Duration::from_millis(10);
+        assert!(should_run_probe(
+            false,
+            true,
+            1,
+            false,
+            Some(t_pass1),
+            t_pass2_now,
+            HEALTHY_PROBE_EVERY,
+        ));
+    }
+
+    #[test]
     fn export_doh_netns_scripts() {
         if let Ok(dir) = std::env::var("OPENUI_DOH_TEST_SCRIPTS") {
             let p = Path::new(&dir);
@@ -3147,10 +3860,11 @@ mod tests {
             .unwrap();
             fs::write(
                 p.join("wg-doh.sh"),
-                wireguard::EGRESS.policy_with_dns(
+                wireguard::EGRESS.policy_with_dns_mtu(
                     "all",
                     &[],
                     egress::DnsTarget::RedirectPort(WG_REMOTE_PORT),
+                    Some(1220),
                 ),
             )
             .unwrap();

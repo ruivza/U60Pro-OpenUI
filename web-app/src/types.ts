@@ -584,6 +584,7 @@ export interface WireGuardStatus {
   address: string | null
   dns: string | null
   mtu: number | null
+  effective_mtu?: number | null
   ipv6_policy: string
 }
 /** Turning the tunnel on or off goes through `PUT /api/proxy`. */
@@ -1108,6 +1109,7 @@ export interface DnsDohStatus {
   wg_remote_running: boolean
   wg_remote_pid: number | null
   wg_remote_memory_kib: number
+  wg_remote_healthy?: boolean
   wg_remote_active: boolean
   wg_remote_error: string | null
   clash_managed_active: boolean

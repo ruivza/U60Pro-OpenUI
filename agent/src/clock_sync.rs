@@ -5,14 +5,15 @@
 //! including Local/Remote DoH certificate verification, Tailscale, and proxy protocols.
 //!
 //! Design:
-//! - Never modifies `/etc/TZ` or depends on a SIM or Web client.
+//! - Does not depend on a SIM or Web client; syncs `/etc/TZ` via `PUT /api/system/timezone`
+//!   or one-time `CST-8` auto-seeding when stock `/etc/TZ` is `UTC` and NITZ steps by `+8 h`.
 //! - Uses two independent TLS-authenticated HTTPS origins (`curl --cacert`) for consensus.
 //! - On a cold boot with an implausible clock, plain HTTP `Date` is used ONLY as an
 //!   unauthenticated `-attime` hint for B31's OpenSSL 3 (`openssl s_client -verify_return_error`)
 //!   which strictly verifies the certificate chain, hostname/IP, and validity before trusting
 //!   any timestamp.
 //! - Keeps a `boot_id`-bound `(utc, boot_seconds)` anchor so firmware clock steps (e.g. +8 h)
-//!   are repaired automatically within 5 s even while completely offline, and wakes `dns_doh`.
+//!   are repaired automatically within 2 s even while completely offline, and wakes `dns_doh`.
 
 use crate::{clash_diag::http_date, storage};
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,16 @@ const PERIOD: u64 = 3600;
 const MAX_SKEW: u64 = 3;
 const CHECKPOINT: u64 = 6 * PERIOD;
 const MAX_HOLD: u64 = 7 * 86_400;
-const GUARD_TICK: Duration = Duration::from_secs(5);
+/// Fast in-process drift check (pure `CLOCK_BOOTTIME` arithmetic; zero forks when skew <= 3 s)
+/// so firmware NITZ `+8 h` jumps are reverted within <= 2 s instead of lingering at UTC+16.
+const GUARD_TICK: Duration = Duration::from_secs(2);
+const SMALL_DRIFT_COOLDOWN_SECS: u64 = 30;
+const LARGE_STEP_THRESHOLD_SECS: u64 = 1800;
+const LARGE_STEP_COOLDOWN_SECS: u64 = 2;
+const CN_NITZ_TZ: &str = "CST-8";
+const CN_NITZ_LABEL: &str = "Asia/Shanghai (CST, UTC+8)";
+const CN_OFFSET_SECS: i64 = 8 * 3600;
+const CN_OFFSET_TOLERANCE_SECS: i64 = 900;
 const AGREE_SPREAD_SECS: u64 = 5;
 const MAX_PROBE_ELAPSED_SECS: u64 = 6;
 
@@ -260,6 +270,36 @@ fn sync_system_etc_tz(posix_tz: &str) {
     let _ = fs::write("/etc/TZ", expected);
 }
 
+/// True when the device has no user-saved timezone (`TZ_FILE` absent), `/etc/TZ` is still
+/// stock `UTC`/`UTC0`, and `clock_sync` just reverted the CN B31 firmware's `+8 h`
+/// Beijing-as-UTC offset (`delta ≈ -28800 s`). Auto-seeding `CST-8` keeps `localtime()`
+/// continuous for stock `zte_topsw_mc` (`mc_reboot_schedule`) so Tuesday 02:00 scheduled
+/// reboots do not fire in the middle of the morning (10:00–12:00 CST).
+fn should_autoseed_cn_tz(tz_file_exists: bool, current_tz: &str, delta_s: i64) -> bool {
+    !tz_file_exists
+        && matches!(current_tz, "UTC" | "UTC0")
+        && (delta_s + CN_OFFSET_SECS).abs() <= CN_OFFSET_TOLERANCE_SECS
+}
+
+fn maybe_autoseed_cn_timezone(delta_s: i64) {
+    let mut guard = tz_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if !should_autoseed_cn_tz(Path::new(TZ_FILE).exists(), &guard.posix_tz, delta_s) {
+        return;
+    }
+    let cfg = TimezoneConfig {
+        posix_tz: CN_NITZ_TZ.into(),
+        label: CN_NITZ_LABEL.into(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&cfg) {
+        let _ = storage::atomic_write(Path::new(TZ_FILE), &bytes);
+    }
+    *guard = cfg;
+    sync_system_etc_tz(CN_NITZ_TZ);
+    eprintln!(
+        "[clock] detected +8h firmware clock offset with UTC timezone; defaulted /etc/TZ to {CN_NITZ_TZ}"
+    );
+}
+
 pub fn timezone_get() -> (u16, Value) {
     let cfg = tz_lock().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (synced, corrections, last_delta) = {
@@ -447,17 +487,28 @@ impl State {
     }
 
     /// Single writer: repairs a drifted system clock from the verified UTC anchor even
-    /// while offline, rate-limited to once per 30 s if another daemon fights us.
+    /// while offline. Small drift is rate-limited to once per 30 s, while large firmware
+    /// NITZ timezone steps (>= 30 min, e.g. +8 h) use a 2 s cooldown so `localtime()`
+    /// never lingers at UTC+16 or poisons WireGuard TAI64N handshake timestamps.
     /// Returns `true` when `CLOCK_REALTIME` was actually corrected.
     fn repair(&mut self, boot: u64, raw: u64, set: impl FnOnce(u64) -> bool) -> bool {
         let Some(utc) = self.reference(boot) else {
             return false;
         };
-        if raw.abs_diff(utc) <= MAX_SKEW {
+        let diff = raw.abs_diff(utc);
+        if diff <= MAX_SKEW {
             self.write_failed = false;
             return false;
         }
-        if self.last_write.is_some_and(|t| boot.saturating_sub(t) < 30) {
+        let cooldown = if diff >= LARGE_STEP_THRESHOLD_SECS {
+            LARGE_STEP_COOLDOWN_SECS
+        } else {
+            SMALL_DRIFT_COOLDOWN_SECS
+        };
+        if self
+            .last_write
+            .is_some_and(|t| boot.saturating_sub(t) < cooldown)
+        {
             return false;
         }
         self.last_write = Some(boot);
@@ -791,6 +842,7 @@ pub fn start() {
         loop {
             let mut checkpoint = None;
             let corrected;
+            let corrected_delta;
             let large_step;
             let probe;
             {
@@ -812,7 +864,8 @@ pub fn start() {
                 } else {
                     false
                 };
-                large_step = corrected && state.last_delta.is_some_and(|d| d.abs() >= 60);
+                corrected_delta = if corrected { state.last_delta } else { None };
+                large_step = corrected_delta.is_some_and(|d| d.abs() >= 60);
                 // Never block the local drift guard (or any caller) on DNS or TLS.
                 let forced = FORCE_SYNC.swap(false, Ordering::AcqRel);
                 probe = !state.busy && (forced || boot >= state.next);
@@ -820,10 +873,12 @@ pub fn start() {
                     state.busy = true;
                 }
             }
-            if corrected {
+            if let Some(delta) = corrected_delta {
+                maybe_autoseed_cn_timezone(delta);
                 crate::dns_doh::wake();
             }
             if large_step {
+                crate::dns_doh::notify_clock_step();
                 crate::wireguard::notify_clock_step();
                 crate::clash::notify_clock_step();
             }
@@ -970,14 +1025,28 @@ mod tests {
         assert_eq!(st.corrections, 1);
         assert_eq!(st.last_delta, Some(-8 * 3600));
 
-        // Immediate repeat step within 30 s is rate-limited.
-        assert!(!st.repair(130, 1_795_000_030 + 8 * 3600, |_| {
-            panic!("must rate-limit")
+        // Large NITZ step (>= 30 min) uses a short 2 s cooldown so back-to-back NITZ steps
+        // cannot linger 30 s at UTC+16, while still throttling sub-2 s loops.
+        assert!(!st.repair(121, 1_795_000_021 + 8 * 3600, |_| {
+            panic!("must throttle sub-2s repeat")
         }));
-        // Past 30 s cooldown -> repairs again and triggers an earlier network re-verify.
-        assert!(st.repair(170, 1_795_000_070 + 8 * 3600, |_| true));
+        assert!(st.repair(122, 1_795_000_022 + 8 * 3600, |_| true));
         assert_eq!(st.corrections, 2);
+
+        // Small drift (< 30 min) retains the 30 s rate-limit against fighting daemons.
+        assert!(!st.repair(135, 1_795_000_035 + 15, |_| {
+            panic!("must rate-limit small drift")
+        }));
+        assert!(st.repair(170, 1_795_000_070 + 15, |_| true));
+        assert_eq!(st.corrections, 3);
         assert_eq!(st.next, 170);
+
+        // Auto-seed CN timezone only when TZ_FILE is absent, current TZ is UTC, and delta ≈ -8 h.
+        assert!(should_autoseed_cn_tz(false, "UTC0", -28800));
+        assert!(should_autoseed_cn_tz(false, "UTC", -28785));
+        assert!(!should_autoseed_cn_tz(true, "UTC0", -28800));
+        assert!(!should_autoseed_cn_tz(false, "AEST-10", -28800));
+        assert!(!should_autoseed_cn_tz(false, "UTC0", -3600));
     }
 
     #[test]

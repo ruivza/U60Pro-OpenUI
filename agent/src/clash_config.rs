@@ -8,6 +8,20 @@ use serde_norway::{Mapping, Value};
 pub const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MIXED_PORT: u16 = 7890;
 pub const DNS_LISTEN: &str = "127.0.0.1:1053";
+/// Default TUN MTU on standard 1500-MTU WANs; dynamically clamped below low-MTU cellular WANs
+/// (e.g. roaming `rmnet_data0` MTU 1280 -> 1200) so UDP proxy payloads do not fragment.
+pub const DEFAULT_TUN_MTU: u16 = 1400;
+const CLASH_UDP_OVERHEAD: u16 = 80;
+const MIN_TUN_MTU: u16 = 1200;
+
+pub fn effective_tun_mtu(wan_mtu: Option<u16>) -> u16 {
+    match wan_mtu {
+        Some(wan) if wan > CLASH_UDP_OVERHEAD => wan
+            .saturating_sub(CLASH_UDP_OVERHEAD)
+            .clamp(MIN_TUN_MTU, DEFAULT_TUN_MTU),
+        _ => DEFAULT_TUN_MTU,
+    }
+}
 /// The TUN takes the first /30 of this range; the rest is the fake-IP pool.
 pub const FAKE_IP_RANGE: &str = "198.18.0.1/16";
 /// B31 has been seen keeping Beijing time in the system clock as if it were UTC (8 h
@@ -124,6 +138,7 @@ pub struct Options<'a> {
     pub dns_mode: &'a str,
     pub iface: &'a str,
     pub controller: &'a str,
+    pub tun_mtu: u16,
     pub managed_dns: Option<ManagedDns<'a>>,
 }
 
@@ -713,11 +728,16 @@ pub fn compose(source: &Mapping, o: &Options) -> String {
     set("profile", Value::Mapping(profile));
     // The agent owns routing: no auto-route/redirect, and the device name is fixed so
     // the egress policy can point its routing table at it.
+    let tun_mtu = if o.tun_mtu == 0 {
+        DEFAULT_TUN_MTU
+    } else {
+        o.tun_mtu.clamp(MIN_TUN_MTU, DEFAULT_TUN_MTU)
+    };
     let mut tun = Mapping::new();
     tun.insert(key("enable"), Value::Bool(true));
     tun.insert(key("device"), key(o.iface));
     tun.insert(key("stack"), key(o.stack));
-    tun.insert(key("mtu"), Value::Number(1400.into()));
+    tun.insert(key("mtu"), Value::Number(tun_mtu.into()));
     tun.insert(key("auto-route"), Value::Bool(false));
     tun.insert(key("auto-redirect"), Value::Bool(false));
     tun.insert(key("auto-detect-interface"), Value::Bool(false));
@@ -759,6 +779,7 @@ mod tests {
             dns_mode: "fake-ip",
             iface: "ou-clash0",
             controller: "/data/local/tmp/openui-clash/home/mihomo.sock",
+            tun_mtu: DEFAULT_TUN_MTU,
             managed_dns: None,
         }
     }
@@ -990,6 +1011,7 @@ rules:
                 dns_mode: "fake-ip",
                 iface: "ou-clash0",
                 controller: "/tmp/mihomo.sock",
+                tun_mtu: DEFAULT_TUN_MTU,
                 managed_dns: Some(ManagedDns {
                     local_servers: &local,
                     remote_servers: &remote,
@@ -1160,6 +1182,7 @@ rules:
             dns_mode: "fake-ip",
             iface: "mihomo0",
             controller: "/tmp/mihomo.sock",
+            tun_mtu: DEFAULT_TUN_MTU,
             managed_dns: None,
         };
         let rendered = compose(&source, &opts);
@@ -1242,5 +1265,30 @@ rules:
         }
         assert!(is_safe_provider_path("providers/my_sub.yaml"));
         assert!(is_safe_provider_path("./ruleset/apple.yaml"));
+    }
+
+    #[test]
+    fn tun_mtu_clamps_below_low_mtu_cellular_wan() {
+        assert_eq!(effective_tun_mtu(None), 1400);
+        assert_eq!(effective_tun_mtu(Some(1500)), 1400);
+        assert_eq!(effective_tun_mtu(Some(1480)), 1400);
+        assert_eq!(effective_tun_mtu(Some(1400)), 1320);
+        assert_eq!(effective_tun_mtu(Some(1280)), 1200);
+        assert_eq!(effective_tun_mtu(Some(1200)), 1200);
+
+        let yaml = "proxies: [{name: A, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: pw}]\nrules: [MATCH,DIRECT]\n";
+        let opts = Options {
+            proxy_mode: "rule",
+            log_level: "warning",
+            stack: "system",
+            dns_mode: "fake-ip",
+            iface: "ou-clash0",
+            controller: "/tmp/mihomo.sock",
+            tun_mtu: effective_tun_mtu(Some(1280)),
+            managed_dns: None,
+        };
+        let text = compose(&parse(yaml).unwrap(), &opts);
+        let parsed: Mapping = serde_norway::from_str(&text).unwrap();
+        assert_eq!(parsed["tun"]["mtu"], Value::Number(1200.into()));
     }
 }

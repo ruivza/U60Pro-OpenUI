@@ -39,10 +39,10 @@ SmartDNS (`Release48.5`, build `1.2026.11.20-0147`, static-pie ELF64 aarch64, SH
 | Instance | Bind Ports | Cache & Persistence | `SO_MARK` (Decimal) | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
 | **Local SmartDNS** | `0.0.0.0:6053` (UDP/TCP)<br>`127.0.0.1:6055` (UDP `-no-cache`) | `cache-size 4096`, `serve-expired yes`, `cache-persist no`, `log-file /dev/null` | `268435456` (`0x10000000`) | Encrypts router-host and direct LAN queries; preserves `/etc/hosts` (firmware lock) and `/tmp/dhcp.leases` (`local-domain lan`) |
-| **WireGuard Remote SmartDNS** | `0.0.0.0:6054` (UDP/TCP) | `cache-size 2048`, `serve-expired no`, `cache-persist no`, `log-file /dev/null` | `1073741824` (`0x40000000`) | Optional encrypted DNS for WireGuard-routed clients; bootstrap uses tunnel `t.dns` inside `ou-wg0` |
+| **WireGuard Remote SmartDNS** | `0.0.0.0:6054` (UDP/TCP)<br>`127.0.0.1:6056` (UDP `-no-cache`) | `cache-size 2048`, `serve-expired yes` (`3600 s`), `cache-persist no`, `log-file /dev/null` | `1073741824` (`0x40000000`) | Optional encrypted DNS for WireGuard-routed clients; bootstrap uses tunnel `t.dns` inside `ou-wg0` |
 
 > **Implementation notes:**
-> - Non-mDNS high ports (`6053` / `6054` / `6055`) avoid collisions with mDNS (`5353/udp`).
+> - Non-mDNS high ports (`6053` / `6054` / `6055` / `6056`) avoid collisions with mDNS (`5353/udp`).
 > - SmartDNS parses `-set-mark` via base-10 `atoi` (`0x...` silently becomes `0`), so decimal marks are always rendered.
 > - Listener readiness is verified by matching `/proc/<pid>/fd` socket inodes against `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` (`pid_owns_listeners()`), preventing false positives if another process holds the port.
 
@@ -83,14 +83,15 @@ flowchart TD
     OUDNS_LAN --> SD_LOCAL
     SD_LOCAL --> WAN["WAN / Wi-Fi Uplink"]
 
-    OUWG_DNS --> SD_WG["SmartDNS WG Remote (:6054)\nSeccomp no-TFO | mark 1073741824"]
+    OUWG_DNS --> SD_WG["SmartDNS WG Remote (:6054 / Probe :6056)\nSeccomp no-TFO | mark 1073741824"]
     SD_WG -->|"ip rule 10420"| T10420["table 10420\ndefault dev ou-wg0 + unreachable default"]
 ```
 
 #### Critical Hook-Ordering & Fail-Closed Invariants
 
-1. **B31 `mark_not_accel` survival (`agent/src/egress.rs`, `agent/src/clash_diag.rs`)**:
-   - `{p}_MARK` (`OUWG_MARK` / `OUCL_MARK`) is **appended** at the end of `mangle PREROUTING` (`-A PREROUTING -j {p}_MARK`) instead of inserted at position 1. Stock `mark_not_accel` runs first, then `{p}_MARK` sets only its dedicated bit (`--set-xmark {mark}/{mark}`), preserving stock lower bits.
+1. **B31 `mark_not_accel` survival & IPA offload bypass (`agent/src/egress.rs`, `agent/src/clash_diag.rs`)**:
+   - `{p}_MARK` (`OUWG_MARK` / `OUCL_MARK`) is **appended** at the end of `mangle PREROUTING` (`-A PREROUTING -j {p}_MARK`) instead of inserted at position 1. Stock `mark_not_accel` runs first, then `{p}_MARK` sets both its dedicated tunnel bit and `0x100` (`--set-xmark 0x40000100/0x40000100` / `0x20000100/0x20000100`) so Qualcomm IPA/SFE hardware offload never bypasses `mangle PREROUTING` on tunnel-routed QUIC (`UDP/443`), WebRTC, or push flows, while unselected direct clients keep full hardware acceleration.
+   - `{p}_MSS` (`mangle FORWARD`) clamps outbound `SYN` (`-o {iface}`) via `--clamp-mss-to-pmtu` and clamps inbound `SYN,ACK` (`-i {iface}`) explicitly to `tunnel_mtu - 40` (`-m tcpmss --mss (mss+1):65535 -j TCPMSS --set-mss mss`, falling back to `--set-mss mss`), because Linux `xt_TCPMSS` `tcpmss_reverse_mtu()` zeros `flowi4_mark` and would otherwise clamp inbound `SYN,ACK` to `table main`'s WAN MTU (`1280`/`1500`) instead of the tunnel MTU (`1220`/`1200`). Dynamic MTU adjustments refresh `{p}_MSS` in place via `mss_update_script()`.
    - Both `egress::health_check()` and `clash_diag::hook_last()` verify exact unconditional jump placement and re-apply if firmware appends a new mark writer after `{p}_MARK`.
 2. **Mark-independent MAC kill-switches (`agent/src/egress.rs`)**:
    - Even if a rogue stock rule later wipes a tunnel fwmark, `{p}_FWD` enforces a MAC-based `REJECT` for selected LAN clients attempting to egress outside `{iface}` / `tailscale0` / `br-lan`.
@@ -108,11 +109,11 @@ flowchart TD
 
 ### 2.4 Fail-Open Supervisor, Probe Cadence & Coexistence
 
-- **Uncached health probe**: Pure-Rust RFC 1035 UDP query (`5 s` timeout) sent to `127.0.0.1:6055` (`-no-cache`), ensuring `serve-expired yes` on `:6053` never masks upstream outages.
-- **Cold-start warmup**: When any upstream is hostname-based, `RCODE 2` responses during the first `8 s` (`pending_server` promotion in SmartDNS) are retried every `500 ms`, aborting immediately on `WAKE`.
-- **Adaptive probe cadence**:
-  - Healthy steady-state: **90 s** (allows cellular baseband sleep).
-  - First failure / startup / wake: **5 s**; **2 consecutive failures** trigger automatic fail-open (~5–10 s), withdrawing `OUDNS_*` interception hooks cleanly.
+- **Uncached health probes**: Pure-Rust RFC 1035 UDP queries sent concurrently to `127.0.0.1:6055` (`4 s` timeout, Local DoH) and `127.0.0.1:6056` (`5 s` timeout, WG Remote DoH), both `-no-cache`, ensuring `serve-expired yes` never masks upstream outages and a stalled VPN never delays Local DoH fail-open.
+- **Cold-start warmup**: When any upstream is hostname-based, `RCODE 2` responses during the first `8 s` (`pending_server` promotion in SmartDNS) are retried every `500 ms`, aborting only on `SETTINGS_EPOCH` updates (never starved by non-config `clock_sync` / `wireguard` wakes).
+- **Adaptive probe cadence & wedged-socket self-heal**:
+  - Healthy steady-state: **30 s** (allows cellular baseband sleep while keeping worst-case 2-strike fail-open under ~47 s — strictly inside stock `zte_cutoff_protect`'s 60 s reboot budget), plus immediate probes on WAN route/IP changes (`EgressChangeTracker`), large clock steps (`|delta| >= 60 s`), and WireGuard endpoint refreshes.
+  - First failure / startup / wake: **5 s** (trimmed by elapsed probe time with a `1 s` floor so strike 2 does not pad an extra 5 s sleep); **2 consecutive failures** trigger automatic fail-open: Local DoH withdraws `OUDNS_*` interception hooks cleanly FIRST and WG Remote DoH switches `OUWG_DNS` back to tunnel plaintext `t.dns` (still 100% inside `ou-wg0`). Strictly **after** failing open, a rate-limited forced SmartDNS restart (`60 s` → `300 s` cooldown) clears wedged HTTP/2/TLS sockets with zero client blackhole window.
   - Sustained outage: progressive backoff **15 s → 30 s → 60 s**.
 - **Race & blackhole prevention**:
   - Settings updates re-check `revision` and dynamic gates after probes before applying rules.
@@ -137,15 +138,15 @@ When `clash_dns_policy == "managed"`, `clash_config::compose()` generates a mode
 
 ### 2.6 WireGuard Remote DoH (`agent/src/wireguard.rs`)
 
-- **Arm before spawn**: Both `wireguard::apply()` and `reapply_dns_policy()` call `EGRESS.arm_table_killswitch()` (creating `unreachable default metric 32760`, `default dev ou-wg0 metric 10`, and `ip rule 10420`) **before** starting SmartDNS `:6054`, ensuring even the first bootstrap packet cannot fall through to `table main`.
-- **In-place reload safety**: `reapply_dns_policy()` uses `EGRESS.cleanup_firewall_only()` so `ip rule 10420` stays armed across policy switches; if `:6054` fails to start, `OUWG_DNS` falls back to plaintext tunnel DNAT (`t.dns`) while returning a warning.
-- **Teardown & supervision**: `apply()` stops `:6054` via `sync_wg_remote_quiet(None)` before removing `table 10420`. The DNS supervisor inspects `wireguard::try_arm_state()` (`Armed(dns_ip)` / `Disarmed` / `Busy`) and immediately stops `:6054` if `ou-wg0` or `ip rule 10420` disappears externally.
+- **Arm before spawn & fail-open-until-verified**: Both `wireguard::apply_with_endpoint()` and `reapply_policy_locked()` call `EGRESS.arm_table_killswitch()` (creating `unreachable default metric 32760`, `default dev ou-wg0 metric 10`, `ip rule 10420`, `OUWG_V6OUT`, and `OUWG_NAT`) **before** starting SmartDNS `:6054`, ensuring even the first bootstrap packet cannot fall through to `table main`. `OUWG_DNS` stays on tunnel plaintext `t.dns` (still 100% inside `ou-wg0`) until live uncached `:6056` probing confirms Remote DoH is healthy and the system clock is plausible (`WG_REMOTE_READY`), preventing cold-boot or domain-preset `SERVFAIL` blackholes.
+- **In-place reload safety**: `reapply_policy_locked()` uses `EGRESS.cleanup_firewall_only()` so `ip rule 10420`, `OUWG_NAT`, and `OUWG_V6OUT` stay armed across policy switches; if `:6054` fails to start or fails 2 health probes, `OUWG_DNS` switches cleanly to plaintext tunnel DNAT (`t.dns`) before any forced `:6054` restart.
+- **Teardown & atomic supervision**: `apply()` stops `:6054` via `sync_wg_remote_quiet(None)` before removing `table 10420`. The DNS supervisor drives `wireguard::reconcile_remote_doh()` under `transition::try_lock()` -> `wireguard::LOCK` (`RemoteDohOutcome::{Busy, Applied}`), immediately stopping `:6054` if `ou-wg0` or `ip rule 10420` disappears externally and detaching `OUWG_DNS` before stopping `:6054` on disable.
 
 ### 2.7 HTTP API Surface
 
 - `GET /api/dns/doh`: returns settings, optimistic `revision`, SmartDNS install/version/PID/uptime/RSS stats, active/health/suppression flags, and active backend/mode context.
 - `PUT /api/dns/doh`: requires `expected_revision` (returns `409` on stale writes), strictly validates encrypted URLs (`https://`, `h3://`, `tls://`, `quic://`, rejecting loopback/reserved/Fake-IP/shell-metacharacters/numeric IP shorthands) and IPv4 bootstraps, wakes the supervisor, and propagates reloads to Clash / WireGuard without holding `SETTINGS_LOCK`.
-- `POST /api/dns/doh/test`: runs live dual-path probes for Local DoH (`:6055` or Clash fallback) and Remote DoH (`:6054` or Clash `/dns/query`), returning `via`, `latency_ms`, `ips`, and `error`.
+- `POST /api/dns/doh/test`: runs live uncached dual-path probes for Local DoH (`:6055` or Clash fallback) and Remote DoH (`:6056` or Clash `/dns/query`), returning `via`, `latency_ms`, `ips`, and `error`.
 
 ---
 

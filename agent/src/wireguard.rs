@@ -22,6 +22,12 @@ const DIR: &str = "/data/local/tmp/openui-wireguard";
 const CONFIG: &str = "/data/local/tmp/openui-wireguard/config.json";
 const WG: &str = "/data/bin/wg";
 const IFACE: &str = "ou-wg0";
+/// WireGuard IPv4 outer encapsulation overhead: 20 B IPv4 + 8 B UDP + 32 B WG data/tag.
+const WG_IPV4_OVERHEAD: u16 = 60;
+const MIN_CONFIG_MTU: u16 = 1200;
+const MAX_CONFIG_MTU: u16 = 1420;
+/// Floor for automatic WAN-MTU clamping (e.g. roaming cellular `rmnet_data0` MTU 1280 -> 1220).
+const MIN_EFFECTIVE_MTU: u16 = 1180;
 pub(crate) const EGRESS: Egress = Egress {
     label: "WireGuard",
     prefix: "OUWG",
@@ -42,6 +48,12 @@ static HEALTH: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 static RESOLVING_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Monotonic counter bumped when `clock_sync` performs a large wall-clock step.
 static CLOCK_STEP_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped whenever `apply_with_endpoint` recreates `ou-wg0`, so
+/// `TunnelLivenessTracker` resets `up_since` even when `(public_key, endpoint)` is unchanged.
+static TUNNEL_RECREATE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic `boot_seconds()` timestamp of the last verified WireGuard handshake change or
+/// RX progress, so UI `connected` status never flickers `false` after `-28800 s` clock steps.
+static LAST_LIVE_BOOT_SECS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn notify_clock_step() {
     CLOCK_STEP_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -439,10 +451,25 @@ fn validate_tunnel(t: &Tunnel) -> Result<(), String> {
     if dns.is_unspecified() || dns.is_loopback() || dns.is_multicast() {
         return Err("Invalid IPv4 DNS server".into());
     }
-    if !(1280..=1420).contains(&t.mtu) {
-        return Err("MTU must be 1280–1420; 1280 is recommended for cellular WAN".into());
+    if !(MIN_CONFIG_MTU..=MAX_CONFIG_MTU).contains(&t.mtu) {
+        return Err("MTU must be 1200–1420; 1280 is recommended for cellular WAN".into());
     }
     Ok(())
+}
+
+/// Computes the effective `ou-wg0` MTU for the active IPv4 WAN interface so encapsulated
+/// outer UDP packets (`inner + 60 B`) never exceed `wan_mtu` and fragment on low-MTU
+/// roaming cellular links (e.g., `rmnet_data0` MTU 1280 -> `ou-wg0` MTU 1220).
+/// `ou-wg0` is strictly IPv4-only (`OUWG_V6`/`OUWG_V6OUT` block IPv6), so MTU < 1280 is
+/// valid in Linux and eliminates CGNAT IPv4 UDP fragmentation blackholes.
+fn effective_tunnel_mtu(configured_mtu: u16, wan_mtu: Option<u16>) -> u16 {
+    match wan_mtu {
+        Some(wan) if wan > WG_IPV4_OVERHEAD => {
+            let max_inner = wan.saturating_sub(WG_IPV4_OVERHEAD).max(MIN_EFFECTIVE_MTU);
+            configured_mtu.min(max_inner)
+        }
+        _ => configured_mtu,
+    }
 }
 fn validate(s: &Settings) -> Result<(), String> {
     if s.profiles.len() > MAX_PROFILES {
@@ -562,17 +589,22 @@ fn config_text_with_endpoint(t: &Tunnel, endpoint_override: Option<&str>) -> Str
     }
     s
 }
-fn policy_for(s: &Settings, use_remote_doh: bool) -> String {
+fn policy_for(s: &Settings, use_remote_doh: bool, tunnel_mtu: u16) -> String {
     let target = if use_remote_doh {
         DnsTarget::RedirectPort(dns_doh::WG_REMOTE_PORT)
     } else {
         DnsTarget::Dnat(&s.tunnel.as_ref().unwrap().dns)
     };
-    EGRESS.policy_with_dns(&s.mode, &s.macs, target)
+    EGRESS.policy_with_dns_mtu(&s.mode, &s.macs, target, Some(tunnel_mtu))
+}
+fn live_or_effective_mtu(t: &Tunnel) -> u16 {
+    crate::egress::iface_mtu(IFACE)
+        .unwrap_or_else(|| effective_tunnel_mtu(t.mtu, crate::egress::default_ipv4_wan_mtu()))
 }
 #[cfg(test)]
 fn policy(s: &Settings) -> String {
-    policy_for(s, false)
+    let mtu = s.tunnel.as_ref().map_or(1280, |t| t.mtu);
+    policy_for(s, false, mtu)
 }
 fn apply(s: &Settings) -> Result<(), String> {
     apply_with_endpoint(s, None)
@@ -582,6 +614,7 @@ fn apply_with_endpoint(s: &Settings, resolved_endpoint: Option<&str>) -> Result<
         // Stop :6054 quietly BEFORE tearing down table 10420 so the DNS supervisor is not
         // woken mid-teardown while persisted `s.enabled` may still be `true`.
         REMOTE_DNS_STATE.store(REMOTE_DNS_UNKNOWN, Ordering::Release);
+        LAST_LIVE_BOOT_SECS.store(0, Ordering::Release);
         let _ = dns_doh::sync_wg_remote_quiet(None);
         if EGRESS.owned() || Path::new(&format!("/sys/class/net/{IFACE}")).exists() {
             egress_script(&EGRESS.cleanup())?;
@@ -618,6 +651,8 @@ fn apply_with_endpoint(s: &Settings, resolved_endpoint: Option<&str>) -> Result<
     // Stop any previously running :6054 SmartDNS quietly before tearing down table 10420 so
     // background prefetch/bootstrap queries or a woken DNS supervisor can never leak into WAN.
     REMOTE_DNS_STATE.store(REMOTE_DNS_UNKNOWN, Ordering::Release);
+    LAST_LIVE_BOOT_SECS.store(0, Ordering::Release);
+    TUNNEL_RECREATE_EPOCH.fetch_add(1, Ordering::AcqRel);
     let _ = dns_doh::sync_wg_remote_quiet(None);
     egress_script(&EGRESS.cleanup())?;
     let setup = (|| -> Result<(), String> {
@@ -627,9 +662,18 @@ fn apply_with_endpoint(s: &Settings, resolved_endpoint: Option<&str>) -> Result<
             "ip",
             &["address", "add", &t.address, "dev", IFACE, "noprefixroute"],
         )?;
+        let effective_mtu = effective_tunnel_mtu(t.mtu, crate::egress::default_ipv4_wan_mtu());
         run(
             "ip",
-            &["link", "set", "dev", IFACE, "mtu", &t.mtu.to_string(), "up"],
+            &[
+                "link",
+                "set",
+                "dev",
+                IFACE,
+                "mtu",
+                &effective_mtu.to_string(),
+                "up",
+            ],
         )?;
         // Loose reverse-path checking only on our new interface (main route still uses WAN).
         fs::write(format!("/proc/sys/net/ipv4/conf/{IFACE}/rp_filter"), "2\n")
@@ -638,14 +682,17 @@ fn apply_with_endpoint(s: &Settings, resolved_endpoint: Option<&str>) -> Result<
         // SmartDNS :6054 (`SO_MARK=0x40000000`) so even its earliest bootstrap packet uses
         // the tunnel source IP and is strictly confined to IPv4 inside `ou-wg0`.
         egress_script(&EGRESS.arm_table_killswitch())?;
-        // Start :6054 quietly (non-blocking, without waking `dns_doh` before `policy_for()`).
-        let use_remote_doh = dns_doh::sync_wg_remote_quiet(Some(&t.dns)).unwrap_or(false);
-        let res = egress_script(&policy_for(s, use_remote_doh));
+        // Start :6054 quietly so it warms up inside `ou-wg0`, but keep `OUWG_DNS` on
+        // tunnel plaintext `t.dns` until live `:6056` probing confirms Remote DoH is ready
+        // (eliminates cold-boot / domain-preset SERVFAIL blackholes).
+        let spawned_remote_doh = dns_doh::sync_wg_remote_quiet(Some(&t.dns)).unwrap_or(false);
+        let use_remote_doh = spawned_remote_doh && dns_doh::wg_remote_redirect_ready();
+        let res = egress_script(&policy_for(s, use_remote_doh, effective_mtu));
         if res.is_ok() {
             set_remote_dns_state(use_remote_doh);
         } else {
             REMOTE_DNS_STATE.store(REMOTE_DNS_UNKNOWN, Ordering::Release);
-            if use_remote_doh {
+            if spawned_remote_doh {
                 let _ = dns_doh::sync_wg_remote_quiet(None);
             }
         }
@@ -691,19 +738,33 @@ fn response_inner(s: &Settings, in_transition: bool) -> Value {
             Some("Tunnel policy is incomplete; automatic recovery is pending".into())
         }
     });
+    let last_live_boot = LAST_LIVE_BOOT_SECS.load(Ordering::Acquire);
+    let now_boot = crate::clock_sync::boot_seconds();
+    let monotonic_connected =
+        last_live_boot > 0 && now_boot.saturating_sub(last_live_boot) < CONNECTED_HANDSHAKE_SECS;
     let connected = s.enabled
         && healthy
         && interface
         && handshake > 0
-        && now >= handshake
-        && (now - handshake) < STALE_HANDSHAKE_SECS;
+        && ((now >= handshake && (now - handshake) < CONNECTED_HANDSHAKE_SECS)
+            || monotonic_connected);
+    let display_handshake = if handshake > now && monotonic_connected {
+        now.saturating_sub(now_boot.saturating_sub(last_live_boot))
+    } else {
+        handshake
+    };
+    let effective_mtu = if interface {
+        crate::egress::iface_mtu(IFACE)
+    } else {
+        None
+    };
     json!({"profiles":profile_status(s),"active_profile":s.active_profile,"max_profiles":MAX_PROFILES,"revision":s.revision,"enabled":s.enabled,"mode":s.mode,"macs":s.macs,"has_config":s.tunnel.is_some(),
         "kernel_supported":Path::new("/sys/module/wireguard").exists(),"tools_installed":Path::new(WG).exists(),
         "interface_up":interface,"connected":connected,
-        "latest_handshake":handshake,"rx_bytes":fields.get(1).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0),
+        "latest_handshake":display_handshake,"rx_bytes":fields.get(1).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0),
         "tx_bytes":fields.get(2).and_then(|v|v.parse::<u64>().ok()).unwrap_or(0),"error":error,
         "endpoint":s.tunnel.as_ref().map(|t|t.endpoint.as_str()),"address":s.tunnel.as_ref().map(|t|t.address.as_str()),
-        "dns":s.tunnel.as_ref().map(|t|t.dns.as_str()),"mtu":s.tunnel.as_ref().map(|t|t.mtu),"ipv6_policy":"blocked_for_tunnel_devices",
+        "dns":s.tunnel.as_ref().map(|t|t.dns.as_str()),"mtu":s.tunnel.as_ref().map(|t|t.mtu),"effective_mtu":effective_mtu,"ipv6_policy":"blocked_for_tunnel_devices",
         "clash_enabled":clash::stored_enabled()})
 }
 fn response(s: &Settings) -> Value {
@@ -918,6 +979,12 @@ fn set_remote_dns_state(use_remote_doh: bool) {
     );
 }
 
+/// True when `OUWG_DNS` currently redirects marked clients to SmartDNS `:6054` rather than
+/// fail-open tunnel plaintext DNS (`t.dns`).
+pub(crate) fn remote_doh_redirect_active() -> bool {
+    REMOTE_DNS_STATE.load(Ordering::Acquire) == REMOTE_DNS_REDIRECT
+}
+
 fn rule_10420_armed() -> bool {
     run("ip", &["-4", "rule", "show"]).is_ok_and(|out| {
         out.lines().any(|l| {
@@ -937,20 +1004,38 @@ fn ouwg_dns_has_remote_redirect() -> bool {
     set_remote_dns_state(has);
     has
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteDohOutcome {
+    /// Skipped because another transition or WireGuard operation currently holds the lock.
+    Busy,
+    /// Reconcile completed; `restarted` is true only when `:6054` was actually force-restarted.
+    Applied { restarted: bool },
+}
+
 /// Atomically reconciles WireGuard Remote SmartDNS (`:6054`) and `OUWG_DNS` while holding
 /// `transition::try_lock()` -> `LOCK`, eliminating the TOCTOU window between arming inspection
 /// and `:6054` respawn, and always wrapping firewall swaps in `OUWG_HOLD`/`release`.
-pub(crate) fn reconcile_remote_doh(want_remote: bool, allow_respawn: bool) -> Result<(), String> {
+///
+/// `want_process` controls whether `:6054` should be running; `want_redirect` controls whether
+/// `OUWG_DNS` redirects LAN DNS to `:6054` (`true`) or fails open to tunnel plaintext DNS
+/// (`false`, still 100% inside `ou-wg0`). When `force_restart` is true and `!want_redirect`,
+/// `OUWG_DNS` fails open FIRST and `:6054` is restarted afterwards with zero blackhole window.
+pub(crate) fn reconcile_remote_doh(
+    want_process: bool,
+    want_redirect: bool,
+    allow_respawn: bool,
+    force_restart: bool,
+) -> Result<RemoteDohOutcome, String> {
     let Some(_transition) = crate::transition::try_lock() else {
-        return Ok(());
+        return Ok(RemoteDohOutcome::Busy);
     };
     let Ok(_guard) = LOCK.try_lock() else {
-        return Ok(());
+        return Ok(RemoteDohOutcome::Busy);
     };
     let Ok(s) = load() else {
         REMOTE_DNS_STATE.store(REMOTE_DNS_UNKNOWN, Ordering::Release);
         let _ = dns_doh::sync_wg_remote_quiet(None);
-        return Ok(());
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
     };
     let live = s.enabled && iface_is_up() && s.tunnel.is_some();
     if !live {
@@ -958,49 +1043,101 @@ pub(crate) fn reconcile_remote_doh(want_remote: bool, allow_respawn: bool) -> Re
         if dns_doh::wg_remote_running() {
             let _ = dns_doh::sync_wg_remote_quiet(None);
         }
-        return Ok(());
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
     }
     let running = dns_doh::wg_remote_running();
     let cached_state = REMOTE_DNS_STATE.load(Ordering::Acquire);
-    // Steady-state zero-fork fast paths (WG's own 5 s health loop monitors rule 10420/chains).
-    if !want_remote && !running && cached_state == REMOTE_DNS_DIRECT {
-        return Ok(());
+    let desired_redirect = want_process && want_redirect;
+    // Steady-state zero-fork fast paths (WG's own supervisor monitors rule 10420/chains).
+    if !want_process && !running && cached_state == REMOTE_DNS_DIRECT {
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
     }
-    if want_remote && running && cached_state == REMOTE_DNS_REDIRECT {
-        return Ok(());
+    if want_process && running && !force_restart {
+        if desired_redirect && cached_state == REMOTE_DNS_REDIRECT {
+            return Ok(RemoteDohOutcome::Applied { restarted: false });
+        }
+        if !desired_redirect && cached_state == REMOTE_DNS_DIRECT {
+            return Ok(RemoteDohOutcome::Applied { restarted: false });
+        }
     }
     let armed = rule_10420_armed();
-    if !want_remote || !armed {
+    if !armed {
+        // Table 10420 is not armed: stop `:6054` BEFORE touching firewall chains so no
+        // marked bootstrap/upstream query can leak into WAN.
         if running || ouwg_dns_has_remote_redirect() {
             let _ = dns_doh::sync_wg_remote_quiet(None);
-            let _ = reapply_policy_locked_dns(&s, false);
+            let _ = reapply_policy_locked_dns(&s, false, false);
         }
-        return Ok(());
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
+    }
+    if !want_process {
+        // Switch `OUWG_DNS` off `:6054` FIRST, then stop `:6054` so LAN DNS never blackholes.
+        // Propagate detach failures instead of killing `:6054` while `OUWG_DNS` still targets it.
+        if cached_state != REMOTE_DNS_DIRECT || ouwg_dns_has_remote_redirect() {
+            reapply_policy_locked_dns(&s, false, false)?;
+        }
+        if running {
+            let _ = dns_doh::sync_wg_remote_quiet(None);
+        }
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
     }
     if running {
-        // `:6054` is running; ensure `OUWG_DNS` actually redirects to `:6054`.
-        if !ouwg_dns_has_remote_redirect() {
-            let _ = reapply_policy_locked_dns(&s, true);
+        if desired_redirect {
+            // `:6054` is running and verified healthy; ensure `OUWG_DNS` redirects to `:6054`.
+            if !ouwg_dns_has_remote_redirect() {
+                reapply_policy_locked_dns(&s, true, false)?;
+            } else {
+                set_remote_dns_state(true);
+            }
+            return Ok(RemoteDohOutcome::Applied { restarted: false });
         }
-        return Ok(());
+        // Fail-open to tunnel plaintext `t.dns` FIRST, then optionally force-restart wedged `:6054`.
+        if cached_state != REMOTE_DNS_DIRECT || ouwg_dns_has_remote_redirect() {
+            reapply_policy_locked_dns(&s, false, false)?;
+        }
+        let mut restarted = false;
+        if force_restart {
+            let t = s.tunnel.as_ref().unwrap();
+            restarted = dns_doh::restart_wg_remote_quiet(&t.dns)?;
+        }
+        return Ok(RemoteDohOutcome::Applied { restarted });
     }
     if !allow_respawn {
         // `:6054` is down while waiting on backoff: only touch firewall chains if `OUWG_DNS`
         // still points at `:6054` (zero-mutation no-op on subsequent backoff ticks).
         if cached_state != REMOTE_DNS_DIRECT && ouwg_dns_has_remote_redirect() {
-            let _ = reapply_policy_locked_dns(&s, false);
+            reapply_policy_locked_dns(&s, false, false)?;
         }
-        return Ok(());
+        return Ok(RemoteDohOutcome::Applied { restarted: false });
     }
-    reapply_policy_locked(&s)
+    if desired_redirect {
+        reapply_policy_locked_inner(&s, false)?;
+        Ok(RemoteDohOutcome::Applied { restarted: false })
+    } else {
+        if cached_state != REMOTE_DNS_DIRECT && ouwg_dns_has_remote_redirect() {
+            reapply_policy_locked_dns(&s, false, false)?;
+        }
+        egress_script(&EGRESS.arm_table_killswitch())?;
+        let t = s.tunnel.as_ref().unwrap();
+        dns_doh::sync_wg_remote_quiet(Some(&t.dns))?;
+        Ok(RemoteDohOutcome::Applied { restarted: false })
+    }
 }
 /// Replaces LAN-facing WireGuard firewall chains under `OUWG_HOLD`/`release` for an explicit
 /// `use_remote_doh` target without respawning `:6054`. Caller holds `transition::lock()` -> `LOCK`.
-fn reapply_policy_locked_dns(s: &Settings, use_remote_doh: bool) -> Result<(), String> {
+fn reapply_policy_locked_dns(
+    s: &Settings,
+    use_remote_doh: bool,
+    notify_dns: bool,
+) -> Result<(), String> {
     crate::tailscale::require_native_allowed()?;
     if !s.enabled || !iface_is_up() || s.tunnel.is_none() {
         return Ok(());
     }
+    let Some(t) = s.tunnel.as_ref() else {
+        return Ok(());
+    };
+    let tunnel_mtu = live_or_effective_mtu(t);
     egress_script(&EGRESS.arm_table_killswitch())?;
     let held = EGRESS.held();
     if let Err(e) = egress_script(&EGRESS.hold()) {
@@ -1009,22 +1146,31 @@ fn reapply_policy_locked_dns(s: &Settings, use_remote_doh: bool) -> Result<(), S
         }
         return Err(e);
     }
-    match egress_script(&(EGRESS.cleanup_firewall_only() + &policy_for(s, use_remote_doh))) {
+    match egress_script(
+        &(EGRESS.cleanup_firewall_only() + &policy_for(s, use_remote_doh, tunnel_mtu)),
+    ) {
         Ok(()) => {
             set_remote_dns_state(use_remote_doh);
             egress_script(&EGRESS.release())?;
-            dns_doh::wake();
+            if notify_dns {
+                dns_doh::wake();
+            }
             Ok(())
         }
         Err(err) => {
             REMOTE_DNS_STATE.store(REMOTE_DNS_UNKNOWN, Ordering::Release);
             if use_remote_doh {
                 let _ = dns_doh::sync_wg_remote_quiet(None);
-                if egress_script(&(EGRESS.cleanup_firewall_only() + &policy_for(s, false))).is_ok()
+                if egress_script(
+                    &(EGRESS.cleanup_firewall_only() + &policy_for(s, false, tunnel_mtu)),
+                )
+                .is_ok()
                 {
                     set_remote_dns_state(false);
                     let _ = egress_script(&EGRESS.release());
-                    dns_doh::wake();
+                    if notify_dns {
+                        dns_doh::wake();
+                    }
                     return Err(err);
                 }
             }
@@ -1039,6 +1185,9 @@ fn reapply_policy_locked_dns(s: &Settings, use_remote_doh: bool) -> Result<(), S
 /// DoH target in place without tearing down `ou-wg0` or invoking `wg setconf`.
 /// Caller holds `transition::lock()` then `LOCK`.
 fn reapply_policy_locked(s: &Settings) -> Result<(), String> {
+    reapply_policy_locked_inner(s, true)
+}
+fn reapply_policy_locked_inner(s: &Settings, notify_dns: bool) -> Result<(), String> {
     crate::tailscale::require_native_allowed()?;
     if !s.enabled || !iface_is_up() {
         let _ = dns_doh::sync_wg_remote_quiet(None);
@@ -1050,10 +1199,13 @@ fn reapply_policy_locked(s: &Settings) -> Result<(), String> {
     // Ensure table 10420 + IPv6 block + OUWG_NAT stay armed BEFORE spawning/updating :6054,
     // and only replace LAN firewall chains (never deleting ip rule 10420 or OUWG_NAT mid-reload).
     egress_script(&EGRESS.arm_table_killswitch())?;
-    let (use_remote_doh, sync_err) = match dns_doh::sync_wg_remote_quiet(Some(&t.dns)) {
+    let (spawned_remote_doh, sync_err) = match dns_doh::sync_wg_remote_quiet(Some(&t.dns)) {
         Ok(on) => (on, None),
         Err(e) => (false, Some(e)),
     };
+    // Keep `OUWG_DNS` on tunnel plaintext `t.dns` during policy repairs unless `:6056` has
+    // already verified Remote DoH is healthy and system clock is plausible.
+    let use_remote_doh = spawned_remote_doh && dns_doh::wg_remote_redirect_ready();
     let held = EGRESS.held();
     if let Err(e) = egress_script(&EGRESS.hold()) {
         if !held {
@@ -1061,13 +1213,18 @@ fn reapply_policy_locked(s: &Settings) -> Result<(), String> {
         }
         return Err(e);
     }
-    let res = egress_script(&(EGRESS.cleanup_firewall_only() + &policy_for(s, use_remote_doh)));
+    let tunnel_mtu = live_or_effective_mtu(t);
+    let res = egress_script(
+        &(EGRESS.cleanup_firewall_only() + &policy_for(s, use_remote_doh, tunnel_mtu)),
+    );
     match res {
         Ok(()) => {
             set_remote_dns_state(use_remote_doh);
             egress_script(&EGRESS.release())?;
-            dns_doh::wake();
-            if use_remote_doh {
+            if notify_dns {
+                dns_doh::wake();
+            }
+            if spawned_remote_doh {
                 dns_doh::warm_wg_remote_async();
             }
             match sync_err {
@@ -1081,13 +1238,18 @@ fn reapply_policy_locked(s: &Settings) -> Result<(), String> {
             // release the transition guard once a valid tunnel policy is back in place.
             if use_remote_doh {
                 let _ = dns_doh::sync_wg_remote_quiet(None);
-                if egress_script(&(EGRESS.cleanup_firewall_only() + &policy_for(s, false))).is_ok()
+                if egress_script(
+                    &(EGRESS.cleanup_firewall_only() + &policy_for(s, false, tunnel_mtu)),
+                )
+                .is_ok()
                 {
                     set_remote_dns_state(false);
                     let _ = egress_script(&EGRESS.release());
                 }
             }
-            dns_doh::wake();
+            if notify_dns {
+                dns_doh::wake();
+            }
             Err(err)
         }
     }
@@ -1175,8 +1337,18 @@ fn persist(s: &Settings) -> Result<(), String> {
 const CONFLICT: &str = "Clash is also on; WireGuard stays as is until one is turned off";
 const SUPERVISOR_TICK: Duration = Duration::from_secs(10);
 const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
-const STALE_HANDSHAKE_SECS: u64 = 180;
-const STALE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+/// UI `connected` window matches WireGuard's RFC `REJECT_AFTER_TIME` (180 s).
+const CONNECTED_HANDSHAKE_SECS: u64 = 180;
+const STALE_REFRESH_COOLDOWN: Duration = Duration::from_secs(45);
+
+/// Monotonic handshake-change timeout for a tunnel with `PersistentKeepalive > 0`.
+/// In Linux WireGuard, responder-initiated sessions do not rekey until `165–180 s`
+/// (`REJECT_AFTER_TIME`). Waiting `180 + min(keepalive, 30)` s (e.g. `205 s` for default
+/// `keepalive = 25`) avoids tearing down healthy responder tunnels while recovering dead
+/// CGNAT mappings reliably.
+fn stale_handshake_threshold(keepalive: u16) -> u64 {
+    CONNECTED_HANDSHAKE_SECS + u64::from(keepalive.min(30))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshReason {
@@ -1184,16 +1356,120 @@ enum RefreshReason {
     StaleHandshake,
 }
 
-/// Decides whether the supervisor should re-apply the peer endpoint via `wg set` to
-/// re-resolve DDNS hostnames and reset Linux WireGuard's cached egress route.
+/// Monotonic WireGuard liveness tracker immune to `CLOCK_REALTIME` NITZ `+28800 s` / `-28800 s`
+/// steps and live profile switches:
+/// - Resets `up_since` and RX/handshake baselines whenever `(public_key, endpoint)` changes.
+/// - Tracks monotonic `Instant` of `latest-handshakes` value changes and `rx_bytes` progress
+///   instead of subtracting wall-clock `SystemTime` from kernel `walltime_last_handshake`.
+#[derive(Clone, Debug)]
+struct TunnelLivenessTracker {
+    tunnel_id: Option<(String, String)>,
+    up_since: Instant,
+    last_handshake_raw: u64,
+    last_handshake_change: Instant,
+    last_rx_bytes: u64,
+    last_rx_advance: Instant,
+}
+
+impl TunnelLivenessTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            tunnel_id: None,
+            up_since: now,
+            last_handshake_raw: 0,
+            last_handshake_change: now,
+            last_rx_bytes: 0,
+            last_rx_advance: now,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.tunnel_id = None;
+        self.up_since = now;
+        self.last_handshake_raw = 0;
+        self.last_handshake_change = now;
+        self.last_rx_bytes = 0;
+        self.last_rx_advance = now;
+    }
+
+    fn handshake_is_fresh(handshake_raw: u64, now_wall: u64) -> bool {
+        handshake_raw > 0
+            && now_wall >= handshake_raw
+            && (now_wall - handshake_raw) < CONNECTED_HANDSHAKE_SECS
+    }
+
+    /// Observes the active tunnel's raw handshake timestamp and RX byte counter.
+    /// Returns `(reset_or_switched, live_progress)`:
+    /// - `reset_or_switched` is `true` on initial observation, `(public_key, endpoint)` change,
+    ///   or in-place interface recreation (`handshake_raw` dropped to 0 or `rx_bytes` decreased).
+    /// - `live_progress` is `true` only when a fresh handshake is present on switch/recreate OR
+    ///   monotonic handshake/RX progress occurred on an existing tunnel (never marks an inherited
+    ///   hours-old dead tunnel as `connected: true` after an agent restart).
+    fn observe(
+        &mut self,
+        public_key: &str,
+        endpoint: &str,
+        handshake_raw: u64,
+        rx_bytes: u64,
+        now: Instant,
+        now_wall: u64,
+    ) -> (bool, bool) {
+        let switched = self
+            .tunnel_id
+            .as_ref()
+            .is_none_or(|(pk, ep)| pk != public_key || ep != endpoint);
+        let recreated = !switched
+            && ((handshake_raw == 0 && self.last_handshake_raw > 0)
+                || rx_bytes < self.last_rx_bytes);
+        if switched || recreated {
+            self.tunnel_id = Some((public_key.to_string(), endpoint.to_string()));
+            self.up_since = now;
+            self.last_handshake_raw = handshake_raw;
+            self.last_handshake_change = now;
+            self.last_rx_bytes = rx_bytes;
+            self.last_rx_advance = now;
+            return (true, Self::handshake_is_fresh(handshake_raw, now_wall));
+        }
+        let mut live_progress = false;
+        if handshake_raw > 0 && handshake_raw != self.last_handshake_raw {
+            self.last_handshake_raw = handshake_raw;
+            self.last_handshake_change = now;
+            live_progress = true;
+        }
+        if rx_bytes > self.last_rx_bytes {
+            self.last_rx_bytes = rx_bytes;
+            self.last_rx_advance = now;
+            live_progress = true;
+        }
+        (false, live_progress)
+    }
+
+    fn is_stale(&self, keepalive: u16, now: Instant) -> bool {
+        if keepalive == 0 {
+            return false;
+        }
+        // If authenticated decrypted packets arrived recently, the tunnel is provably alive.
+        let rx_quiet_min = Duration::from_secs((u64::from(keepalive) + 20).max(45));
+        if self.last_rx_bytes > 0
+            && now.saturating_duration_since(self.last_rx_advance) < rx_quiet_min
+        {
+            return false;
+        }
+        if self.last_handshake_raw == 0 {
+            return now.saturating_duration_since(self.up_since) >= Duration::from_secs(45);
+        }
+        let handshake_timeout = Duration::from_secs(stale_handshake_threshold(keepalive));
+        now.saturating_duration_since(self.last_handshake_change) >= handshake_timeout
+    }
+}
+
+/// Decides whether the supervisor should refresh the peer endpoint and local UDP port.
 fn should_refresh_endpoint(
     keepalive: u16,
-    handshake_secs: u64,
-    now_secs: u64,
     has_route: bool,
     egress_changed: bool,
     stale_cooldown_ok: bool,
-    never_handshaked_stale: bool,
+    liveness_stale: bool,
 ) -> Option<RefreshReason> {
     if !has_route {
         return None;
@@ -1201,20 +1477,8 @@ fn should_refresh_endpoint(
     if egress_changed {
         return Some(RefreshReason::EgressChanged);
     }
-    if stale_cooldown_ok && keepalive > 0 {
-        // Trigger refresh on: (1) normal >180 s stale handshake, (2) backward clock jump
-        // where `handshake_secs` lies >60 s in the future relative to `now_secs`, or
-        // (3) tunnel up >= 45 s with `handshake == 0` (never handshaked).
-        let stale = if handshake_secs == 0 {
-            never_handshaked_stale
-        } else if handshake_secs > now_secs.saturating_add(60) {
-            true
-        } else {
-            now_secs.saturating_sub(handshake_secs) > STALE_HANDSHAKE_SECS
-        };
-        if stale {
-            return Some(RefreshReason::StaleHandshake);
-        }
+    if stale_cooldown_ok && keepalive > 0 && liveness_stale {
+        return Some(RefreshReason::StaleHandshake);
     }
     None
 }
@@ -1226,14 +1490,22 @@ fn latest_handshake_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn latest_rx_bytes() -> u64 {
+    run(WG, &["show", IFACE, "transfer"])
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 pub fn start() {
     std::thread::spawn(|| {
         let mut first = true;
         let mut egress_tracker = crate::egress::EgressChangeTracker::default();
         let mut pending_egress_refresh = false;
         let mut last_stale_refresh: Option<Instant> = None;
-        let mut iface_up_since: Option<Instant> = None;
+        let mut liveness = TunnelLivenessTracker::new(Instant::now());
         let mut seen_clock_step = CLOCK_STEP_EPOCH.load(Ordering::Acquire);
+        let mut seen_recreate_epoch = TUNNEL_RECREATE_EPOCH.load(Ordering::Acquire);
         loop {
             // Pre-resolve hostname endpoints unlocked BEFORE taking `transition::lock()` or
             // installing `OUWG_HOLD`, so a transient DNS outage when `ou-wg0` is absent or
@@ -1368,68 +1640,141 @@ pub fn start() {
                 first = false;
             }
 
-            // Unlocked: refresh peer endpoint on WAN/Wi-Fi egress transitions, clock steps,
-            // never-handshaked tunnels, or stale handshakes (`> 180 s` with keepalive).
+            // Unlocked: adjust MTU for active WAN and refresh peer endpoint/UDP port on
+            // WAN/Wi-Fi egress transitions or monotonic liveness stalls.
             if let Some(t) = active_tunnel {
-                let up_since = *iface_up_since.get_or_insert_with(Instant::now);
+                let now_mono = Instant::now();
+                let cur_recreate = TUNNEL_RECREATE_EPOCH.load(Ordering::Acquire);
+                if cur_recreate != seen_recreate_epoch {
+                    seen_recreate_epoch = cur_recreate;
+                    liveness.reset(now_mono);
+                }
+                let handshake = latest_handshake_secs();
+                let rx_bytes = latest_rx_bytes();
+                let now_wall = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let (switched, live_progress) = liveness.observe(
+                    &t.public_key,
+                    &t.endpoint,
+                    handshake,
+                    rx_bytes,
+                    now_mono,
+                    now_wall,
+                );
+                if switched {
+                    last_stale_refresh = None;
+                    pending_egress_refresh = false;
+                    LAST_LIVE_BOOT_SECS.store(0, Ordering::Release);
+                }
+                if live_progress {
+                    LAST_LIVE_BOOT_SECS
+                        .store(crate::clock_sync::boot_seconds().max(1), Ordering::Release);
+                }
                 let cur_clock_step = CLOCK_STEP_EPOCH.load(Ordering::Acquire);
                 if cur_clock_step != seen_clock_step {
                     seen_clock_step = cur_clock_step;
-                    pending_egress_refresh = true;
+                    // On cold boot (2025 -> 2026) when no handshake succeeded yet, re-nudge
+                    // the endpoint immediately; never disrupt an already-handshaked tunnel.
+                    if handshake == 0 {
+                        pending_egress_refresh = true;
+                    }
                 }
                 let route = crate::egress::default_ipv4_route();
                 let epoch = crate::egress::uplink_epoch();
-                let egress_changed = egress_tracker.observe(
-                    route.clone(),
-                    epoch,
-                    Instant::now(),
-                    Duration::from_secs(5),
-                );
+                let egress_changed =
+                    egress_tracker.observe(route.clone(), epoch, now_mono, Duration::from_secs(5));
                 if egress_changed {
                     pending_egress_refresh = true;
                 }
-                let has_route = route.is_some();
-                if has_route {
-                    let handshake = latest_handshake_secs();
-                    let now_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
+                if let Some(ref r) = route {
+                    // Keep `ou-wg0` MTU clamped below the active WAN interface MTU in place
+                    // (e.g. roaming `rmnet_data0` MTU 1280 -> `ou-wg0` MTU 1220, Wi-Fi relay
+                    // `ou-sta0` MTU 1500 -> configured MTU) so outer UDP never fragments.
+                    let wan_mtu = crate::egress::iface_mtu(&r.dev);
+                    let desired_mtu = effective_tunnel_mtu(t.mtu, wan_mtu);
+                    if crate::egress::iface_mtu(IFACE) != Some(desired_mtu) {
+                        let _transition = crate::transition::lock();
+                        let _guard = LOCK.lock().unwrap();
+                        let still_matches = load().ok().is_some_and(|cur| {
+                            cur.enabled
+                                && cur.tunnel.as_ref().is_some_and(|ct| {
+                                    ct.public_key == t.public_key && ct.mtu == t.mtu
+                                })
+                        }) && iface_is_up();
+                        if still_matches {
+                            match run(
+                                "ip",
+                                &["link", "set", "dev", IFACE, "mtu", &desired_mtu.to_string()],
+                            ) {
+                                Ok(_) => {
+                                    let _ = egress_script(&EGRESS.mss_update_script(desired_mtu));
+                                    eprintln!(
+                                        "[wireguard] adjusted {IFACE} MTU to {desired_mtu} (wan {} mtu {:?})",
+                                        r.dev, wan_mtu
+                                    );
+                                }
+                                Err(e) => eprintln!(
+                                    "[wireguard] failed to adjust {IFACE} MTU to {desired_mtu}: {e}"
+                                ),
+                            }
+                        }
+                    }
+
                     let stale_cooldown_ok =
                         last_stale_refresh.is_none_or(|at| at.elapsed() >= STALE_REFRESH_COOLDOWN);
-                    let never_handshaked_stale =
-                        handshake == 0 && up_since.elapsed() >= Duration::from_secs(45);
+                    let liveness_stale = liveness.is_stale(t.keepalive, now_mono);
                     if let Some(reason) = should_refresh_endpoint(
                         t.keepalive,
-                        handshake,
-                        now_secs,
                         true,
                         pending_egress_refresh,
                         stale_cooldown_ok,
-                        never_handshaked_stale,
+                        liveness_stale,
                     ) {
                         if let Ok(ip_port) =
                             resolve_endpoint_ipv4(&t.endpoint, ENDPOINT_RESOLVE_TIMEOUT)
                         {
-                            let _transition = crate::transition::lock();
-                            let _guard = LOCK.lock().unwrap();
-                            let still_matches = load().ok().is_some_and(|cur| {
-                                cur.enabled
-                                    && cur.tunnel.as_ref().is_some_and(|ct| {
-                                        ct.public_key == t.public_key && ct.endpoint == t.endpoint
-                                    })
-                            }) && iface_is_up();
-                            if still_matches
-                                && run(
-                                    WG,
-                                    &["set", IFACE, "peer", &t.public_key, "endpoint", &ip_port],
-                                )
-                                .is_ok()
+                            let mut refreshed = false;
                             {
-                                pending_egress_refresh = false;
-                                if reason == RefreshReason::StaleHandshake {
-                                    last_stale_refresh = Some(Instant::now());
+                                let _transition = crate::transition::lock();
+                                let _guard = LOCK.lock().unwrap();
+                                let still_matches = load().ok().is_some_and(|cur| {
+                                    cur.enabled
+                                        && cur.tunnel.as_ref().is_some_and(|ct| {
+                                            ct.public_key == t.public_key
+                                                && ct.endpoint == t.endpoint
+                                        })
+                                }) && iface_is_up();
+                                if still_matches {
+                                    // Rotate the local ephemeral UDP source port on BOTH egress
+                                    // transitions and stale handshakes: forces kernel
+                                    // `wg_socket_clear_peer_endpoint_src()` (`dst_cache_reset_now`
+                                    // even on static-IP peers) and allocates a fresh CGNAT 5-tuple.
+                                    let _ = run(WG, &["set", IFACE, "listen-port", "0"]);
+                                    if run(
+                                        WG,
+                                        &[
+                                            "set",
+                                            IFACE,
+                                            "peer",
+                                            &t.public_key,
+                                            "endpoint",
+                                            &ip_port,
+                                        ],
+                                    )
+                                    .is_ok()
+                                    {
+                                        refreshed = true;
+                                        pending_egress_refresh = false;
+                                        if reason == RefreshReason::StaleHandshake {
+                                            last_stale_refresh = Some(Instant::now());
+                                        }
+                                    }
                                 }
+                            }
+                            if refreshed {
+                                dns_doh::notify_wg_refresh();
                             }
                         } else if reason == RefreshReason::StaleHandshake {
                             last_stale_refresh = Some(Instant::now());
@@ -1437,10 +1782,12 @@ pub fn start() {
                     }
                 }
             } else {
+                seen_recreate_epoch = TUNNEL_RECREATE_EPOCH.load(Ordering::Acquire);
                 egress_tracker = crate::egress::EgressChangeTracker::default();
                 pending_egress_refresh = false;
                 last_stale_refresh = None;
-                iface_up_since = None;
+                liveness.reset(Instant::now());
+                LAST_LIVE_BOOT_SECS.store(0, Ordering::Release);
             }
             std::thread::sleep(SUPERVISOR_TICK);
         }
@@ -1717,9 +2064,11 @@ mod tests {
                 p.join("repair-doh.sh"),
                 EGRESS.arm_table_killswitch()
                     + &EGRESS.cleanup_firewall_only()
-                    + &policy_for(&s, true),
+                    + &policy_for(&s, true, 1280),
             )
             .unwrap();
+            fs::write(p.join("mss-1220.sh"), EGRESS.mss_update_script(1220)).unwrap();
+            fs::write(p.join("mss-1280.sh"), EGRESS.mss_update_script(1280)).unwrap();
             fs::write(p.join("hold.sh"), EGRESS.hold()).unwrap();
             fs::write(p.join("release.sh"), EGRESS.release()).unwrap();
             fs::write(p.join("health.sh"), EGRESS.health_check()).unwrap();
@@ -1755,14 +2104,15 @@ mod tests {
             tunnel: Some(parse(&sample()).unwrap()),
             ..Default::default()
         };
-        let plain = policy_for(&s, false);
+        let plain = policy_for(&s, false, 1280);
         assert!(plain.contains("DNAT --to-destination 1.1.1.1"));
         assert!(!plain.contains("REDIRECT --to-ports 6054"));
 
-        let doh = policy_for(&s, true);
+        let doh = policy_for(&s, true, 1220);
         assert!(doh.contains("REDIRECT --to-ports 6054"));
         assert!(!doh.contains("DNAT --to-destination 1.1.1.1"));
         assert!(doh.contains("--dport 6054 -j ACCEPT"));
+        assert!(doh.contains("--set-mss 1180"));
     }
     #[test]
     fn endpoint_helpers_and_refresh_decisions_handle_flaky_links() {
@@ -1783,46 +2133,103 @@ mod tests {
         assert!(!overridden.contains("vpn.example.com"));
 
         // No default route -> never refresh.
+        assert_eq!(should_refresh_endpoint(25, false, true, true, true), None);
+        // Egress switch with route -> refresh immediately even when liveness is healthy.
         assert_eq!(
-            should_refresh_endpoint(25, 100, 500, false, true, true, false),
-            None
-        );
-        // Egress switch with route -> refresh immediately even when handshake is fresh.
-        assert_eq!(
-            should_refresh_endpoint(25, 490, 500, true, true, false, false),
+            should_refresh_endpoint(25, true, true, false, false),
             Some(RefreshReason::EgressChanged)
         );
-        // Stale handshake (> 180 s) with keepalive enabled & cooldown elapsed -> refresh.
+        // Stale liveness with keepalive & cooldown elapsed -> refresh; respects cooldown and keepalive=0.
         assert_eq!(
-            should_refresh_endpoint(25, 100, 500, true, false, true, false),
+            should_refresh_endpoint(25, true, false, true, true),
             Some(RefreshReason::StaleHandshake)
         );
-        // Respects cooldown, idle keepalive == 0, and fresh handshakes.
+        assert_eq!(should_refresh_endpoint(25, true, false, false, true), None);
+        assert_eq!(should_refresh_endpoint(0, true, false, true, true), None);
+        assert_eq!(should_refresh_endpoint(25, true, false, true, false), None);
+
+        // Monotonic liveness tracker: immune to responder 165–180 s rekey, NITZ +28800 s / -28800 s
+        // wall-clock steps, live RX traffic, and live profile switches.
+        assert_eq!(stale_handshake_threshold(15), 195);
+        assert_eq!(stale_handshake_threshold(25), 205);
+        assert_eq!(stale_handshake_threshold(60), 210);
+
+        let t0 = Instant::now();
+        let wall0 = 1_800_000_000u64;
+        let mut tr = TunnelLivenessTracker::new(t0);
+        // Inherited dead tunnel after agent restart (2 h old handshake, non-zero static RX)
+        // must NOT report live_progress (prevents 180 s false `connected: true`).
         assert_eq!(
-            should_refresh_endpoint(25, 100, 500, true, false, false, false),
-            None
+            tr.observe("pk-dead", "ep-dead:51820", wall0 - 7200, 4096, t0, wall0),
+            (true, false)
         );
+        // Inherited genuinely fresh tunnel reports live_progress on first observation.
         assert_eq!(
-            should_refresh_endpoint(0, 100, 500, true, false, true, false),
-            None
+            tr.observe("pk-fresh", "ep-fresh:51820", wall0 - 20, 1024, t0, wall0),
+            (true, true)
         );
+
+        // Initial handshake == 0 stays quiet before 45 s grace period, then becomes stale.
         assert_eq!(
-            should_refresh_endpoint(25, 400, 500, true, false, true, false),
-            None
+            tr.observe("pk1", "ep1:51820", 0, 0, t0, wall0),
+            (true, false)
         );
-        // Initial `handshake == 0` stays quiet before grace period, refreshes once stale.
+        assert!(!tr.is_stale(25, t0 + Duration::from_secs(44)));
+        assert!(tr.is_stale(25, t0 + Duration::from_secs(45)));
+
+        // Switching to Profile 2 resets `up_since` cleanly so it gets a fresh 45 s grace window.
+        let t1 = t0 + Duration::from_secs(50);
         assert_eq!(
-            should_refresh_endpoint(25, 0, 500, true, false, true, false),
-            None
+            tr.observe("pk2", "ep2:51820", 0, 0, t1, wall0 + 50),
+            (true, false)
         );
+        assert!(!tr.is_stale(25, t1 + Duration::from_secs(10)));
+
+        // Handshake stamped +28800 s in future by NITZ: monotonic clock does NOT false-trigger!
+        let t2 = t1 + Duration::from_secs(15);
         assert_eq!(
-            should_refresh_endpoint(25, 0, 500, true, false, true, true),
-            Some(RefreshReason::StaleHandshake)
+            tr.observe("pk2", "ep2:51820", wall0 + 28_865, 1024, t2, wall0 + 65),
+            (false, true)
         );
-        // Backward clock jump (`handshake` far in the future) triggers stale refresh.
+        // Responder-initiated session at 180 s still not stale (< 205 s for keepalive=25).
+        assert!(!tr.is_stale(25, t2 + Duration::from_secs(180)));
+        // Active RX progress keeps tunnel healthy even past 205 s without handshake change.
+        let t3 = t2 + Duration::from_secs(200);
         assert_eq!(
-            should_refresh_endpoint(25, 29300, 500, true, false, true, false),
-            Some(RefreshReason::StaleHandshake)
+            tr.observe("pk2", "ep2:51820", wall0 + 28_865, 4096, t3, wall0 + 265),
+            (false, true)
         );
+        assert!(!tr.is_stale(25, t3 + Duration::from_secs(30)));
+        // Once RX stops for >= 45 s AND handshake value hasn't changed for >= 205 s -> stale.
+        assert!(tr.is_stale(25, t3 + Duration::from_secs(50)));
+
+        // Same-profile recreate (`OFF -> ON` within one supervisor tick, keeping pk2/ep2):
+        // handshake dropping back to 0 resets `up_since` and grants a fresh 45 s grace window.
+        let t4 = t3 + Duration::from_secs(60);
+        assert_eq!(
+            tr.observe("pk2", "ep2:51820", 0, 0, t4, wall0 + 325),
+            (true, false)
+        );
+        assert!(!tr.is_stale(25, t4 + Duration::from_secs(10)));
+        assert!(tr.is_stale(25, t4 + Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn dynamic_wan_mtu_prevents_roaming_cellular_udp_fragmentation() {
+        // Unknown or standard 1500-MTU WAN preserves configured MTU.
+        assert_eq!(effective_tunnel_mtu(1280, None), 1280);
+        assert_eq!(effective_tunnel_mtu(1280, Some(1500)), 1280);
+        assert_eq!(effective_tunnel_mtu(1420, Some(1500)), 1420);
+        // Roaming cellular WAN with MTU 1280 clamps ou-wg0 to 1220 (1220 + 60 B = 1280 B).
+        assert_eq!(effective_tunnel_mtu(1280, Some(1280)), 1220);
+        assert_eq!(effective_tunnel_mtu(1420, Some(1280)), 1220);
+        assert_eq!(effective_tunnel_mtu(1420, Some(1400)), 1340);
+        assert_eq!(effective_tunnel_mtu(1280, Some(1260)), 1200);
+        // Extreme low WAN MTU respects MIN_EFFECTIVE_MTU floor (1180).
+        assert_eq!(effective_tunnel_mtu(1280, Some(1200)), 1180);
+        // Explicit low-MTU profiles (1200..=1420) are accepted; out-of-range rejected.
+        assert!(parse(&sample().replace("DNS=1.1.1.1\n", "DNS=1.1.1.1\nMTU=1220\n")).is_ok());
+        assert!(parse(&sample().replace("DNS=1.1.1.1\n", "DNS=1.1.1.1\nMTU=1199\n")).is_err());
+        assert!(parse(&sample().replace("DNS=1.1.1.1\n", "DNS=1.1.1.1\nMTU=1421\n")).is_err());
     }
 }

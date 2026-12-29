@@ -709,6 +709,8 @@ pub fn doh_record(v: &Value) -> String {
     let remote = v["wg_remote_active"] == true || v["wireguard_remote_doh"] == true;
     let healthy = v["local_healthy"] == true
         || v["local_active"] == true
+        || v["wg_remote_active"] == true
+        || v["wg_remote_healthy"] == true
         || v["clash_managed_active"] == true;
     format!(
         "d\t{}\t{}\t{}\n",

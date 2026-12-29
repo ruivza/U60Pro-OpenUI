@@ -3,6 +3,7 @@
 //! policies never change main routes, stock firewall chains, init.d, or UCI.
 use crate::{process::BoundedCommand, storage, util::MutexExt};
 use std::{
+    fs,
     path::Path,
     process::Command,
     sync::{
@@ -73,6 +74,32 @@ pub fn default_ipv4_route() -> Option<EgressRoute> {
 
 pub fn has_default_ipv4_route() -> bool {
     default_ipv4_route().is_some()
+}
+
+/// Reads the current MTU of a Linux network interface from `/sys/class/net/<dev>/mtu`.
+/// Returns `None` if the interface name is unsafe, missing, unreadable, or below RFC 791 IPv4 minimum (576).
+/// Interfaces with MTU > 65535 (such as Linux `lo` at 65536) saturate cleanly to `u16::MAX`.
+pub fn iface_mtu(dev: &str) -> Option<u16> {
+    if dev.is_empty()
+        || dev.starts_with('.')
+        || dev.contains("..")
+        || !dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    fs::read_to_string(format!("/sys/class/net/{dev}/mtu"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| m >= 576)
+        .map(|m| m.min(u32::from(u16::MAX)) as u16)
+}
+
+/// Reads the active unmarked IPv4 WAN interface's MTU via `default_ipv4_route()`.
+pub fn default_ipv4_wan_mtu() -> Option<u16> {
+    let route = default_ipv4_route()?;
+    iface_mtu(&route.dev)
 }
 
 /// Tracks changes in WAN egress route / uplink epoch with cooldown coalescing, including
@@ -323,13 +350,59 @@ done
         }
         out
     }
-    /// `mode` is `all` (macs are exclusions) or `selected`; `dns` is the IPv4 resolver that
-    /// marked clients' port-53 traffic is redirected to. Inputs must already be validated.
-    pub fn policy(&self, mode: &str, macs: &[String], dns: &str) -> String {
-        self.policy_with_dns(mode, macs, DnsTarget::Dnat(dns))
+    /// Combines this backend's dedicated tunnel fwmark bit with stock B31's `0x100`
+    /// (`mark_not_accel`) bit so Qualcomm IPA/SFE hardware offload never bypasses
+    /// `mangle PREROUTING` for tunnel-routed UDP/443 (QUIC), WebRTC, or push flows.
+    fn mark_with_no_accel(&self) -> String {
+        let base = u32::from_str_radix(self.mark.trim_start_matches("0x"), 16).unwrap_or(0);
+        format!("0x{:x}", base | 0x100)
     }
-    /// Like `policy`, allowing either a tunnel-routed DNAT IPv4 target or a local `REDIRECT` port.
-    pub fn policy_with_dns(&self, mode: &str, macs: &[String], dns: DnsTarget<'_>) -> String {
+    fn mss_rules(&self, tunnel_mtu: Option<u16>) -> String {
+        let (p, iface) = (self.prefix, self.iface);
+        // Outbound SYN (`-o {iface}`) already has `dst_mtu == iface`.
+        // Inbound SYN,ACK (`-i {iface}`): Linux `xt_TCPMSS` `tcpmss_reverse_mtu()` zeros
+        // `flowi4_mark`, so `--clamp-mss-to-pmtu` looks up `table main` (WAN MTU 1280/1500)
+        // instead of our fwmark routing table. Explicitly clamp inbound MSS to `tunnel_mtu - 40`
+        // (guarded by `-m tcpmss --mss (mss+1):65535` when available so smaller server MSS values
+        // are never raised).
+        let mut out = format!(
+            "iptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"
+        );
+        if let Some(mtu) = tunnel_mtu.filter(|&m| m >= 576) {
+            let mss = mtu.saturating_sub(40);
+            let mss_gt = mss.saturating_add(1);
+            out.push_str(&format!(
+                "iptables -w 2 -t mangle -A {p}_MSS -i {iface} -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss {mss_gt}:65535 -j TCPMSS --set-mss {mss} 2>/dev/null || \
+                 iptables -w 2 -t mangle -A {p}_MSS -i {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {mss}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "iptables -w 2 -t mangle -A {p}_MSS -i {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"
+            ));
+        }
+        out
+    }
+    /// Replaces only `{prefix}_MSS` in place after an active tunnel MTU adjustment.
+    pub fn mss_update_script(&self, tunnel_mtu: u16) -> String {
+        let p = self.prefix;
+        format!(
+            "set -eu\n\
+             iptables -w 2 -t mangle -N {p}_MSS 2>/dev/null || iptables -w 2 -t mangle -F {p}_MSS\n\
+             {}\
+             iptables -w 2 -t mangle -C FORWARD -j {p}_MSS 2>/dev/null || iptables -w 2 -t mangle -I FORWARD 1 -j {p}_MSS\n",
+            self.mss_rules(Some(tunnel_mtu))
+        )
+    }
+    /// `mode` is `all` (macs are exclusions) or `selected`; `dns` is either a tunnel-routed DNAT
+    /// IPv4 target or a local `REDIRECT` port. Pass `tunnel_mtu` for exact inbound `SYN,ACK` MSS
+    /// clamping. Inputs must already be validated.
+    pub fn policy_with_dns_mtu(
+        &self,
+        mode: &str,
+        macs: &[String],
+        dns: DnsTarget<'_>,
+        tunnel_mtu: Option<u16>,
+    ) -> String {
         let (p, mark, table, iface) = (self.prefix, self.mark, self.table, self.iface);
         let mut out = String::from("set -eu\n");
         // Create unreachable fallback first: marked packets must never fall through to WAN.
@@ -365,13 +438,14 @@ done
         ));
         // Keep router/LAN and broadcast discovery local. Actual connected subnet is discovered, never hardcoded.
         out.push_str(&format!("for net in $(ip -o -4 route show dev br-lan scope link | awk '{{print $1}}'); do\niptables -w 2 -t mangle -A {p}_MARK -d \"$net\" -p tcp ! --dport 53 -j RETURN\niptables -w 2 -t mangle -A {p}_MARK -d \"$net\" -p udp ! --dport 53 -j RETURN\niptables -w 2 -t mangle -A {p}_MARK -d \"$net\" -p icmp -j RETURN\ndone\niptables -w 2 -t mangle -A {p}_MARK -d 224.0.0.0/4 -j RETURN\niptables -w 2 -t mangle -A {p}_MARK -d 255.255.255.255/32 -j RETURN\n"));
+        let mark_no_accel = self.mark_with_no_accel();
         out.push_str(&self.selection(
             mode,
             macs,
             "iptables",
             "mangle",
             &format!("{p}_MARK"),
-            &format!("MARK --set-xmark {mark}/{mark}"),
+            &format!("MARK --set-xmark {mark_no_accel}/{mark_no_accel}"),
         ));
         for proto in ["udp", "tcp"] {
             match dns {
@@ -389,7 +463,14 @@ done
         } else {
             format!("iptables -w 2 -A {p}_FWD -i {iface} -j DROP\n")
         };
-        out.push_str(&format!("iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n{inbound_fwd_drop}iptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\niptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\niptables -w 2 -t mangle -A {p}_MSS -o {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\niptables -w 2 -t mangle -A {p}_MSS -i {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n"));
+        out.push_str(&format!(
+            "iptables -w 2 -A {p}_FWD -i {iface} -o br-lan -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n\
+             {inbound_fwd_drop}\
+             iptables -w 2 -A {p}_FWD -i br-lan -o {iface} -m mark --mark {mark}/{mark} -j ACCEPT\n\
+             iptables -w 2 -A {p}_FWD -i br-lan -o {TAILNET} -m mark --mark {mark}/{mark} -j ACCEPT\n\
+             iptables -w 2 -A {p}_FWD -i br-lan -m mark --mark {mark}/{mark} ! -o br-lan -j REJECT\n"
+        ));
+        out.push_str(&self.mss_rules(tunnel_mtu));
         // Mark-independent MAC kill-switch: if a stock mangle rule wipes our fwmark (e.g. B31
         // re-appending `mark_not_accel` after `{p}_MARK`) or short-circuits PREROUTING with
         // ACCEPT, selected LAN clients still fail closed instead of leaking out WAN.
@@ -672,7 +753,8 @@ mod tests {
 
     #[test]
     fn policy_appends_mangle_mark_at_end_of_prerouting() {
-        let script = SAMPLE.policy_with_dns("all", &[], DnsTarget::RedirectPort(6054));
+        let script =
+            SAMPLE.policy_with_dns_mtu("all", &[], DnsTarget::RedirectPort(6054), Some(1220));
         assert!(
             script.contains("iptables -w 2 -t mangle -A PREROUTING -j OUWG_MARK\n"),
             "mangle PREROUTING hook must be appended after stock mark writers"
@@ -747,10 +829,11 @@ mod tests {
 
     #[test]
     fn policy_includes_mark_independent_mac_killswitch_and_dns4_guard() {
-        let all_script = SAMPLE.policy_with_dns(
+        let all_script = SAMPLE.policy_with_dns_mtu(
             "all",
             &["aa:bb:cc:dd:ee:ff".into()],
             DnsTarget::RedirectPort(6054),
+            Some(1220),
         );
         assert!(all_script.contains("iptables -w 2 -A OUWG_FWD -o ou-wg0 -j RETURN"));
         assert!(all_script.contains(
@@ -764,10 +847,11 @@ mod tests {
         assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p udp --dport 6053 -j REJECT"));
         assert!(all_script.contains("iptables -w 2 -A OUWG_DNS4 -p tcp --dport 6053 -j REJECT"));
 
-        let sel_script = SAMPLE.policy_with_dns(
+        let sel_script = SAMPLE.policy_with_dns_mtu(
             "selected",
             &["aa:bb:cc:dd:ee:ff".into()],
             DnsTarget::Dnat("10.0.0.1"),
+            Some(1220),
         );
         assert!(sel_script.contains(
             "iptables -w 2 -t filter -A OUWG_FWD -m mac --mac-source aa:bb:cc:dd:ee:ff -j REJECT"
@@ -881,5 +965,49 @@ mod tests {
         let clash_health = crate::clash::EGRESS.health_check();
         assert!(!clash_health.contains("OUCL_NAT"));
         assert!(clash_health.contains("OUCL_V6OUT"));
+    }
+
+    #[test]
+    fn iface_mtu_rejects_unsafe_names_and_reads_loopback() {
+        assert_eq!(iface_mtu(""), None);
+        assert_eq!(iface_mtu("."), None);
+        assert_eq!(iface_mtu(".."), None);
+        assert_eq!(iface_mtu("../eth0"), None);
+        assert_eq!(iface_mtu("eth0;id"), None);
+        assert_eq!(iface_mtu("nonexistent_ou_test_if0"), None);
+        if Path::new("/sys/class/net/lo/mtu").is_file() {
+            assert!(iface_mtu("lo").is_some_and(|m| m >= 1500));
+        }
+    }
+
+    #[test]
+    fn policy_sets_ipa_bypass_bit_and_clamps_inbound_tcpmss_to_tunnel_mtu() {
+        let wg = crate::wireguard::EGRESS.policy_with_dns_mtu(
+            "all",
+            &[],
+            DnsTarget::Dnat("1.1.1.1"),
+            Some(1220),
+        );
+        assert!(wg.contains("-A OUWG_MARK -j MARK --set-xmark 0x40000100/0x40000100"));
+        assert!(wg.contains(
+            "-A OUWG_MSS -o ou-wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"
+        ));
+        assert!(wg.contains(
+            "-A OUWG_MSS -i ou-wg0 -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1181:65535 -j TCPMSS --set-mss 1180"
+        ));
+
+        let mss_upd = crate::wireguard::EGRESS.mss_update_script(1220);
+        assert!(mss_upd.contains("iptables -w 2 -t mangle -F OUWG_MSS"));
+        assert!(mss_upd.contains("--set-mss 1180"));
+
+        let clash = crate::clash::EGRESS.policy_with_dns_mtu(
+            "selected",
+            &["02:11:22:33:44:55".into()],
+            DnsTarget::Dnat("198.19.0.53"),
+            Some(1200),
+        );
+        assert!(clash
+            .contains("--mac-source 02:11:22:33:44:55 -j MARK --set-xmark 0x20000100/0x20000100"));
+        assert!(clash.contains("--mss 1161:65535 -j TCPMSS --set-mss 1160"));
     }
 }

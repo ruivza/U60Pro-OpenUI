@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Mutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -726,6 +726,7 @@ fn options<'a>(
     has_geosite: bool,
     lan_dns: Option<&'a str>,
     tailscale_dns: Option<&'a str>,
+    tun_mtu: u16,
 ) -> Options<'a> {
     Options {
         proxy_mode: &s.proxy_mode,
@@ -734,6 +735,7 @@ fn options<'a>(
         dns_mode: &s.dns_mode,
         iface: IFACE,
         controller: SOCKET,
+        tun_mtu,
         managed_dns: managed.map(|m| ManagedDns {
             local_servers: &m.local_servers,
             remote_servers: &m.remote_servers,
@@ -784,9 +786,21 @@ fn rejection(output: &str) -> String {
 /// Clash DNS is active, so the supervisor recomposes automatically on `br-lan` IP or
 /// Tailscale MagicDNS route changes.
 static COMPOSED_PRIVATE_DNS: Mutex<Option<(Option<String>, bool)>> = Mutex::new(None);
+/// Last TUN MTU written into `PROFILE`, so the supervisor hot-reloads when switching between
+/// standard 1500-MTU links and low-MTU roaming cellular links (e.g. `rmnet_data0` MTU 1280).
+static COMPOSED_TUN_MTU: AtomicU16 = AtomicU16::new(clash_config::DEFAULT_TUN_MTU);
 
 fn current_private_dns_env() -> (Option<String>, bool) {
     (dns_doh::lan_ip(), dns_doh::tailscale_magicdns_routed())
+}
+
+fn current_tun_mtu() -> u16 {
+    clash_config::effective_tun_mtu(crate::egress::default_ipv4_wan_mtu())
+}
+
+struct ComposedEnv {
+    private_dns: Option<(Option<String>, bool)>,
+    tun_mtu: u16,
 }
 
 /// Composes `map` with the settings' options into `candidate` and checks it with
@@ -799,7 +813,15 @@ fn test_composed(
     s: &Settings,
 ) -> Result<(), String> {
     let env = dns_doh::clash_managed().then(current_private_dns_env);
-    test_composed_with_env(core, home, candidate, map, s, env.as_ref())
+    test_composed_with_env(
+        core,
+        home,
+        candidate,
+        map,
+        s,
+        env.as_ref(),
+        current_tun_mtu(),
+    )
 }
 
 fn test_composed_with_env(
@@ -809,6 +831,7 @@ fn test_composed_with_env(
     map: &Mapping,
     s: &Settings,
     env: Option<&(Option<String>, bool)>,
+    tun_mtu: u16,
 ) -> Result<(), String> {
     let managed = dns_doh::managed_clash_dns();
     let has_geosite =
@@ -823,7 +846,14 @@ fn test_composed_with_env(
         candidate,
         clash_config::compose(
             map,
-            &options(s, managed.as_ref(), has_geosite, lan_dns, tailscale_dns),
+            &options(
+                s,
+                managed.as_ref(),
+                has_geosite,
+                lan_dns,
+                tailscale_dns,
+                tun_mtu,
+            ),
         )
         .as_bytes(),
     )
@@ -841,22 +871,24 @@ fn active_text(s: &Settings) -> Result<String, String> {
 pub(crate) fn active_source() -> Result<Mapping, String> {
     clash_config::parse(&active_text(&load()?)?)
 }
-fn commit_composed_private_dns(env: Option<(Option<String>, bool)>) {
+fn commit_composed_private_dns(env: ComposedEnv) {
     *COMPOSED_PRIVATE_DNS
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = env;
+        .unwrap_or_else(|e| e.into_inner()) = env.private_dns;
+    COMPOSED_TUN_MTU.store(env.tun_mtu, Ordering::Release);
 }
 
 /// Composes the running profile from the active subscription and checks it. With a
 /// Cloudflare address picked, its rewrite goes in first; a profile the core refuses with
 /// it is written without it, so the optimization can never keep Clash down.
-/// Returns the managed private-DNS snapshot written into `PROFILE` so callers record it
-/// ONLY after `mihomo` has actually started or reloaded the new file.
-fn write_profile(s: &Settings) -> Result<Option<(Option<String>, bool)>, String> {
+/// Returns the managed private-DNS + TUN MTU snapshot written into `PROFILE` so callers
+/// record it ONLY after `mihomo` has actually started or reloaded the new file.
+fn write_profile(s: &Settings) -> Result<ComposedEnv, String> {
     let text = active_text(s)?;
     let mut map = clash_config::parse(&text)?;
     let candidate = Path::new(HOME).join(".config.candidate.yaml");
-    let env = dns_doh::clash_managed().then(current_private_dns_env);
+    let private_dns = dns_doh::clash_managed().then(current_private_dns_env);
+    let tun_mtu = current_tun_mtu();
     if clash_cfopt::rewrite(&mut map) {
         match test_composed_with_env(
             Path::new(MIHOMO),
@@ -864,12 +896,16 @@ fn write_profile(s: &Settings) -> Result<Option<(Option<String>, bool)>, String>
             &candidate,
             &map,
             s,
-            env.as_ref(),
+            private_dns.as_ref(),
+            tun_mtu,
         ) {
             Ok(()) => {
                 fs::rename(&candidate, PROFILE)
                     .map_err(|_| "Cannot install Clash profile".to_string())?;
-                return Ok(env);
+                return Ok(ComposedEnv {
+                    private_dns,
+                    tun_mtu,
+                });
             }
             Err(e) => {
                 clash_cfopt::rejected(&e);
@@ -883,13 +919,41 @@ fn write_profile(s: &Settings) -> Result<Option<(Option<String>, bool)>, String>
         &candidate,
         &map,
         s,
-        env.as_ref(),
+        private_dns.as_ref(),
+        tun_mtu,
     )?;
     fs::rename(&candidate, PROFILE).map_err(|_| "Cannot install Clash profile".to_string())?;
-    Ok(env)
+    Ok(ComposedEnv {
+        private_dns,
+        tun_mtu,
+    })
 }
+fn ensure_tun_mtu(expected_mtu: u16) {
+    if crate::egress::iface_mtu(IFACE) != Some(expected_mtu) {
+        if let Err(e) = crate::egress::run(
+            "ip",
+            &[
+                "link",
+                "set",
+                "dev",
+                IFACE,
+                "mtu",
+                &expected_mtu.to_string(),
+            ],
+        ) {
+            log_line(&format!(
+                "openui: failed to enforce {IFACE} MTU {expected_mtu}: {e}"
+            ));
+        }
+    }
+    if EGRESS.owned() {
+        let _ = egress_script(&EGRESS.mss_update_script(expected_mtu));
+    }
+}
+
 fn reload_profile_locked(s: &Settings) -> Result<(), String> {
     let env = write_profile(s)?;
+    let tun_mtu = env.tun_mtu;
     ctl(
         "PUT",
         "/configs?force=true",
@@ -900,6 +964,7 @@ fn reload_profile_locked(s: &Settings) -> Result<(), String> {
     // If a TUN stack change or non-FlClash core recreated `ou-clash0`, restore loose
     // rp_filter and table 10421's device route immediately instead of waiting for supervisor.
     ensure_tun_ready_and_rp_filter()?;
+    ensure_tun_mtu(tun_mtu);
     egress_script(&EGRESS.arm_table_killswitch())?;
     Ok(())
 }
@@ -954,6 +1019,7 @@ fn prepare(s: &Settings) -> Result<(), String> {
     prerequisites()?;
     ensure_dirs()?;
     let env = write_profile(s)?;
+    let tun_mtu = env.tun_mtu;
     EGRESS.claim()?;
     if core_running() {
         ctl(
@@ -967,7 +1033,9 @@ fn prepare(s: &Settings) -> Result<(), String> {
     }
     commit_composed_private_dns(env);
     // A stack change recreates the device; wait for it before routing to it.
-    ensure_tun_ready_and_rp_filter()
+    ensure_tun_ready_and_rp_filter()?;
+    ensure_tun_mtu(tun_mtu);
+    Ok(())
 }
 fn egress_script(text: &str) -> Result<(), String> {
     *HEALTH.lock().unwrap() = None;
@@ -984,12 +1052,28 @@ fn policy_healthy(max_age: Duration) -> bool {
     ok
 }
 fn policy(s: &Settings) -> String {
-    EGRESS.cleanup_policy() + &EGRESS.policy(&s.mode, &s.macs, DNS)
+    let mtu =
+        crate::egress::iface_mtu(IFACE).unwrap_or_else(|| COMPOSED_TUN_MTU.load(Ordering::Acquire));
+    EGRESS.cleanup_policy()
+        + &EGRESS.policy_with_dns_mtu(
+            &s.mode,
+            &s.macs,
+            crate::egress::DnsTarget::Dnat(DNS),
+            Some(mtu),
+        )
 }
 /// Firewall-only repair script: keeps `table 10421` and `ip rule 10421` armed while
 /// replacing hooks/chains and idempotently ensuring table routes stay in place.
 fn repair_policy_script(s: &Settings) -> String {
-    EGRESS.cleanup_firewall_only() + &EGRESS.policy(&s.mode, &s.macs, DNS)
+    let mtu =
+        crate::egress::iface_mtu(IFACE).unwrap_or_else(|| COMPOSED_TUN_MTU.load(Ordering::Acquire));
+    EGRESS.cleanup_firewall_only()
+        + &EGRESS.policy_with_dns_mtu(
+            &s.mode,
+            &s.macs,
+            crate::egress::DnsTarget::Dnat(DNS),
+            Some(mtu),
+        )
 }
 fn apply(s: &Settings) -> Result<(), String> {
     if !s.enabled {
@@ -1703,6 +1787,7 @@ pub fn start() {
         let mut retry_at = Instant::now();
         let mut policy_retry_at = Instant::now();
         let mut dns_retry_at = Instant::now();
+        let mut mtu_retry_at = Instant::now();
         let mut backoff = Duration::from_secs(5);
         let mut private_dns_debounce = PrivateDnsDebounce::default();
         let mut egress_tracker = crate::egress::EgressChangeTracker::default();
@@ -1812,6 +1897,9 @@ pub fn start() {
                     log_line("openui: system clock stepped; reloaded Clash NTP offset");
                 }
                 let route = crate::egress::default_ipv4_route();
+                let wan_mtu = route
+                    .as_ref()
+                    .and_then(|r| crate::egress::iface_mtu(&r.dev));
                 let epoch = crate::egress::uplink_epoch();
                 if egress_tracker.observe(route, epoch, Instant::now(), Duration::from_secs(5)) {
                     match ctl("DELETE", "/connections", None, 4) {
@@ -1821,6 +1909,22 @@ pub fn start() {
                         Err(e) => log_line(&format!(
                             "openui: egress changed; failed to clear stale connections: {e}"
                         )),
+                    }
+                }
+                if let Some(wm) = wan_mtu {
+                    let desired_mtu = clash_config::effective_tun_mtu(Some(wm));
+                    if desired_mtu != COMPOSED_TUN_MTU.load(Ordering::Acquire)
+                        && Instant::now() >= mtu_retry_at
+                    {
+                        match reload_profile_if_running() {
+                            Ok(()) => log_line(&format!(
+                                "openui: WAN MTU {wm}; updated Clash TUN MTU to {desired_mtu}"
+                            )),
+                            Err(e) => {
+                                log_line(&format!("openui: TUN MTU reload failed: {e}"));
+                                mtu_retry_at = Instant::now() + Duration::from_secs(30);
+                            }
+                        }
                     }
                 }
             } else {
@@ -2051,7 +2155,7 @@ mod tests {
         assert!(!p.contains("MASQUERADE"));
         assert!(!p.contains("ip link del"));
         assert!(
-            p.contains("--mac-source 02:11:22:33:44:55 -j MARK --set-xmark 0x20000000/0x20000000")
+            p.contains("--mac-source 02:11:22:33:44:55 -j MARK --set-xmark 0x20000100/0x20000100")
         );
         assert!(p.contains("DNAT --to-destination 198.19.0.53"));
         assert!(p.contains("ip -4 route replace default dev ou-clash0 metric 10 table 10421"));
@@ -2192,7 +2296,7 @@ echo "configuration file $5 test is successful"
             tested,
             clash_config::compose(
                 &profile("aes-128-gcm"),
-                &options(&s, None, false, None, None),
+                &options(&s, None, false, None, None, current_tun_mtu()),
             )
         );
         assert!(tested.contains("stack: gvisor") && tested.contains("mode: global"));
@@ -2226,6 +2330,7 @@ echo "configuration file $5 test is successful"
             fs::write(p.join("excluded.sh"), policy(&s)).unwrap();
             fs::write(p.join("cleanup.sh"), EGRESS.cleanup()).unwrap();
             fs::write(p.join("repair.sh"), repair_policy_script(&s)).unwrap();
+            fs::write(p.join("mss-1200.sh"), EGRESS.mss_update_script(1200)).unwrap();
             fs::write(p.join("hold.sh"), EGRESS.hold()).unwrap();
             fs::write(p.join("release.sh"), EGRESS.release()).unwrap();
             fs::write(p.join("health.sh"), EGRESS.health_check()).unwrap();
@@ -2234,7 +2339,7 @@ echo "configuration file $5 test is successful"
             let o = Options {
                 log_level: "info",
                 controller: socket.to_str().unwrap(),
-                ..options(&s, None, false, None, None)
+                ..options(&s, None, false, None, None, clash_config::DEFAULT_TUN_MTU)
             };
             let text = clash_config::compose(&clash_config::parse(profile).unwrap(), &o);
             fs::write(p.join("config.yaml"), text).unwrap();

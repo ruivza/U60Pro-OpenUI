@@ -559,7 +559,8 @@ def wireguard_set(body):
         current.update({k: body[k] for k in ("enabled", "mode", "macs") if k in body})
     active = next((p for p in profiles if p["id"] == current["active_profile"]), None)
     current.update({"has_config": active is not None, "endpoint": active["endpoint"] if active else None,
-                    "address": active["address"] if active else None, "dns": "1.1.1.1" if active else None, "mtu": 1280 if active else None})
+                    "address": active["address"] if active else None, "dns": "1.1.1.1" if active else None,
+                    "mtu": 1280 if active else None, "effective_mtu": (1280 if active and current["enabled"] else None)})
     if current["enabled"] and STATE["clash"]["enabled"]:
         if not body.get("takeover"):
             raise ValueError("Clash is on; turn it off or confirm switching to WireGuard")
@@ -1267,6 +1268,7 @@ def dns_doh_status():
         "wg_remote_running": wg_doh_on,
         "wg_remote_pid": 4121 if wg_doh_on else None,
         "wg_remote_memory_kib": 5200 if wg_doh_on else 0,
+        "wg_remote_healthy": wg_doh_on,
         "wg_remote_active": wg_doh_on,
         "wg_remote_error": None,
         "clash_managed_active": s["clash_dns_policy"] == "managed" and clash_on,
@@ -1324,7 +1326,7 @@ def dns_doh_test(_body):
         remote = {"ok": True, "via": via, "latency_ms": 96, "ips": ["104.16.132.229"], "error": None}
     else:
         remote = {"ok": False, "via": "none", "latency_ms": None, "ips": [], "error": "No active proxy backend for Remote DoH"}
-    return {"local": local, "remote": remote}
+    return {"local": local, "remote": remote, "clock_plausible": True}
 
 
 ROUTES_PUT = {
@@ -1357,7 +1359,7 @@ ROUTES_PUT = {
 STATE["wireguard"] = {"profiles": [], "active_profile": None, "max_profiles": 5, "revision": 0, "enabled": False, "mode": "all", "macs": [], "has_config": False,
       "kernel_supported": True, "tools_installed": True, "interface_up": False, "connected": False,
       "latest_handshake": 0, "rx_bytes": 0, "tx_bytes": 0, "error": None, "endpoint": None,
-      "address": None, "dns": None, "mtu": None, "ipv6_policy": "blocked_for_tunnel_devices"}
+      "address": None, "dns": None, "mtu": None, "effective_mtu": None, "ipv6_policy": "blocked_for_tunnel_devices"}
 
 STATE["clash"] = {"revision": 0, "enabled": False, "mode": "all", "macs": [], "proxy_mode": "rule", "log_level": "warning",
       "stack": "system", "dns_mode": "fake-ip", "subscriptions": [], "active_subscription": None, "max_subscriptions": 5,
@@ -1850,7 +1852,7 @@ def main():
         STATE['wireguard'].update({'revision': 1, 'enabled': True, 'has_config': True,
             'macs': ['02:00:00:00:00:03', '02:00:00:00:00:06'], 'interface_up': True,
             'connected': True, 'rx_bytes': 134217728, 'tx_bytes': 25165824,
-            'endpoint': 'vpn.example.com:51820', 'address': '10.8.0.2/32', 'dns': '1.1.1.1', 'mtu': 1280})
+            'endpoint': 'vpn.example.com:51820', 'address': '10.8.0.2/32', 'dns': '1.1.1.1', 'mtu': 1280, 'effective_mtu': 1280})
         STATE['wireguard'].update({'active_profile': 1, 'profiles': [
             {'id': 1, 'name': 'Home VPN', 'endpoint': 'vpn.example.com:51820', 'address': '10.8.0.2/32'},
             {'id': 2, 'name': 'Travel VPN', 'endpoint': 'travel.example.com:51820', 'address': '10.9.0.2/32'}]})
